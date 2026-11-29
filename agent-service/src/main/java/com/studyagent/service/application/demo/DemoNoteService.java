@@ -91,11 +91,9 @@ public class DemoNoteService {
     private static final int HISTORY_MAX_MESSAGES = 20;
     private static final int HISTORY_MAX_CHARS = 12_000;
 
-    /** 学习目标枚举码：与前端上传表单的选项一一对应；none = 用户明确不设置，未识别回落 other。 */
-    private static final Set<String> LEARNING_GOALS = Set.of(
-            "none", "exam_prep", "quiz_review", "homework", "understand_lesson",
-            "take_notes", "generate_questions", "flashcards", "other");
-    private static final String LEARNING_GOAL_DEFAULT = "take_notes";
+    /** 学习目标是用户自由文本（也兼容旧枚举码）；空值给默认目标。 */
+    private static final int LEARNING_GOAL_MAX_CHARS = 120;
+    private static final String LEARNING_GOAL_DEFAULT = "none";
 
     /** 知识图风格：classic / game_hud / hand_comic / mii_3d；未知值回落 classic。 */
     public static final String INFOGRAPHIC_STYLE_CLASSIC = "classic";
@@ -1156,18 +1154,17 @@ public class DemoNoteService {
         return trimmed.isEmpty() ? null : trimmed;
     }
 
-    /** 空值给默认目标；未知码回落 other（前端先行上线新目标时不至于报错）。 */
+    /** 空值给默认目标；其余按用户原文保存（兼容旧枚举码），超长截断。 */
     private static String normalizeLearningGoal(String raw) {
         String value = blankToNull(raw);
         if (value == null) {
             return LEARNING_GOAL_DEFAULT;
         }
-        String normalized = value.toLowerCase(Locale.ROOT);
-        if (LEARNING_GOALS.contains(normalized)) {
-            return normalized;
+        if (value.length() <= LEARNING_GOAL_MAX_CHARS) {
+            return value;
         }
-        log.warn("[Notes] unknown learningGoal={} → 回落 other", raw);
-        return "other";
+        log.warn("[Notes] learningGoal too long ({} chars) → truncate", value.length());
+        return value.substring(0, LEARNING_GOAL_MAX_CHARS);
     }
 
     /** 空值返回 null（保留「全部生成」语义）；空列表落空串（只生成笔记）。 */

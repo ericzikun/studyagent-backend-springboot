@@ -58,9 +58,8 @@ public class NoteGenerateRequest {
     private String courseName;
 
     /**
-     * 上传表单：学习目标枚举码。
-     * <p>exam_prep / quiz_review / homework / understand_lesson /
-     * take_notes / generate_questions / flashcards / other；缺省 take_notes。
+     * 上传表单：学习目标自由文本（最长 120 字）。
+     * <p>兼容旧枚举码；缺省时按 take_notes 处理。
      */
     private String learningGoal;
 

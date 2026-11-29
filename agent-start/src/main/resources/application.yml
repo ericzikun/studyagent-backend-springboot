@@ -255,6 +255,8 @@ billing:
     # accept-new is switched on by mistake. Set a real deployment instant.
     accept-invoices-created-after: ${BILLING_PAYMENT_RECOVERY_CREATED_AFTER:2099-01-01T00:00:00Z}
     automatic-pay-enabled: ${BILLING_PAYMENT_RECOVERY_AUTOMATIC_PAY_ENABLED:false}
+    # User scope only; exact verified contracts and both creation cutoffs still apply.
+    user-scope: ${BILLING_PAYMENT_RECOVERY_USER_SCOPE:ALLOWLIST}
     allowed-user-ids: ${BILLING_PAYMENT_RECOVERY_ALLOWED_USER_IDS:}
     verified-cohorts: ${BILLING_PAYMENT_RECOVERY_VERIFIED_COHORTS:}
     dispatch-tolerance-seconds: ${BILLING_PAYMENT_RECOVERY_DISPATCH_TOLERANCE_SECONDS:3600}

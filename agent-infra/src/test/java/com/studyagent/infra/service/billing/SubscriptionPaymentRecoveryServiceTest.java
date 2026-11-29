@@ -27,6 +27,60 @@ class SubscriptionPaymentRecoveryServiceTest {
     private final SubscriptionPaymentRecoveryService service=new SubscriptionPaymentRecoveryService(users,recoveries,actions,replacements,plans,orders,stripe,properties,access,tx);
     private final Instant now=Instant.parse("2026-11-11T02:00:00Z");
 
+    private void allUserScopeForTest() {
+        var source=new org.springframework.boot.context.properties.source.MapConfigurationPropertySource(Map.of(
+                "billing.payment-recovery.user-scope","ALL"));
+        new org.springframework.boot.context.properties.bind.Binder(source).bind("billing.payment-recovery",
+                org.springframework.boot.context.properties.bind.Bindable.ofInstance(properties));
+    }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"","another_user"})
+    void allUserScopeTakesOverWithoutAnExplicitUserEntry(String listedUser) {
+        enable();allUserScopeForTest();properties.setAllowedUserIds(listedUser.isEmpty()?Set.of():Set.of(listedUser));
+        when(stripe.readInvoice("in_old")).thenReturn(snapshot());
+        when(users.selectByUserForUpdate("user")).thenReturn(user());
+        when(tx.getTransaction(any())).thenReturn(mock(TransactionStatus.class));
+        when(recoveries.insert(any(SubscriptionPaymentRecoveryEntity.class))).thenAnswer(i->{((SubscriptionPaymentRecoveryEntity)i.getArgument(0)).setId(1L);return 1;});
+        assertTrue(service.tryProcessEvent(event()));
+        verify(recoveries).insert(any(SubscriptionPaymentRecoveryEntity.class));
+        verify(stripe,never()).execute(any());
+    }
+    @Test void allUserScopeAlsoChecksTheUserResolvedAfterInvoiceReading() {
+        enable();allUserScopeForTest();properties.setAllowedUserIds(Set.of());
+        when(users.selectByStripeSubscriptionId("sub_old")).thenReturn(null,user());
+        when(stripe.readInvoice("in_old")).thenReturn(snapshot());
+        when(users.selectByUserForUpdate("user")).thenReturn(user());
+        when(tx.getTransaction(any())).thenReturn(mock(TransactionStatus.class));
+        when(recoveries.insert(any(SubscriptionPaymentRecoveryEntity.class))).thenAnswer(i->{((SubscriptionPaymentRecoveryEntity)i.getArgument(0)).setId(1L);return 1;});
+        assertTrue(service.tryProcessEvent(event()));
+        verify(recoveries).insert(any(SubscriptionPaymentRecoveryEntity.class));
+    }
+    @Test void allUserScopeNeverTurnsReadUncertaintyIntoLegacyFallback() {
+        enable();allUserScopeForTest();properties.setAllowedUserIds(Set.of());
+        when(stripe.readInvoice("in_old")).thenThrow(new IllegalStateException("RECOVERY_ADMISSION_READ_TIMEOUT:in_old"));
+        assertThrows(IllegalStateException.class,()->service.tryProcessEvent(event()));
+        verify(recoveries,never()).insert(any(SubscriptionPaymentRecoveryEntity.class));
+    }
+    @Test void allUserScopeCannotTakeOverAnUnverifiedContract() {
+        enable();allUserScopeForTest();properties.setAllowedUserIds(Set.of());
+        properties.setVerifiedCohorts(Set.of("formal:basic_monthly:month_1:NO_SCHEDULE:RENEW"));
+        when(stripe.readInvoice("in_old")).thenReturn(snapshot());
+        assertFalse(service.tryProcessEvent(event()));
+        verify(recoveries,never()).insert(any(SubscriptionPaymentRecoveryEntity.class));
+        verify(actions,never()).insert(any(SubscriptionRecoveryActionEntity.class));
+    }
+    @Test void switchingBackToAnEmptyAllowlistStillRoutesPreviouslyOwnedInvoices() {
+        enable();allUserScopeForTest();properties.setAllowedUserIds(Set.of());
+        var root=existingRoot();when(recoveries.selectByInvoice("in_old")).thenReturn(root);
+        new org.springframework.boot.context.properties.bind.Binder(new org.springframework.boot.context.properties.source.MapConfigurationPropertySource(
+                Map.of("billing.payment-recovery.user-scope","ALLOWLIST"))).bind("billing.payment-recovery",
+                org.springframework.boot.context.properties.bind.Bindable.ofInstance(properties));
+        when(stripe.readInvoice("in_old")).thenThrow(new IllegalStateException("OWNED_INVOICE_READ_REQUIRES_RETRY"));
+        assertThrows(IllegalStateException.class,()->service.tryProcessEvent(event()));
+        verify(stripe).readInvoice("in_old");
+        verify(recoveries,never()).insert(any(SubscriptionPaymentRecoveryEntity.class));
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
     void earlierPaidRecoveryReceiptsDoNotBlockProtectionOfANewWindow(boolean historicalChild) {

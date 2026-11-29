@@ -10,9 +10,11 @@ import java.util.Set;
 @Component
 @ConfigurationProperties(prefix="billing.payment-recovery")
 public class PaymentRecoveryProperties {
+    public enum UserScope { ALLOWLIST, ALL }
     private boolean acceptNew;
     private Instant acceptInvoicesCreatedAfter;
     private boolean automaticPayEnabled;
+    private UserScope userScope = UserScope.ALLOWLIST;
     private Set<String> allowedUserIds = Set.of();
     private Set<String> verifiedCohorts = Set.of();
     private int dispatchToleranceSeconds = 3600;
@@ -26,6 +28,20 @@ public class PaymentRecoveryProperties {
     private String reviewAssignee = "";
     private Set<java.time.LocalDate> reviewHolidays = Set.of();
     private Set<java.time.LocalDate> reviewWorkingDates = Set.of();
+
+    public void setUserScope(UserScope scope) {
+        if (scope == null) throw new IllegalArgumentException("user-scope cannot be null");
+        userScope = scope;
+    }
+
+    boolean hasAllowedUsers() {
+        return userScope == UserScope.ALL || !allowedUserIds.isEmpty();
+    }
+
+    boolean allowsUser(String userId) {
+        return userId != null && !userId.isBlank()
+                && (userScope == UserScope.ALL || allowedUserIds.contains(userId));
+    }
 
     public void setAllowedUserIds(Set<String> ids) {
         allowedUserIds = clean(ids);
@@ -49,7 +65,7 @@ public class PaymentRecoveryProperties {
                 .collect(java.util.stream.Collectors.toUnmodifiableSet());
     }
     public boolean admits(String userId, RecoveryCaseKey key, Instant invoiceCreated, Instant eventCreated) {
-        return acceptNew && acceptInvoicesCreatedAfter != null && userId != null && allowedUserIds.contains(userId)
+        return acceptNew && acceptInvoicesCreatedAfter != null && allowsUser(userId)
                 && key != null && key.verifiedBy(verifiedCohorts) && invoiceCreated != null && eventCreated != null
                 && !invoiceCreated.isBefore(acceptInvoicesCreatedAfter) && !eventCreated.isBefore(acceptInvoicesCreatedAfter);
     }

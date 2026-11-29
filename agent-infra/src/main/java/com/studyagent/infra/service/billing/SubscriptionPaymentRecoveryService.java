@@ -102,8 +102,8 @@ public class SubscriptionPaymentRecoveryService {
                 }else return adoptChild(current,snapshot,event);
             }
             if(!config.isAcceptNew()||!Set.of("invoice.payment_failed","invoice.payment_action_required").contains(type))return leaveToLegacy(previousPaid,nextCycle);
-            if(config.getAcceptInvoicesCreatedAfter()==null || config.getAllowedUserIds().isEmpty() || config.getVerifiedCohorts().isEmpty()
-                    || user!=null && !config.getAllowedUserIds().contains(user.getClerkUserId()))return leaveToLegacy(previousPaid,nextCycle);
+            if(config.getAcceptInvoicesCreatedAfter()==null || !config.hasAllowedUsers() || config.getVerifiedCohorts().isEmpty()
+                    || user!=null && !config.allowsUser(user.getClerkUserId()))return leaveToLegacy(previousPaid,nextCycle);
             if(event.getCreated()==null)throw incomplete(invoiceId);
             if(epoch(event.getCreated()).isBefore(config.getAcceptInvoicesCreatedAfter()))return leaveToLegacy(previousPaid,nextCycle);
             Long invoiceCreated=nextCycle==null?object.has("created") && !object.get("created").isJsonNull()?object.get("created").getAsLong():null:nextCycle.invoice().getCreated();
@@ -113,7 +113,7 @@ public class SubscriptionPaymentRecoveryService {
             if(snapshot.subscription()==null){if(snapshot.invoice().getSubscription()!=null)throw incomplete(snapshot.invoice().getId());return false;}
             if(isPaid(snapshot))return false;
             if(user==null)user=users.selectByStripeSubscriptionId(snapshot.subscription().getId());
-            if(user==null||!config.getAllowedUserIds().contains(user.getClerkUserId()))return leaveToLegacy(previousPaid,snapshot);
+            if(user==null||!config.allowsUser(user.getClerkUserId()))return leaveToLegacy(previousPaid,snapshot);
             Contract contract=contract(snapshot,admissionSource(snapshot,user),trialSignal(snapshot,user));
             if(contract==null||!config.admits(user.getClerkUserId(),RecoveryCaseKey.parse(contract.caseKey()),
                     epoch(snapshot.invoice().getCreated()),epoch(event.getCreated())))return leaveToLegacy(previousPaid,snapshot);

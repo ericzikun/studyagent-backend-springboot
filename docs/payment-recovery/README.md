@@ -1,5 +1,35 @@
 # 订阅扣款失败恢复
 
+## 用户范围与全量上线（2026-11-29）
+
+新增 `BILLING_PAYMENT_RECOVERY_USER_SCOPE`：
+
+| 值 | 用户范围 |
+| --- | --- |
+| `ALLOWLIST`（默认） | 只允许 `BILLING_PAYMENT_RECOVERY_ALLOWED_USER_IDS` 中的用户；空名单不接管，`*` 不是通配符。 |
+| `ALL` | 所有已识别用户，包括后续新增用户；用户 ID 名单可以留空。 |
+
+```dotenv
+# 仅展示全用户范围配置，不代表已获生产放行
+BILLING_PAYMENT_RECOVERY_USER_SCOPE=ALL
+BILLING_PAYMENT_RECOVERY_ALLOWED_USER_IDS=
+```
+
+全用户模式仍要求 `ACCEPT_NEW` 开启、精确 `VERIFIED_COHORTS` 已放行，以及发票和事件创建时间均不早于真实 `CREATED_AFTER`。它不接管上线前旧账、不放行未验证合同，也不自动打开重试或邮件。无配置仍为原白名单模式；无效模式值拒绝绑定。
+
+使用 Compose 时，需要在对应后端服务的 `environment` 中透传新变量，再在部署 env 文件中设置模式；只修改 `.env` 不会自动将变量加入容器：
+
+```yaml
+environment:
+  BILLING_PAYMENT_RECOVERY_USER_SCOPE: ${BILLING_PAYMENT_RECOVERY_USER_SCOPE:-ALLOWLIST}
+```
+
+首次灰度继续用 `ALLOWLIST`，完成原定合同、生产邮件和配置放行后再明确切换为 `ALL`。切回白名单或关闭 `ACCEPT_NEW` 只影响新接管，已接管记录仍继续保护、对账和关闭，不交回旧 handler。
+
+TEST Clock 的 `BILLING_PAYMENT_RECOVERY_TEST_CLOCK_ALLOWED_USER_IDS` 始终是独立精确名单，普通接管的 `ALL` 不扩大 operator 权限；生产仍须禁用 TEST Clock。本次无需 SQL/API/前端修改，不会远程修改或启用任何环境的全量配置。Server_Config 的变量透传需在发布时落实。
+
+本地验证：623项联合回归全部通过（含用户范围、实际 application.yml 默认值/环境变量绑定、原合同/时间门槛、回滚已接管记录及 TEST Clock 隔离）；agent-start 完整 clean 打包通过。部署后实际全量接管、生产邮件和最终放行仍未执行。以下为历史实施/验收记录。
+
 2026-11-19 P1 评审修复：filter 覆盖精确前缀及 servlet path，控制器对所有已映射入口独立复核 loopback/token，并明确返回 401/403；缺失/损坏/并发清理的 TEST 时钟证据不再使账户与额度读取 500，改为保留已付记录/周期/额度的只读锁定，恢复证据后自动恢复。退出操作白名单不撤销历史绑定的只读事实。47 组 996 项联合检查中 995 项通过、1 项远端 IT 跳过，0 失败/错误；clean 打包及夹具排除通过。本轮未调用 Stripe/邮件，未提交或部署。详见[修复证据](/Users/alf/Projects/SA/Backend/Task/Task1104/payment-recovery-evidence-archive/20261119-clock-p1-review/result.json)。
 
 新增默认关闭的部署 TEST Clock 验收模式：显式 `recovery-test-clock` profile、TEST key、独立用户、持久化目录及 loopback/令牌入口齐备时，由运行时代码自行捕获原生首败证据，并推进真实 D7/D14/D21/D28、D30 和年付月边界；没有缩短业务天数或直接运行 worker。普通部署仍保留缺证据拒绝准入。

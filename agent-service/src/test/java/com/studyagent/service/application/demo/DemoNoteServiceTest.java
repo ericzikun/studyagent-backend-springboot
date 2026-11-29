@@ -241,7 +241,7 @@ class DemoNoteServiceTest {
         assertNull(textNote.getAttachmentObjectId());
         // 换回文本来源要清掉上一轮的文件名，否则摘要气泡会挂着一个不存在的文件
         assertNull(textNote.getAttachmentFilename());
-        assertEquals("take_notes", textNote.getLearningGoal());
+        assertEquals("none", textNote.getLearningGoal());
         assertNull(textNote.getCourseName());
     }
 
@@ -277,15 +277,16 @@ class DemoNoteServiceTest {
     }
 
     @Test
-    void first_turn_falls_back_on_unknown_learning_goal() {
+    void first_turn_keeps_free_text_learning_goal() {
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(draft()));
         when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
 
         NoteConversation note = service.prepareFirstTurn(
-                "user_1", NOTE_CONVERSATION_ID, "text", null, "材料", null, null, "not_a_goal", null, null)
+                "user_1", NOTE_CONVERSATION_ID, "text", null, "材料", null, null,
+                "  备考复习，重点看易错点  ", null, null)
                 .getConversation();
 
-        assertEquals("other", note.getLearningGoal());
+        assertEquals("备考复习，重点看易错点", note.getLearningGoal());
     }
 
     @Test

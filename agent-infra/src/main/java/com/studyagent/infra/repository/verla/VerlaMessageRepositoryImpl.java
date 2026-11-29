@@ -27,6 +27,11 @@ public class VerlaMessageRepositoryImpl
     }
 
     @Override
+    public VerlaMessage findAssignmentFirstSubmit(Long conversationId, String submitId) {
+        return toDomain(this.baseMapper.selectAssignmentFirstSubmit(conversationId, submitId));
+    }
+
+    @Override
     public VerlaMessage findById(Long id) {
         return toDomain(this.getById(id));
     }
@@ -66,6 +71,14 @@ public class VerlaMessageRepositoryImpl
             return null;
         }
         return toDomain(this.baseMapper.selectUserClarifyByTurnAndFormIdForUpdate(turnId, formId));
+    }
+
+    @Override
+    public VerlaMessage findUserFinalizeByTurnForUpdate(Long turnId) {
+        if (turnId == null) {
+            return null;
+        }
+        return toDomain(this.baseMapper.selectUserFinalizeByTurnForUpdate(turnId));
     }
 
     @Override

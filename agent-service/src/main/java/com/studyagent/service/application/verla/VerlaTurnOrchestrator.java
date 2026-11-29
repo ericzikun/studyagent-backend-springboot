@@ -66,6 +66,8 @@ import java.time.LocalDateTime;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -118,6 +120,10 @@ public class VerlaTurnOrchestrator {
      * 命令 exchange，与 RabbitMQConfig.COMMAND_EXCHANGE / VerlaRabbitConfig.COMMAND_EXCHANGE 保持一致。
      */
     private static final String DEFAULT_COMMAND_EXCHANGE = "studyagent.command";
+    /**
+     * 并行派发时 init 结果不可用，true 是让 DU 正常开工的安全缺省，与原缺省行为一致。
+     */
+    private static final boolean DEFAULT_DU_USER_UNDERSTOOD = true;
 
     @Value("${verla.mq.command-exchange:" + DEFAULT_COMMAND_EXCHANGE + "}")
     private String commandExchange;
@@ -154,6 +160,25 @@ public class VerlaTurnOrchestrator {
                 cmd.getConversationId(), cmd.getForceIntent(),
                 cmd.getText() == null ? null : cmd.getText().substring(0, Math.min(50, cmd.getText().length())));
         Optional<String> forced = parseForcedCapabilityIntent(cmd.getForceIntent());
+        if (isRecoverableFirstSubmit(cmd)
+                && (forced.isEmpty() || isAssignmentIntent(forced.get()))) {
+            VerlaConversation locked = conversationRepository.findByIdForUpdate(cmd.getConversationId());
+            if (locked == null || !cmd.getUserId().equals(locked.getUserId())) {
+                throw new BusinessException(ApiCode.TASK_NOT_FOUND);
+            }
+            VerlaMessage accepted = messageRepository.findAssignmentFirstSubmit(
+                    locked.getId(), cmd.getClientMessageId());
+            if (accepted != null) {
+                VerlaTurn turn = turnRepository.findById(accepted.getTurnId());
+                return SendMessageResult.builder()
+                        .userMessageId(accepted.getId())
+                        .turnId(accepted.getTurnId())
+                        .planSessionId(turn.getPlanSessionId())
+                        .agentSessionId(forced.isPresent() ? turn.getAgentSessionId() : null)
+                        .skipPlanReason(forced.isPresent() ? "forced_capability" : null)
+                        .build();
+            }
+        }
         if (forced.isPresent()) {
             return onUserMessageForcedCapability(cmd, forced.get());
         }
@@ -333,6 +358,375 @@ public class VerlaTurnOrchestrator {
                 .build();
     }
 
+    // ==========================================================
+    // Simulation Chat（生成完成后的伴随教学对话）
+    // ==========================================================
+
+    private static final String SIMULATION_CHAT_INTENT = VerlaSessionKind.SIMULATION_CHAT.name();
+    private static final String SIMULATION_CHAT_SCENE = "SIMULATION_CHAT";
+    private static final int SIMULATION_CHAT_HISTORY_LIMIT = 12;
+
+    @Transactional(propagation = Propagation.REQUIRED)
+    public SendMessageResult startSimulationChat(String userId, Long conversationId, String message, String attachmentsJson) {
+        if (message == null || message.isBlank()) {
+            throw new BusinessException(ApiCode.PARAM_ERROR, "message required");
+        }
+        VerlaConversation conv = conversationService.loadWritable(userId, conversationId);
+        VerlaArtifact artifact = latestSimulationArtifact(conversationId);
+        if (artifact == null || !"READY".equalsIgnoreCase(artifact.getStatus())) {
+            throw new BusinessException(ApiCode.ILLEGAL_STATE, "simulation is not ready");
+        }
+
+        VerlaMessage userMsg = insertSimulationChatUserMessage(conversationId, message, attachmentsJson);
+        VerlaTurn turn = createTurn(conversationId, userMsg.getId());
+        TurnStatus afterSkip = turnStateMachine.next(TurnStatus.valueOf(turn.getStatus()), TurnEvent.SKIP_PLAN);
+        turn.setStatus(afterSkip.name());
+        turn.setResolvedIntent(SIMULATION_CHAT_INTENT);
+        turn.setUpdatedAt(LocalDateTime.now());
+        turnRepository.save(turn);
+
+        userMsg.setTurnId(turn.getId());
+        messageRepository.save(userMsg);
+        refreshConversationVersion(conv,
+                conversationRepository.touchOnNewTurnAndGetVersion(conv.getId(), turn.getId()));
+
+        VerlaSession session = spawnSimulationChatSession(conv, turn, artifact, message, attachmentsJson, userMsg.getId());
+        return SendMessageResult.builder()
+                .turnId(turn.getId())
+                .userMessageId(userMsg.getId())
+                .agentSessionId(session.getId())
+                .build();
+    }
+
+    private VerlaMessage insertSimulationChatUserMessage(
+            Long conversationId, String text, String attachmentsJson) {
+        VerlaMessage m = VerlaMessage.builder()
+                .conversationId(conversationId)
+                .turnId(0L)
+                .role("user")
+                .textContent(text)
+                .attachmentsJson(
+                        attachmentsJson == null || attachmentsJson.isBlank()
+                                ? null
+                                : attachmentsJson)
+                .scene(SIMULATION_CHAT_SCENE)
+                .metaJson(serializeJson(Map.of("scene", SIMULATION_CHAT_SCENE)))
+                .createdAt(LocalDateTime.now())
+                .build();
+        return messageRepository.save(m);
+    }
+
+    private VerlaSession spawnSimulationChatSession(VerlaConversation conv, VerlaTurn turn,
+                                                    VerlaArtifact artifact, String message,
+                                                    String attachmentsJson,
+                                                    Long userMessageId) {
+        LocalDateTime now = LocalDateTime.now();
+        VerlaSession s = VerlaSession.builder()
+                .conversationId(conv.getId())
+                .turnId(turn.getId())
+                .kind(SIMULATION_CHAT_INTENT)
+                .status(SessionStatus.CREATED.name())
+                .correlationId("placeholder")
+                .expectedSeq(1L)
+                .lastEventSeq(0L)
+                .startedAt(now)
+                .lastProgressAt(now)
+                .createdAt(now)
+                .updatedAt(now)
+                .build();
+        sessionRepository.save(s);
+
+        s.setCorrelationId(VerlaCorrelationId.of(s.getConversationId(), turn.getId(), s.getId()));
+        s.setStatus(sessionStateMachine.next(SessionStatus.CREATED, SessionEvent.DISPATCH).name());
+        s.setUpdatedAt(LocalDateTime.now());
+        sessionRepository.save(s);
+
+        turn.setStatus(TurnStatus.RUNNING_AGENT.name());
+        turn.setActiveSessionId(s.getId());
+        turn.setAgentSessionId(s.getId());
+        turn.setUpdatedAt(LocalDateTime.now());
+        turn.setLastProgressAt(LocalDateTime.now());
+        turnRepository.save(turn);
+
+        VerlaCommandEnvelope env = buildSimulationChatEnvelope(
+                conv, turn, s, artifact, message, attachmentsJson, userMessageId);
+        mqOutboxService.createVerlaCommand(env, commandExchange,
+                VerlaCommandAction.CMD_SIMULATION_CHAT.getCode());
+        return s;
+    }
+
+    private VerlaCommandEnvelope buildSimulationChatEnvelope(VerlaConversation conv, VerlaTurn turn,
+                                                             VerlaSession session, VerlaArtifact artifact,
+                                                             String message, String attachmentsJson,
+                                                             Long userMessageId) {
+        Map<String, Object> payload = new HashMap<>();
+        payload.put("message", message);
+        if (attachmentsJson != null && !attachmentsJson.isBlank()) {
+            payload.put("attachmentsJson", attachmentsJson);
+        }
+        payload.put("title", conv.getTitle());
+        payload.put("history", buildSimulationChatHistory(conv.getId(), userMessageId));
+        payload.put("artifactUid", artifact.getArtifactUid());
+        payload.put("contentRef", artifact.getContentRef());
+        payload.put("summary", artifact.getSummary());
+        payload.put("labBrief", readArtifactLabBrief(artifact));
+        // The tutor reads the complete page source as its ground truth. Prefer the
+        // inline copy; when the artifact lives in OSS the Python side downloads it
+        // through contentRef instead.
+        if (artifact.getBodyOrRef() != null && !artifact.getBodyOrRef().isBlank()) {
+            payload.put("html", artifact.getBodyOrRef());
+        }
+        payload.put("outputLanguage", resolveOutputLanguage(conv));
+        return baseEnvelope(VerlaCommandAction.CMD_SIMULATION_CHAT, conv, turn, session)
+                .payload(payload)
+                .build();
+    }
+
+    private List<Map<String, Object>> buildSimulationChatHistory(Long conversationId, Long excludeMessageId) {
+        List<VerlaMessage> recent = messageRepository.findByCursor(conversationId, null, 30);
+        List<Map<String, Object>> picked = new ArrayList<>();
+        for (VerlaMessage m : recent) {
+            if (m.getId() != null && m.getId().equals(excludeMessageId)) {
+                continue;
+            }
+            String role = m.getRole();
+            if (!"user".equals(role) && !"assistant".equals(role)) {
+                continue;
+            }
+            String content = m.getTextContent();
+            if (content == null || content.isBlank()) {
+                continue;
+            }
+            picked.add(Map.of("role", role, "content", content.trim()));
+        }
+        Collections.reverse(picked);
+        if (picked.size() > SIMULATION_CHAT_HISTORY_LIMIT) {
+            return picked.subList(picked.size() - SIMULATION_CHAT_HISTORY_LIMIT, picked.size());
+        }
+        return picked;
+    }
+
+    private Object readArtifactLabBrief(VerlaArtifact artifact) {
+        if (artifact == null || artifact.getMetaJson() == null || artifact.getMetaJson().isBlank()) {
+            return null;
+        }
+        try {
+            Map<String, Object> meta = objectMapper.readValue(artifact.getMetaJson(), MAP_STRING_OBJECT);
+            return meta.get("labBrief");
+        } catch (Exception e) {
+            log.warn("[Verla/simulationChat] labBrief parse failed: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    private VerlaArtifact latestSimulationArtifact(Long conversationId) {
+        List<VerlaArtifact> artifacts = artifactRepository.findByConversation(conversationId);
+        return artifacts.stream()
+                .filter(a -> "simulation_html".equalsIgnoreCase(a.getKind()))
+                .max(Comparator.comparing(a -> a.getUpdatedAt() == null
+                        ? LocalDateTime.MIN : a.getUpdatedAt()))
+                .orElse(null);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRED)
+    public void onSimulationChatDelta(Long agentSessionId, Map<String, Object> payload) {
+        VerlaSession s = sessionRepository.findByIdForUpdate(agentSessionId);
+        if (s == null) {
+            return;
+        }
+        VerlaTurn turn = turnRepository.findByIdForUpdate(s.getTurnId());
+        if (turn == null || TurnStatus.valueOf(turn.getStatus()) != TurnStatus.RUNNING_AGENT) {
+            return;
+        }
+        String text = payload == null || payload.get("text") == null
+                ? "" : String.valueOf(payload.get("text")).strip();
+        if (text.isEmpty()) {
+            return;
+        }
+        VerlaMessage existing = messageRepository.findByTurnRoleScene(
+                turn.getId(), "assistant", SIMULATION_CHAT_SCENE);
+        if (existing == null) {
+            messageRepository.save(VerlaMessage.builder()
+                    .conversationId(turn.getConversationId())
+                    .turnId(turn.getId())
+                    .role("assistant")
+                    .sourceSessionId(agentSessionId)
+                    .textContent(text)
+                    .scene(SIMULATION_CHAT_SCENE)
+                    .metaJson(serializeJson(Map.of(
+                            "scene", SIMULATION_CHAT_SCENE, "streaming", true)))
+                    .createdAt(LocalDateTime.now())
+                    .build());
+            return;
+        }
+        // Keep the reasoning trace gathered before the answer started.
+        Map<String, Object> meta = readMetaMap(existing.getMetaJson());
+        meta.put("scene", SIMULATION_CHAT_SCENE);
+        meta.put("streaming", true);
+        meta.remove("thinkingStreaming");
+        existing.setTextContent(text);
+        existing.setMetaJson(serializeJson(meta));
+        messageRepository.save(existing);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRED)
+    public void onSimulationChatThinkingDelta(Long agentSessionId, Map<String, Object> payload) {
+        VerlaSession s = sessionRepository.findByIdForUpdate(agentSessionId);
+        if (s == null) {
+            return;
+        }
+        VerlaTurn turn = turnRepository.findByIdForUpdate(s.getTurnId());
+        if (turn == null || TurnStatus.valueOf(turn.getStatus()) != TurnStatus.RUNNING_AGENT) {
+            return;
+        }
+        String thinking = payload == null || payload.get("text") == null
+                ? "" : String.valueOf(payload.get("text")).strip();
+        if (thinking.isEmpty()) {
+            return;
+        }
+        VerlaMessage existing = messageRepository.findByTurnRoleScene(
+                turn.getId(), "assistant", SIMULATION_CHAT_SCENE);
+        if (existing == null) {
+            messageRepository.save(VerlaMessage.builder()
+                    .conversationId(turn.getConversationId())
+                    .turnId(turn.getId())
+                    .role("assistant")
+                    .sourceSessionId(agentSessionId)
+                    .textContent("")
+                    .scene(SIMULATION_CHAT_SCENE)
+                    .metaJson(serializeJson(Map.of(
+                            "scene", SIMULATION_CHAT_SCENE,
+                            "streaming", true,
+                            "thinking", thinking,
+                            "thinkingStreaming", true)))
+                    .createdAt(LocalDateTime.now())
+                    .build());
+            return;
+        }
+        Map<String, Object> meta = readMetaMap(existing.getMetaJson());
+        meta.put("scene", SIMULATION_CHAT_SCENE);
+        meta.put("streaming", true);
+        meta.put("thinking", thinking);
+        meta.put("thinkingStreaming", true);
+        existing.setMetaJson(serializeJson(meta));
+        messageRepository.save(existing);
+    }
+
+    private Map<String, Object> readMetaMap(String metaJson) {
+        if (metaJson == null || metaJson.isBlank()) {
+            return new HashMap<>();
+        }
+        try {
+            return new HashMap<>(objectMapper.readValue(metaJson, MAP_STRING_OBJECT));
+        } catch (Exception e) {
+            return new HashMap<>();
+        }
+    }
+
+    @Transactional(propagation = Propagation.REQUIRED)
+    public void onSimulationChatCompleted(Long agentSessionId, Map<String, Object> result) {
+        VerlaSession s = sessionRepository.findByIdForUpdate(agentSessionId);
+        if (s == null) {
+            return;
+        }
+        VerlaTurn turn = turnRepository.findByIdForUpdate(s.getTurnId());
+        Map<String, Object> safeResult = result == null ? Map.of() : result;
+
+        SessionStatus curSess = SessionStatus.valueOf(s.getStatus());
+        if (!curSess.isTerminal()) {
+            s.setStatus(sessionStateMachine.next(curSess, SessionEvent.AGENT_COMPLETED).name());
+            s.setEndedAt(LocalDateTime.now());
+            s.setUpdatedAt(LocalDateTime.now());
+            s.setResultJson(serializeJson(safeResult));
+            sessionRepository.save(s);
+        }
+
+        if (turn != null && TurnStatus.valueOf(turn.getStatus()) == TurnStatus.RUNNING_AGENT) {
+            turn.setStatus(turnStateMachine.next(TurnStatus.RUNNING_AGENT, TurnEvent.AGENT_OK).name());
+            turn.setEndedAt(LocalDateTime.now());
+            turn.setUpdatedAt(LocalDateTime.now());
+            turn.setLastProgressAt(LocalDateTime.now());
+            turnRepository.save(turn);
+        }
+
+        String reply = safeResult.get("reply") == null ? "" : String.valueOf(safeResult.get("reply")).trim();
+        String thinking = safeResult.get("thinking") == null
+                ? "" : String.valueOf(safeResult.get("thinking")).trim();
+        if (turn != null && !reply.isBlank()) {
+            VerlaMessage existing = messageRepository.findByTurnRoleScene(
+                    turn.getId(), "assistant", SIMULATION_CHAT_SCENE);
+            if (existing != null) {
+                // Streaming deltas already created the row; finalize its text so
+                // the UI stops treating it as partial.
+                Map<String, Object> meta = readMetaMap(existing.getMetaJson());
+                meta.remove("streaming");
+                meta.remove("thinkingStreaming");
+                if (!thinking.isEmpty()) {
+                    meta.put("thinking", thinking);
+                }
+                existing.setTextContent(reply);
+                existing.setMetaJson(serializeJson(meta));
+                messageRepository.save(existing);
+            } else {
+                Map<String, Object> meta = new HashMap<>();
+                meta.put("scene", SIMULATION_CHAT_SCENE);
+                if (!thinking.isEmpty()) {
+                    meta.put("thinking", thinking);
+                }
+                messageRepository.save(VerlaMessage.builder()
+                        .conversationId(turn.getConversationId())
+                        .turnId(turn.getId())
+                        .role("assistant")
+                        .sourceSessionId(agentSessionId)
+                        .textContent(reply)
+                        .scene(SIMULATION_CHAT_SCENE)
+                        .metaJson(serializeJson(meta))
+                        .createdAt(LocalDateTime.now())
+                        .build());
+            }
+        }
+        if (turn != null) {
+            conversationRepository.incrementVersion(turn.getConversationId());
+        }
+    }
+
+    @Transactional(propagation = Propagation.REQUIRED)
+    public void onSimulationChatFailed(Long agentSessionId, Map<String, Object> errorBlock) {
+        VerlaSession s = sessionRepository.findByIdForUpdate(agentSessionId);
+        if (s == null) {
+            return;
+        }
+        VerlaTurn turn = turnRepository.findByIdForUpdate(s.getTurnId());
+        SessionStatus curSess = SessionStatus.valueOf(s.getStatus());
+        if (!curSess.isTerminal()) {
+            s.setStatus(sessionStateMachine.next(curSess, SessionEvent.AGENT_FAILED).name());
+            s.setEndedAt(LocalDateTime.now());
+            s.setUpdatedAt(LocalDateTime.now());
+            s.setErrorJson(serializeJson(errorBlock == null ? Map.of() : errorBlock));
+            sessionRepository.save(s);
+        }
+        if (turn != null && TurnStatus.valueOf(turn.getStatus()) == TurnStatus.RUNNING_AGENT) {
+            turn.setStatus(turnStateMachine.next(TurnStatus.RUNNING_AGENT, TurnEvent.AGENT_FAIL).name());
+            turn.setEndedAt(LocalDateTime.now());
+            turn.setUpdatedAt(LocalDateTime.now());
+            turnRepository.save(turn);
+            conversationRepository.incrementVersion(turn.getConversationId());
+            // A failed turn may have streamed partial answer/thinking; clear the
+            // live flags so the UI stops showing a perpetual stream.
+            VerlaMessage existing = messageRepository.findByTurnRoleScene(
+                    turn.getId(), "assistant", SIMULATION_CHAT_SCENE);
+            if (existing != null) {
+                Map<String, Object> meta = readMetaMap(existing.getMetaJson());
+                boolean changed = meta.remove("streaming") != null;
+                changed |= meta.remove("thinkingStreaming") != null;
+                if (changed) {
+                    existing.setMetaJson(serializeJson(meta));
+                    messageRepository.save(existing);
+                }
+            }
+        }
+    }
+
     /**
      * 运维控制台：取消进行中的 assignment run（主执行链路）。
      * <p>
@@ -347,8 +741,10 @@ public class VerlaTurnOrchestrator {
             throw new BusinessException(ApiCode.PARAM_ERROR, "sessionId required");
         }
         VerlaSession session = sessionRepository.findByIdForUpdate(sessionId);
-        if (session == null || !VerlaSessionKind.ASSIGNMENT.name().equals(session.getKind())) {
-            throw new BusinessException(ApiCode.TASK_NOT_FOUND, "assignment run session");
+        if (session == null
+                || !(VerlaSessionKind.ASSIGNMENT.name().equals(session.getKind())
+                || VerlaSessionKind.SIMULATION.name().equals(session.getKind()))) {
+            throw new BusinessException(ApiCode.TASK_NOT_FOUND, "assignment or simulation run session");
         }
 
         SessionStatus curSession = SessionStatus.valueOf(session.getStatus());
@@ -373,11 +769,13 @@ public class VerlaTurnOrchestrator {
             turnRepository.save(turn);
         }
 
-        VerlaCommandEnvelope env = buildAgentRunCancelEnvelope(conv, turn, session);
-        mqOutboxService.createVerlaCommand(env, commandExchange,
-                VerlaCommandAction.CMD_AGENT_CANCEL.getCode());
-        log.info("[admin/assignment-run-dispatch] cancel published session={} turn={}",
-                session.getId(), turn.getId());
+        VerlaCommandAction cancelAction = VerlaSessionKind.SIMULATION.name().equals(session.getKind())
+                ? VerlaCommandAction.CMD_SIMULATION_CONTROL_CANCEL
+                : VerlaCommandAction.CMD_AGENT_CANCEL;
+        VerlaCommandEnvelope env = buildAgentRunCancelEnvelope(conv, turn, session, cancelAction);
+        mqOutboxService.createVerlaCommand(env, commandExchange, cancelAction.getCode());
+        log.info("[admin/assignment-run-dispatch] cancel published session={} turn={} action={}",
+                session.getId(), turn.getId(), cancelAction.getCode());
     }
 
     @Transactional(propagation = Propagation.REQUIRED)
@@ -479,18 +877,22 @@ public class VerlaTurnOrchestrator {
 
         // 第一轮对话生成会话标题（isFirstTurn 在创建 turn 之前通过 lastTurnId == null 判断，
         // 比依赖 turnCount 内存值更可靠）
-        if (isFirstTurn) {
+        // Simulation Lab 是单轮、无标题任务；不要额外调一次标题模型。
+        if (isFirstTurn && !"SIMULATION".equals(intent)) {
             spawnTaskNameSession(conv, turn, cmd.getText(), cmd.getAttachmentsJson());
         }
 
         VerlaSession agentSession;
         if (isAssignmentIntent(intent)) {
-            agentSession = spawnAssignmentClarifyInitialSession(conv, turn, intent, Map.of());
+            agentSession = spawnAssignmentInitAndDeepUnderstanding(conv, turn, intent, Map.of());
         } else {
             VerlaCommandAction action = "AI_DETECTION".equals(intent)
                     ? VerlaCommandAction.CMD_DETECTION_RUN
+                    : "SIMULATION".equals(intent)
+                    ? VerlaCommandAction.CMD_SIMULATION_GENERATE
                     : VerlaCommandAction.CMD_HUMANIZER_RUN;
-            agentSession = spawnCapabilitySession(conv, turn, intent, Map.of(), action);
+            agentSession = spawnCapabilitySession(
+                    conv, turn, intent, Map.of(), action, cmd.getAttachmentsJson());
         }
 
         log.info("[Verla] forced capability intent={} convId={}, turnId={}, agentSessionId={}",
@@ -516,11 +918,14 @@ public class VerlaTurnOrchestrator {
         if ("AI_HUMANIZER".equals(n)) {
             return Optional.of("AI_HUMANIZER");
         }
+        if ("SIMULATION".equals(n)) {
+            return Optional.of("SIMULATION");
+        }
         if (isAssignmentIntent(n)) {
             return Optional.of("ASSIGNMENT");
         }
         throw new BusinessException(ApiCode.PARAM_ERROR,
-                "forceIntent must be ASSIGNMENT, AI_DETECTION or AI_HUMANIZER");
+                "forceIntent must be ASSIGNMENT, AI_DETECTION, AI_HUMANIZER or SIMULATION");
     }
 
     // ==========================================================
@@ -660,7 +1065,7 @@ public class VerlaTurnOrchestrator {
         // task_name session 已在 onUserMessage → spawnPlanSession 中创建（首轮时 turnCount 内存旧值==0），
         // 此处无需重复 dispatch，否则第二个 session 的 userText 依赖 DB 查询，可能拿到空值。
 
-        VerlaSession agentSession = spawnAssignmentClarifyInitialSession(
+        VerlaSession agentSession = spawnAssignmentInitAndDeepUnderstanding(
                 conv,
                 turn,
                 intent,
@@ -851,21 +1256,31 @@ public class VerlaTurnOrchestrator {
         List<Map<String, Object>> normalizedAnswers = normalizeAppendAskAnswers(appendAskAnswers);
         VerlaTurn turn = turnRepository.findByIdForUpdate(baseTurn.getId());
 
-        // 同一 turn + formId 已提交过 → 幂等返回第一次结果，避免重复建消息/session 与双跑。
+        // 同一 turn 已提交过 → 幂等返回第一次结果，避免重复建消息/session 与双跑。
+        // 先按 formId 精确匹配；formId 在前端不同加载路径下可能不一致，再按 turn 兜底。
+        VerlaMessage existing = null;
         if (formId != null && !formId.isBlank()) {
-            VerlaMessage existing = messageRepository.findUserClarifyByTurnAndFormIdForUpdate(
-                    turn.getId(), formId);
-            if (existing != null) {
-                log.info("[Verla] finalize duplicate ignored cid={} turnId={} formId={} messageId={}",
-                        conversationId, turn.getId(), formId, existing.getId());
-                return SendMessageResult.builder()
-                        .turnId(turn.getId())
-                        .userMessageId(existing.getId())
-                        .planSessionId(turn.getPlanSessionId())
-                        .agentSessionId(turn.getAgentSessionId())
-                        .build();
-            }
+            existing = messageRepository.findUserClarifyByTurnAndFormIdForUpdate(turn.getId(), formId);
         }
+        if (existing == null) {
+            existing = messageRepository.findUserFinalizeByTurnForUpdate(turn.getId());
+        }
+        if (existing != null) {
+            log.info("[Verla] finalize duplicate ignored cid={} turnId={} formId={} messageId={}",
+                    conversationId, turn.getId(), formId, existing.getId());
+            return SendMessageResult.builder()
+                    .turnId(turn.getId())
+                    .userMessageId(existing.getId())
+                    .planSessionId(turn.getPlanSessionId())
+                    .agentSessionId(turn.getAgentSessionId())
+                    .build();
+        }
+
+        // finalize 请求只带表单可编辑字段；交付物计数来自上一步识别结果，必须合并后再做商业化校验。
+        Map<String, Object> effectiveRequirementForm =
+                mergeRequirementFormWithInferred(turn, requirementForm, reservedFields);
+        assertAssignmentFinalizeEntitlements(userId, conversationId, turn.getId(),
+                normalizeAssignmentRequirementForm(effectiveRequirementForm, reservedFields, normalizedAnswers, null));
 
         String messageText = buildClarifyUserMessageText(
                 "generation", "", reservedFields, normalizedAnswers, requirementForm);
@@ -911,6 +1326,18 @@ public class VerlaTurnOrchestrator {
                 .planSessionId(turn.getPlanSessionId())
                 .agentSessionId(nextSession.getId())
                 .build();
+    }
+
+    /**
+     * 商业化拦截统一在 finalize（confirm/skip）判定，按 额度 &gt; 输出类型 &gt; 文件数 短路，
+     * 保证一次只抛一个可购买错误。签名期不再做套餐判定，否则弹窗会早于追问表单出现。
+     */
+    private void assertAssignmentFinalizeEntitlements(String userId, Long conversationId, Long turnId,
+                                                      Map<String, Object> normalizedRequirementForm) {
+        verlaQuotaService.assertSufficientForAssignmentRun(userId, turnId);
+        EffectiveEntitlements entitlements = entitlementService.getEffectiveEntitlements(userId);
+        entitlementService.assertAssignmentOutputAllowed(entitlements, normalizedRequirementForm);
+        entitlementService.assertAssignmentFileLimit(entitlements, conversationId);
     }
 
     @Transactional(propagation = Propagation.REQUIRED)
@@ -1042,6 +1469,24 @@ public class VerlaTurnOrchestrator {
             s.setUpdatedAt(LocalDateTime.now());
             s.setResultJson(serializeJson(result));
             sessionRepository.save(s);
+        }
+
+        if (VerlaSessionKind.SIMULATION.name().equals(s.getKind())
+                && s.getQuotaLedgerId() == null) {
+            VerlaConversation simulationConversation =
+                    conversationRepository.findById(s.getConversationId());
+            if (simulationConversation != null) {
+                Long simulationLedgerId = verlaQuotaService.recordSimulationUsage(
+                        simulationConversation.getUserId(),
+                        s.getId(),
+                        simulationConversation.getTitle());
+                if (simulationLedgerId != null) {
+                    s.setQuotaLedgerId(simulationLedgerId);
+                    s.setQuotaAmount(1L);
+                    s.setUpdatedAt(LocalDateTime.now());
+                    sessionRepository.save(s);
+                }
+            }
         }
 
         TurnStatus curTurn = TurnStatus.valueOf(turn.getStatus());
@@ -1254,17 +1699,20 @@ public class VerlaTurnOrchestrator {
         }
         VerlaTurn turn = turnRepository.findByIdForUpdate(s.getTurnId());
 
+        // FORM_READY 下发稳定 formId，避免前端在 SSE / 历史恢复两条路径上各自回退出不同 id。
+        Map<String, Object> formPayload = withStableClarifyFormId(result, agentSessionId);
+
         SessionStatus curSess = SessionStatus.valueOf(s.getStatus());
         if (!curSess.isTerminal()) {
             SessionStatus nextSess = sessionStateMachine.next(curSess, SessionEvent.AGENT_COMPLETED);
             s.setStatus(nextSess.name());
             s.setEndedAt(LocalDateTime.now());
             s.setUpdatedAt(LocalDateTime.now());
-            s.setResultJson(serializeJson(result));
+            s.setResultJson(serializeJson(formPayload));
             sessionRepository.save(s);
         }
 
-        String reply = extractAssistantReply(result);
+        String reply = extractAssistantReply(formPayload);
         VerlaMessage assistant = VerlaMessage.builder()
                 .conversationId(turn.getConversationId())
                 .turnId(turn.getId())
@@ -1272,12 +1720,19 @@ public class VerlaTurnOrchestrator {
                 .sourceSessionId(agentSessionId)
                 .textContent(reply == null ? "" : reply)
                 .blocksJson(serializeJson(withEventTypeWithoutStageForFrontend(
-                        result, "ASSIGNMENT_CLARIFY_FORM_READY")))
+                        formPayload, "ASSIGNMENT_CLARIFY_FORM_READY")))
                 .createdAt(LocalDateTime.now())
                 .build();
         messageRepository.save(assistant);
 
         conversationRepository.incrementVersion(turn.getConversationId());
+    }
+
+    /** FORM_READY 下发稳定 formId（按发起表单的 session），供前端实时/历史两条路径共用。 */
+    private Map<String, Object> withStableClarifyFormId(Map<String, Object> payload, Long sessionId) {
+        Map<String, Object> enriched = new LinkedHashMap<>(payload);
+        enriched.putIfAbsent("formId", "form-" + sessionId);
+        return enriched;
     }
 
     @Transactional(propagation = Propagation.REQUIRED)
@@ -1373,47 +1828,31 @@ public class VerlaTurnOrchestrator {
 
         conversationRepository.incrementVersion(turn.getConversationId());
 
-        // Auto-advance: init completion declares a hand-off to deep_understanding
-        // (nextActions), so dispatch CMD_ASSIGNMENT_DEEP_UNDERSTANDING immediately
-        // instead of waiting for the user to pick between the two clarify options.
-        // justCompleted guard prevents duplicate spawning on event replay.
-        if (justCompleted && declaresDeepUnderstandingHandoff(result)) {
-            VerlaConversation conv = conversationRepository.findById(turn.getConversationId());
-            String intent = isAssignmentIntent(turn.getResolvedIntent())
-                    ? turn.getResolvedIntent() : "ASSIGNMENT";
-            Map<String, Object> resolvedSlots = parseSlotsJson(turn.getResolvedSlotsJson());
-            boolean userUnderstood = resolveHandoffUserUnderstood(result);
-            log.info("[Verla] init completed declares deep_understanding hand-off, "
-                            + "auto-spawn turnId={} intent={} userUnderstood={}",
-                    turn.getId(), intent, userUnderstood);
-            spawnAssignmentDeepUnderstandingSession(conv, turn, intent, resolvedSlots, userUnderstood);
-        }
     }
 
-    /**
-     * Whether an init/clarify completion payload declares an automatic hand-off to the
-     * deep-understanding phase via {@code nextActions: ["deep_understanding", ...]}.
-     */
-    private boolean declaresDeepUnderstandingHandoff(Map<String, Object> result) {
-        return result != null
-                && result.get("nextActions") instanceof List<?> actions
-                && actions.stream().anyMatch(a -> "deep_understanding".equals(a));
-    }
-
-    /**
-     * Resolve the {@code userUnderstood} flag the hand-off should dispatch with, read from
-     * {@code nextActionParams.userUnderstood}. Defaults to {@code true} (the original
-     * "start the assignment setup" choice) when unspecified.
-     */
-    private boolean resolveHandoffUserUnderstood(Map<String, Object> result) {
-        if (result != null && result.get("nextActionParams") instanceof Map<?, ?> params) {
-            Object value = params.get("userUnderstood");
-            if (value != null) {
-                return Boolean.TRUE.equals(value) || "true".equals(String.valueOf(value));
-            }
-        }
-        return true;
-    }
+    // req:MIG-001 本方法与 main 的调用点一并缺席 —— release 在 continueAssignmentClarify 里用它做
+    // 「同一 turn 只允许一条在途 deep_understanding」的单飞保护，main 的 continueAssignmentClarify 没有该调用。
+    // 并行派发后 auto-advance hand-off 被删除，此处暂时没有调用者，先注释保留，等单飞保护那次提交一起恢复。
+    // 恢复时取消注释即可（实现与 release/2.1.0 逐字一致）。
+    //   /**
+    //    * 同一 turn 是否已有「在途」的 deep_understanding session。
+    //    * <p>
+    //    * 用于理解阶段的单飞保护：等待表单期间用户重复发消息时，不能再为同一 turn spawn 第二条
+    //    * deep_understanding（否则多条 deep 并发、抢网关、拖慢表单返回）。判定方式：该 turn 下存在
+    //    * 非终态 session，且该 session 的派发命令是 {@code cmd.assignment.deep_understanding}
+    //    * （session 的 kind/featureCode 无法区分 init/deep，派发命令动作才是唯一判据）。
+    //    * <p>
+    //    * 只挡「deep 在途」而非「任何 session 在途」：这样首个携带作业要求的 deepen 在 INIT 期间
+    //    * 仍可正常派发（避免丢掉用户输入），而重复的 deepen 会被拦下。合法的“填表后补充材料”
+    //    * 不受影响——此时上一轮 session 已终态（SUCCEEDED）。
+    //    */
+    //   private boolean hasInFlightDeepUnderstandingSession(Long turnId) {
+    //       String deepAction = VerlaCommandAction.CMD_ASSIGNMENT_DEEP_UNDERSTANDING.getCode();
+    //       return sessionRepository.findByTurn(turnId).stream()
+    //               .filter(s -> s.getStatus() != null && !SessionStatus.valueOf(s.getStatus()).isTerminal())
+    //               .anyMatch(s -> mqOutboxService.findLatestStatusBySessionIdAndActions(
+    //                       s.getId(), List.of(deepAction)) != null);
+    //   }
 
     /**
      * AGENT_FAILED：agent session FAILED + turn FAILED。
@@ -1782,6 +2221,16 @@ public class VerlaTurnOrchestrator {
         return s;
     }
 
+    /** 派发 assignment init 与 DU；先 init 后 DU，两个 session/correlationId 各自独立。 */
+    private VerlaSession spawnAssignmentInitAndDeepUnderstanding(VerlaConversation conv, VerlaTurn turn,
+                                                                  String intent,
+                                                                  Map<String, Object> resolvedSlots) {
+        VerlaSession initSession = spawnAssignmentClarifyInitialSession(conv, turn, intent, resolvedSlots);
+        spawnAssignmentDeepUnderstandingSession(conv, turn, intent, resolvedSlots,
+                DEFAULT_DU_USER_UNDERSTOOD);
+        return initSession;
+    }
+
     private VerlaSession spawnAssignmentDeepUnderstandingSession(VerlaConversation conv, VerlaTurn turn,
                                                                   String intent,
                                                                   Map<String, Object> resolvedSlots,
@@ -1813,12 +2262,6 @@ public class VerlaTurnOrchestrator {
             TurnStatus next = turnStateMachine.next(curTurn, TurnEvent.START_AGENT);
             turn.setStatus(next.name());
         }
-        turn.setActiveSessionId(s.getId());
-        turn.setAgentSessionId(s.getId());
-        turn.setUpdatedAt(LocalDateTime.now());
-        turn.setLastProgressAt(LocalDateTime.now());
-        turnRepository.save(turn);
-
         VerlaCommandEnvelope env = buildAssignmentDeepUnderstandingEnvelope(
                 conv, turn, s, intent, resolvedSlots, userUnderstood);
         mqOutboxService.createVerlaCommand(env, commandExchange,
@@ -1868,8 +2311,6 @@ public class VerlaTurnOrchestrator {
 
         EffectiveEntitlements entitlements = entitlementService.getEffectiveEntitlements(
                 conv == null ? null : conv.getUserId());
-        // [hotfix/outputtype] 暂时绕过套餐产出类型检查
-        // entitlementService.assertAssignmentOutputAllowed(entitlements, normalizedRequirementForm);
 
         // ✦ 商业化扣费：CMD_ASSIGNMENT_CLARIFY 派发前（finalize 确认生成）同事务扣 1 个 task_create；
         //    余额不足抛 InsufficientQuotaException；outbox 尚未写入，整事务回滚不会产生「钱扣了命令没发」。
@@ -1931,10 +2372,7 @@ public class VerlaTurnOrchestrator {
                 entitlements.allowedOutputTypes());
         log.info("[Verla] assignment auto-run entitlement check conversationId={} turnId={} sessionId={} diagnostics={}",
                 turn.getConversationId(), turn.getId(), s.getId(), diagnostics);
-        // [hotfix/outputtype] 暂时绕过套餐产出类型检查
-        // entitlementService.assertAssignmentOutputAllowed(
-        //         entitlements,
-        //         castMap(normalizedFinalClarifyResult.get("requirementForm")));
+        // 权益已在 finalize 入口判定并扣费，run 阶段不重复拦截，避免扣费后才失败。
 
         // ✦ 商业化：run 阶段不重复扣费，继承 finalize 阶段已绑定的 quota_ledger（保证 run 失败可退款）。
         verlaQuotaService.inheritAssignmentQuotaLedger(s.getId(), turn.getId());
@@ -1957,6 +2395,13 @@ public class VerlaTurnOrchestrator {
     private VerlaSession spawnCapabilitySession(VerlaConversation conv, VerlaTurn turn,
                                                String intent, Map<String, Object> resolvedSlots,
                                                VerlaCommandAction commandAction) {
+        return spawnCapabilitySession(conv, turn, intent, resolvedSlots, commandAction, null);
+    }
+
+    private VerlaSession spawnCapabilitySession(VerlaConversation conv, VerlaTurn turn,
+                                               String intent, Map<String, Object> resolvedSlots,
+                                               VerlaCommandAction commandAction,
+                                               String attachmentsJson) {
         if (turn.getAgentSessionId() != null) {
             log.info("[Verla] capability already dispatched turnId={} agentSessionId={}, skip duplicate",
                     turn.getId(), turn.getAgentSessionId());
@@ -1966,7 +2411,9 @@ public class VerlaTurnOrchestrator {
         VerlaSession s = VerlaSession.builder()
                 .conversationId(conv == null ? turn.getConversationId() : conv.getId())
                 .turnId(turn.getId())
-                .kind(VerlaSessionKind.ASSIGNMENT.name())
+                .kind(("SIMULATION".equals(intent)
+                        ? VerlaSessionKind.SIMULATION
+                        : VerlaSessionKind.ASSIGNMENT).name())
                 .featureCode(intent)
                 .status(SessionStatus.CREATED.name())
                 .correlationId("placeholder")
@@ -2032,7 +2479,7 @@ public class VerlaTurnOrchestrator {
 
         VerlaCommandEnvelope env = buildCapabilityEnvelope(
                 conv, turn, s, intent, resolvedSlots, commandAction,
-                userText, matchedHumanizer);
+                userText, matchedHumanizer, attachmentsJson);
         mqOutboxService.createVerlaCommand(env, commandExchange, commandAction.getCode());
         log.info("[Verla] dispatched {} turnId={} sessionId={} matchedHumanizer={}",
                 commandAction.getCode(), turn.getId(), s.getId(), matchedHumanizer);
@@ -2116,6 +2563,11 @@ public class VerlaTurnOrchestrator {
     // helpers
     // ==========================================================
 
+    private static boolean isRecoverableFirstSubmit(SendMessageCommand cmd) {
+        String id = cmd.getClientMessageId();
+        return id != null && id.length() == 60 && id.startsWith("assignment-first-submit-");
+    }
+
     private VerlaMessage insertUserMessagePlaceholder(Long conversationId, SendMessageCommand cmd) {
         VerlaMessage m = VerlaMessage.builder()
                 .conversationId(conversationId)
@@ -2123,6 +2575,8 @@ public class VerlaTurnOrchestrator {
                 .role("user")
                 .textContent(cmd.getText())
                 .attachmentsJson(cmd.getAttachmentsJson())
+                .metaJson(isRecoverableFirstSubmit(cmd)
+                        ? serializeJson(Map.of("assignmentFirstSubmitId", cmd.getClientMessageId())) : null)
                 .createdAt(LocalDateTime.now())
                 .build();
         return messageRepository.save(m);
@@ -2344,12 +2798,16 @@ public class VerlaTurnOrchestrator {
                                                         Map<String, Object> slots,
                                                         VerlaCommandAction action,
                                                         String userMessageText,
-                                                        boolean matchedHumanizer) {
+                                                        boolean matchedHumanizer,
+                                                        String attachmentsJson) {
         Map<String, Object> payload = new HashMap<>();
         payload.put("agentType", intent);
         payload.put("slots", slots == null ? Map.of() : slots);
         if (userMessageText != null && !userMessageText.isBlank()) {
             payload.put("userText", userMessageText.trim());
+        }
+        if (attachmentsJson != null && !attachmentsJson.isBlank()) {
+            payload.put("attachmentsJson", attachmentsJson);
         }
         if (action == VerlaCommandAction.CMD_DETECTION_RUN && matchedHumanizer) {
             payload.put("matchedHumanizer", true);
@@ -2416,12 +2874,13 @@ public class VerlaTurnOrchestrator {
     }
 
     private VerlaCommandEnvelope buildAgentRunCancelEnvelope(VerlaConversation conv, VerlaTurn turn,
-                                                             VerlaSession session) {
+                                                             VerlaSession session,
+                                                             VerlaCommandAction action) {
         Map<String, Object> payload = new HashMap<>();
         payload.put("sessionId", session.getId());
         payload.put("turnId", turn.getId());
 
-        return baseEnvelope(VerlaCommandAction.CMD_AGENT_CANCEL, conv, turn, session)
+        return baseEnvelope(action, conv, turn, session)
                 .payload(payload)
                 .build();
     }
@@ -2597,6 +3056,39 @@ public class VerlaTurnOrchestrator {
             }
         }
         return Map.of();
+    }
+
+    /**
+     * 取本 turn 最近一次识别（deep_understanding / clarify）产出的 requirementForm。
+     * finalize 请求只回传表单字段，deliverable_count 等推断字段只存在于该结果里。
+     */
+    private Map<String, Object> findLatestInferredRequirementForm(VerlaTurn turn) {
+        List<VerlaSession> sessions = sessionRepository.findByTurn(turn.getId());
+        for (int i = sessions.size() - 1; i >= 0; i--) {
+            VerlaSession session = sessions.get(i);
+            if (!VerlaSessionKind.ASSIGNMENT.name().equals(session.getKind())) {
+                continue;
+            }
+            Map<String, Object> result = parseSlotsJson(session.getResultJson());
+            Map<String, Object> requirementForm = castMap(result.get("requirementForm"));
+            if (!requirementForm.isEmpty()) {
+                return requirementForm;
+            }
+        }
+        return Map.of();
+    }
+
+    private Map<String, Object> mergeRequirementFormWithInferred(VerlaTurn turn,
+                                                                 Map<String, Object> requirementForm,
+                                                                 Map<String, Object> reservedFields) {
+        Map<String, Object> merged = new LinkedHashMap<>(findLatestInferredRequirementForm(turn));
+        if (requirementForm != null) {
+            merged.putAll(requirementForm);
+        }
+        if (reservedFields != null) {
+            merged.putAll(reservedFields);
+        }
+        return merged;
     }
 
     private static boolean isAssignmentIntent(String intent) {

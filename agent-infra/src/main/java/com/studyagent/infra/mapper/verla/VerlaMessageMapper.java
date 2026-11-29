@@ -9,6 +9,15 @@ import java.util.List;
 
 public interface VerlaMessageMapper extends BaseMapper<VerlaMessageEntity> {
 
+    @Select("""
+            SELECT * FROM verla_messages
+            WHERE conversation_id = #{conversationId} AND role = 'user'
+              AND JSON_UNQUOTE(JSON_EXTRACT(meta_json, '$.assignmentFirstSubmitId')) = #{submitId}
+            LIMIT 1 FOR UPDATE
+            """)
+    VerlaMessageEntity selectAssignmentFirstSubmit(@Param("conversationId") Long conversationId,
+                                                   @Param("submitId") String submitId);
+
     /**
      * 主对话消息分页。文件对话 / 作业追问消息写入同表，但用 meta_json.scene
      * （FILE_CHAT / ASSIGNMENT_CHAT）隔离，不进入主聊天历史。
@@ -77,6 +86,21 @@ public interface VerlaMessageMapper extends BaseMapper<VerlaMessageEntity> {
     VerlaMessageEntity selectUserClarifyByTurnAndFormIdForUpdate(
             @Param("turnId") Long turnId,
             @Param("formId") String formId);
+
+    /**
+     * 同一 turn 的作业澄清提交（不依赖 formId），finalize 幂等的最终兜底。
+     * <p>
+     * 前端 formId 在实时 SSE / 历史恢复两条路径上可能不一致，按 turn 兜底可避免
+     * 同一张表单因 formId 不同而重复提交。finalize 消息必定写 requirementForm；
+     * continue（deep_understanding / setup）消息没有该键，不会被误命中。
+     */
+    @Select("SELECT * FROM verla_messages "
+            + "WHERE turn_id = #{turnId} "
+            + "AND role = 'user' "
+            + "AND JSON_UNQUOTE(JSON_EXTRACT(blocks_json, '$.phase')) = 'assignment_clarify' "
+            + "AND JSON_CONTAINS_PATH(blocks_json, 'one', '$.requirementForm') "
+            + "ORDER BY id ASC LIMIT 1 FOR UPDATE")
+    VerlaMessageEntity selectUserFinalizeByTurnForUpdate(@Param("turnId") Long turnId);
 
     /**
      * 批量取每个 conversation 第一条 user 主对话消息（scene 过滤与 selectByCursor 一致）。

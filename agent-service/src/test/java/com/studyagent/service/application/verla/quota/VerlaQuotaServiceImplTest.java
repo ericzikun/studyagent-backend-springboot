@@ -377,7 +377,7 @@ class VerlaQuotaServiceImplTest {
     void assertSufficientForAssignmentRun_passes_whenExempt() {
         ReflectionTestUtils.setField(service, "quotaEnabled", false);
 
-        assertDoesNotThrow(() -> service.assertSufficientForAssignmentRun("user_abc"));
+        assertDoesNotThrow(() -> service.assertSufficientForAssignmentRun("user_abc", 22L));
         verifyNoInteractions(quotaDomainService);
     }
 
@@ -386,7 +386,7 @@ class VerlaQuotaServiceImplTest {
         when(quotaDomainService.canConsume("user_abc", FeatureCode.TASK_CREATE.getCode(), 1))
                 .thenReturn(true);
 
-        assertDoesNotThrow(() -> service.assertSufficientForAssignmentRun("user_abc"));
+        assertDoesNotThrow(() -> service.assertSufficientForAssignmentRun("user_abc", 22L));
         verify(quotaDomainService, never()).consume(anyString(), anyString(), anyLong(), anyString(), anyString(), any());
         verify(quotaDomainService, never()).consume(anyString(), anyString(), anyLong(), anyString(), anyString(), any(), any());
     }
@@ -399,12 +399,28 @@ class VerlaQuotaServiceImplTest {
                 .thenReturn(balance(0));
 
         InsufficientQuotaException ex = assertThrows(InsufficientQuotaException.class,
-                () -> service.assertSufficientForAssignmentRun("user_abc"));
+                () -> service.assertSufficientForAssignmentRun("user_abc", 22L));
         assertEquals("user_abc", ex.getData().getClerkUserId());
         assertEquals("assignment", ex.getData().getPurchaseProductId());
         assertEquals("assignment_generate", ex.getData().getBlockedAction());
         verify(quotaDomainService, never()).consume(anyString(), anyString(), anyLong(), anyString(), anyString(), any());
         verify(quotaDomainService, never()).consume(anyString(), anyString(), anyLong(), anyString(), anyString(), any(), any());
+    }
+
+    @Test
+    void assertSufficientForAssignmentRun_passes_whenTurnAlreadyCharged() {
+        VerlaSession charged = VerlaSession.builder()
+                .id(10L)
+                .turnId(22L)
+                .quotaLedgerId(777L)
+                .quotaAmount(1L)
+                .build();
+        when(sessionRepository.findByTurn(22L)).thenReturn(List.of(charged));
+        when(quotaDomainService.canConsume("user_abc", FeatureCode.TASK_CREATE.getCode(), 1))
+                .thenReturn(false);
+
+        assertDoesNotThrow(() -> service.assertSufficientForAssignmentRun("user_abc", 22L));
+        verifyNoInteractions(quotaDomainService);
     }
 
     // ---------------------- WordCounter ----------------------
@@ -421,5 +437,42 @@ class VerlaQuotaServiceImplTest {
         assertEquals(0L, wordCounter.countWords(""));
         assertEquals(0L, wordCounter.countWords("   "));
         assertEquals(0L, wordCounter.countWords(null));
+    }
+
+    @Test
+    void recordSimulationUsageWritesDisplayOnlyConsumeRow() {
+        when(quotaDomainService.recordUsageLedger(
+                eq("user_sim"),
+                eq("simulation"),
+                eq(1L),
+                eq("simulation_session"),
+                eq("42"),
+                any(),
+                eq("simulation_session:42"))).thenReturn(99L);
+
+        Long ledgerId = service.recordSimulationUsage("user_sim", 42L, "Pendulum lab");
+
+        assertEquals(99L, ledgerId);
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Map<String, Object>> ctxCaptor = ArgumentCaptor.forClass(Map.class);
+        verify(quotaDomainService).recordUsageLedger(
+                eq("user_sim"),
+                eq("simulation"),
+                eq(1L),
+                eq("simulation_session"),
+                eq("42"),
+                ctxCaptor.capture(),
+                eq("simulation_session:42"));
+        assertEquals("Pendulum lab", ctxCaptor.getValue().get("title"));
+        assertEquals(42L, ctxCaptor.getValue().get("session_id"));
+    }
+
+    @Test
+    void recordSimulationUsageSwallowsLedgerFailures() {
+        when(quotaDomainService.recordUsageLedger(
+                anyString(), anyString(), anyLong(), anyString(), anyString(), any(), anyString()))
+                .thenThrow(new RuntimeException("ledger down"));
+
+        assertNull(service.recordSimulationUsage("user_sim", 7L, null));
     }
 }

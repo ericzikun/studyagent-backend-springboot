@@ -142,6 +142,9 @@ public class StripeBillingWebhookService {
     private final BillingPricingService pricingService;
     private final ZonePricingSelectionService zonePricing;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.studyagent.infra.service.simulation.SimulationPassService simulationPassService;
+
     @Value("${billing.payment-grace-days:3}")
     private int paymentGraceDays = 3;
 
@@ -175,6 +178,7 @@ public class StripeBillingWebhookService {
                 || IntroTrialPlans.PURCHASE_TYPE_PRO_TRIAL_ONCE.equals(purchaseType)
                 || "addon".equals(purchaseType)
                 || "study_pass".equals(purchaseType)
+                || com.studyagent.infra.service.simulation.SimulationPassService.PURCHASE_TYPE.equals(purchaseType)
                 || "subscription_upgrade_manual".equals(purchaseType)
                 || "subscription_replacement".equals(purchaseType);
     }
@@ -569,6 +573,18 @@ public class StripeBillingWebhookService {
         Map<String, String> metadata = session.getMetadata();
         String purchaseType = metadata.get("purchase_type");
         String clerkUserId = firstNonBlank(metadata.get("clerk_user_id"), session.getClientReferenceId());
+        if (com.studyagent.infra.service.simulation.SimulationPassService.PURCHASE_TYPE.equals(purchaseType)) {
+            if (!"paid".equals(session.getPaymentStatus())) {
+                log.info("Simulation Lab pass checkout is not paid yet: session={}, payment_status={}",
+                        session.getId(), session.getPaymentStatus());
+                return;
+            }
+            if (simulationPassService == null) {
+                throw new IllegalStateException("SimulationPassService unavailable for pass fulfill");
+            }
+            simulationPassService.fulfillCheckout(clerkUserId, session);
+            return;
+        }
         if (IntroTrialPlans.PURCHASE_TYPE_PRO_TRIAL_ONCE.equals(purchaseType)) {
             if (!"paid".equals(session.getPaymentStatus())) {
                 log.info("Pro Trial Checkout is not paid yet: session={}, payment_status={}",
@@ -1713,6 +1729,10 @@ public class StripeBillingWebhookService {
             return;
         }
         String previousPlanCode = existing == null ? null : existing.getPlanCode();
+        // applySubscription normalizes deleted rows (period and plan fields become null),
+        // so capture the simulation quota window before the mutation for the clear ledger.
+        LocalDateTime previousQuotaPeriodStart = existing == null ? null : existing.getQuotaPeriodStart();
+        LocalDateTime previousQuotaPeriodEnd = existing == null ? null : existing.getQuotaPeriodEnd();
 
         ResolvedSubscriptionPlan resolved = deleted ? null : resolveSubscriptionPlan(subscription);
         SubscriptionPlanEntity plan = resolved == null ? null : resolved.plan();
@@ -1753,7 +1773,10 @@ public class StripeBillingWebhookService {
                     clerkUserId,
                     subscription.getId(),
                     previousPlanCode,
-                    "subscription:" + subscription.getId() + ":deleted");
+                    "subscription:" + subscription.getId() + ":deleted",
+                    previousQuotaPeriodStart,
+                    previousQuotaPeriodEnd,
+                    "UTC");
             quotaGateway().pauseAddons(
                     clerkUserId,
                     subscription.getId(),

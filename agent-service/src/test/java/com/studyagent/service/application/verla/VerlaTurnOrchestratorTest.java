@@ -6,6 +6,9 @@ import com.studyagent.common.analytics.AnalyticsEvents;
 import com.studyagent.common.analytics.AnalyticsService;
 import com.studyagent.common.api.ApiCode;
 import com.studyagent.common.exception.BusinessException;
+import com.studyagent.common.exception.CommercialBlockData;
+import com.studyagent.common.exception.InsufficientQuotaData;
+import com.studyagent.common.exception.InsufficientQuotaException;
 import com.studyagent.common.verla.enums.VerlaSessionKind;
 import com.studyagent.service.application.MqOutboxService;
 import com.studyagent.service.application.verla.entitlement.EffectiveEntitlements;
@@ -37,6 +40,8 @@ import com.studyagent.service.domain.verla.state.TurnStatus;
 import com.studyagent.service.application.verla.dto.PlanConfirmResult;
 import com.studyagent.service.application.verla.dto.SendMessageResult;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import java.time.LocalDateTime;
@@ -48,6 +53,7 @@ import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -491,7 +497,7 @@ class VerlaTurnOrchestratorTest {
         assertEquals(1001L, result.getAgentSessionId());
         MqOutbox clarifyCommand = mqOutboxRepository.findSavedByAction("cmd.assignment.init");
         assertNotNull(clarifyCommand);
-        Mockito.verify(quotaService, Mockito.never()).assertSufficientForAssignmentRun("user_1");
+        Mockito.verify(quotaService, Mockito.never()).assertSufficientForAssignmentRun(Mockito.eq("user_1"), Mockito.any());
     }
 
     @Test
@@ -547,7 +553,43 @@ class VerlaTurnOrchestratorTest {
         assertEquals(1001L, result.getAgentSessionId());
         MqOutbox clarifyCommand = mqOutboxRepository.findSavedByAction("cmd.assignment.init");
         assertNotNull(clarifyCommand);
-        Mockito.verify(quotaService, Mockito.never()).assertSufficientForAssignmentRun("user_1");
+        Mockito.verify(quotaService, Mockito.never()).assertSufficientForAssignmentRun(Mockito.eq("user_1"), Mockito.any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void assignment_first_submit_retry_reuses_the_user_message_and_turn(boolean explicitAssignment) {
+        FakeSessionRepository sessions = new FakeSessionRepository();
+        FakeTurnRepository turns = new FakeTurnRepository();
+        FakeMessageRepository messages = new FakeMessageRepository();
+        FakeConversationRepository conversations = new FakeConversationRepository();
+        FakeMqOutboxRepository outbox = new FakeMqOutboxRepository();
+        ObjectMapper json = new ObjectMapper().registerModule(new JavaTimeModule());
+        VerlaTurnOrchestrator orchestrator = new VerlaTurnOrchestrator(
+                new VerlaConversationService(conversations, messages, new ConversationStateMachine(), json),
+                conversations, turns, sessions, messages, new NoopAttachmentRepository(),
+                new NoopArtifactRepository(), null, new TurnStateMachine(), new SessionStateMachine(),
+                new MqOutboxService(outbox, event -> {}, json), json,
+                new NoopQuotaService(), mockEntitlementService(), null, event -> {}, mockAnalyticsService());
+
+        conversations.conversation = VerlaConversation.builder().id(74L).userId("user_1")
+                .status(ConversationStatus.ACTIVE.getDbValue()).build();
+        SendMessageCommand command = SendMessageCommand.builder()
+                .conversationId(74L).userId("user_1").text("Use the attached file.")
+                .forceIntent(explicitAssignment ? "ASSIGNMENT" : null)
+                .clientMessageId("assignment-first-submit-78a4225b-5530-4335-a7c3-c90720dee3ce")
+                .attachmentsJson("[{\"objectId\":\"att_file\"}]")
+                .build();
+
+        SendMessageResult accepted = orchestrator.onUserMessage(command);
+        SendMessageResult retried = orchestrator.onUserMessage(command);
+
+        assertEquals(accepted.getUserMessageId(), retried.getUserMessageId());
+        assertEquals(accepted.getTurnId(), retried.getTurnId());
+        assertEquals(accepted.getAgentSessionId(), retried.getAgentSessionId());
+        assertEquals(accepted.getPlanSessionId(), retried.getPlanSessionId());
+        assertEquals(1, messages.savedMessages.size());
+        assertEquals(command.getAttachmentsJson(), messages.savedMessages.get(0).getAttachmentsJson());
     }
 
     @Test
@@ -612,7 +654,285 @@ class VerlaTurnOrchestratorTest {
                         Map.of("deliverable_count", Map.of("markdown", 0, "ppt", 1, "code", 0)),
                         List.of(),
                         null));
-        Mockito.verifyNoInteractions(quotaService);
+        Mockito.verify(quotaService, Mockito.never()).consumeForAssignmentRun(Mockito.any());
+    }
+
+    @Test
+    void finalizeAssignmentClarify_mergesInferredDeliverableCountBeforeEntitlementGate() throws Exception {
+        FakeSessionRepository sessionRepository = new FakeSessionRepository();
+        FakeTurnRepository turnRepository = new FakeTurnRepository();
+        FakeMessageRepository messageRepository = new FakeMessageRepository();
+        FakeConversationRepository conversationRepository = new FakeConversationRepository();
+        FakeMqOutboxRepository mqOutboxRepository = new FakeMqOutboxRepository();
+        ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        MqOutboxService mqOutboxService = new MqOutboxService(mqOutboxRepository, event -> { }, objectMapper);
+        VerlaConversationService conversationService = new VerlaConversationService(
+                conversationRepository, messageRepository, new ConversationStateMachine(), new com.fasterxml.jackson.databind.ObjectMapper());
+        VerlaQuotaService quotaService = Mockito.mock(VerlaQuotaService.class);
+        EntitlementService entitlementService = Mockito.mock(EntitlementService.class);
+        Mockito.when(entitlementService.getEffectiveEntitlements("free_user"))
+                .thenReturn(new EffectiveEntitlements("free", "free", 3, 3, Set.of("writing")));
+        Mockito.doAnswer(invocation -> {
+                    Map<?, ?> form = invocation.getArgument(1);
+                    Map<?, ?> deliverableCount = (Map<?, ?>) form.get("deliverable_count");
+                    assertNotNull(deliverableCount);
+                    assertEquals(1, ((Number) deliverableCount.get("ppt")).intValue());
+                    throw new BusinessException(ApiCode.OUTPUT_TYPE_NOT_ALLOWED);
+                })
+                .when(entitlementService)
+                .assertAssignmentOutputAllowed(Mockito.any(EffectiveEntitlements.class), Mockito.anyMap());
+        VerlaTurnOrchestrator orchestrator = new VerlaTurnOrchestrator(
+                conversationService,
+                conversationRepository,
+                turnRepository,
+                sessionRepository,
+                messageRepository,
+                new NoopAttachmentRepository(),
+                new NoopArtifactRepository(),
+                null,
+                new TurnStateMachine(),
+                new SessionStateMachine(),
+                mqOutboxService,
+                objectMapper,
+                quotaService,
+                entitlementService,
+                null,
+                event -> {},
+                mockAnalyticsService());
+
+        conversationRepository.conversation = VerlaConversation.builder()
+                .id(74L)
+                .userId("free_user")
+                .status(ConversationStatus.ACTIVE.getDbValue())
+                .build();
+        turnRepository.turn = VerlaTurn.builder()
+                .id(700L)
+                .conversationId(74L)
+                .userMessageId(901L)
+                .resolvedIntent("ASSIGNMENT")
+                .status(TurnStatus.PLANNING.name())
+                .build();
+        sessionRepository.sessionsByTurn = List.of(VerlaSession.builder()
+                .id(880L)
+                .turnId(700L)
+                .kind(VerlaSessionKind.ASSIGNMENT.name())
+                .status(SessionStatus.SUCCEEDED.name())
+                .resultJson(objectMapper.writeValueAsString(Map.of(
+                        "requirementForm", Map.of(
+                                "subject", "Marketing",
+                                "deliverable_count", Map.of("markdown", 1, "ppt", 1, "code", 0)))))
+                .build());
+
+        assertThrows(BusinessException.class,
+                () -> orchestrator.finalizeAssignmentClarify(
+                        "free_user",
+                        74L,
+                        null,
+                        "form-inferred-ppt",
+                        "PPT inferred from request",
+                        Map.of("subject", "Marketing"),
+                        List.of(),
+                        Map.of("subject", "Marketing", "academic_level", "University"),
+                        List.of(),
+                        null));
+        assertNull(messageRepository.saved);
+        assertNull(mqOutboxRepository.findSavedByAction("cmd.assignment.clarify"));
+        Mockito.verify(quotaService, Mockito.never()).consumeForAssignmentRun(Mockito.any());
+    }
+
+    @Test
+    void finalizeAssignmentClarify_quotaShortageWinsOverOutputTypeAndFileLimit() {
+        FakeMessageRepository messageRepository = new FakeMessageRepository();
+        FakeConversationRepository conversationRepository = new FakeConversationRepository();
+        FakeTurnRepository turnRepository = new FakeTurnRepository();
+        FakeMqOutboxRepository mqOutboxRepository = new FakeMqOutboxRepository();
+        ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        VerlaQuotaService quotaService = Mockito.mock(VerlaQuotaService.class);
+        Mockito.doThrow(new InsufficientQuotaException("insufficient", InsufficientQuotaData.builder()
+                        .clerkUserId("free_user")
+                        .purchaseProductId("assignment")
+                        .blockedAction("assignment_generate")
+                        .build()))
+                .when(quotaService).assertSufficientForAssignmentRun("free_user", 700L);
+        EntitlementService entitlementService = Mockito.mock(EntitlementService.class);
+        VerlaTurnOrchestrator orchestrator = new VerlaTurnOrchestrator(
+                new VerlaConversationService(conversationRepository, messageRepository,
+                        new ConversationStateMachine(), new com.fasterxml.jackson.databind.ObjectMapper()),
+                conversationRepository,
+                turnRepository,
+                new FakeSessionRepository(),
+                messageRepository,
+                new NoopAttachmentRepository(),
+                new NoopArtifactRepository(),
+                null,
+                new TurnStateMachine(),
+                new SessionStateMachine(),
+                new MqOutboxService(mqOutboxRepository, event -> { }, objectMapper),
+                objectMapper,
+                quotaService,
+                entitlementService,
+                null,
+                event -> {},
+                mockAnalyticsService());
+        conversationRepository.conversation = VerlaConversation.builder()
+                .id(74L)
+                .userId("free_user")
+                .status(ConversationStatus.ACTIVE.getDbValue())
+                .build();
+        turnRepository.turn = VerlaTurn.builder()
+                .id(700L)
+                .conversationId(74L)
+                .userMessageId(901L)
+                .resolvedIntent("ASSIGNMENT")
+                .status(TurnStatus.PLANNING.name())
+                .build();
+
+        InsufficientQuotaException ex = assertThrows(InsufficientQuotaException.class,
+                () -> orchestrator.finalizeAssignmentClarify(
+                        "free_user", 74L, null, "form-quota", "Quota first",
+                        Map.of(), List.of(),
+                        Map.of("deliverable_count", Map.of("markdown", 0, "ppt", 1, "code", 0)),
+                        List.of(), null));
+
+        assertEquals("assignment_generate", ex.getData().getBlockedAction());
+        Mockito.verifyNoInteractions(entitlementService);
+        Mockito.verify(quotaService, Mockito.never()).consumeForAssignmentRun(Mockito.any());
+        assertTrue(messageRepository.savedMessages.isEmpty());
+        assertNull(mqOutboxRepository.findSavedByAction("cmd.assignment.clarify"));
+    }
+
+    @Test
+    void finalizeAssignmentClarify_outputTypeWinsOverFileLimit() {
+        FakeMessageRepository messageRepository = new FakeMessageRepository();
+        FakeConversationRepository conversationRepository = new FakeConversationRepository();
+        FakeTurnRepository turnRepository = new FakeTurnRepository();
+        FakeMqOutboxRepository mqOutboxRepository = new FakeMqOutboxRepository();
+        ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        VerlaQuotaService quotaService = Mockito.mock(VerlaQuotaService.class);
+        EntitlementService entitlementService = Mockito.mock(EntitlementService.class);
+        EffectiveEntitlements entitlements = new EffectiveEntitlements("free", "free", 3, 3, Set.of("writing"));
+        Mockito.when(entitlementService.getEffectiveEntitlements("free_user")).thenReturn(entitlements);
+        Mockito.doThrow(new BusinessException(ApiCode.OUTPUT_TYPE_NOT_ALLOWED))
+                .when(entitlementService).assertAssignmentOutputAllowed(
+                        Mockito.any(EffectiveEntitlements.class), Mockito.anyMap());
+        Mockito.doThrow(BusinessException.withData(ApiCode.FILE_LIMIT_REACHED, CommercialBlockData.builder()
+                        .blockedAction("assignment_generate")
+                        .build()))
+                .when(entitlementService).assertAssignmentFileLimit(Mockito.any(), Mockito.any());
+        VerlaTurnOrchestrator orchestrator = new VerlaTurnOrchestrator(
+                new VerlaConversationService(conversationRepository, messageRepository,
+                        new ConversationStateMachine(), new com.fasterxml.jackson.databind.ObjectMapper()),
+                conversationRepository,
+                turnRepository,
+                new FakeSessionRepository(),
+                messageRepository,
+                new NoopAttachmentRepository(),
+                new NoopArtifactRepository(),
+                null,
+                new TurnStateMachine(),
+                new SessionStateMachine(),
+                new MqOutboxService(mqOutboxRepository, event -> { }, objectMapper),
+                objectMapper,
+                quotaService,
+                entitlementService,
+                null,
+                event -> {},
+                mockAnalyticsService());
+        conversationRepository.conversation = VerlaConversation.builder()
+                .id(74L)
+                .userId("free_user")
+                .status(ConversationStatus.ACTIVE.getDbValue())
+                .build();
+        turnRepository.turn = VerlaTurn.builder()
+                .id(700L)
+                .conversationId(74L)
+                .userMessageId(901L)
+                .resolvedIntent("ASSIGNMENT")
+                .status(TurnStatus.PLANNING.name())
+                .build();
+
+        BusinessException ex = assertThrows(BusinessException.class,
+                () -> orchestrator.finalizeAssignmentClarify(
+                        "free_user", 74L, null, "form-output", "Output type first",
+                        Map.of(), List.of(),
+                        Map.of("deliverable_count", Map.of("markdown", 0, "ppt", 1, "code", 0)),
+                        List.of(), null));
+
+        assertEquals(ApiCode.OUTPUT_TYPE_NOT_ALLOWED.getCode(), ex.getCode());
+        Mockito.verify(quotaService).assertSufficientForAssignmentRun("free_user", 700L);
+        Mockito.verify(entitlementService, Mockito.never()).assertAssignmentFileLimit(Mockito.any(), Mockito.any());
+        Mockito.verify(quotaService, Mockito.never()).consumeForAssignmentRun(Mockito.any());
+        assertTrue(messageRepository.savedMessages.isEmpty());
+    }
+
+    @Test
+    void finalizeAssignmentClarify_fileLimitBlocksAtFinalizeWithPurchasePayload() {
+        FakeMessageRepository messageRepository = new FakeMessageRepository();
+        FakeConversationRepository conversationRepository = new FakeConversationRepository();
+        FakeTurnRepository turnRepository = new FakeTurnRepository();
+        FakeMqOutboxRepository mqOutboxRepository = new FakeMqOutboxRepository();
+        ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        VerlaQuotaService quotaService = Mockito.mock(VerlaQuotaService.class);
+        EntitlementService entitlementService = Mockito.mock(EntitlementService.class);
+        EffectiveEntitlements entitlements = new EffectiveEntitlements("free", "free", 3, 3, Set.of("writing"));
+        Mockito.when(entitlementService.getEffectiveEntitlements("free_user")).thenReturn(entitlements);
+        Mockito.doThrow(BusinessException.withData(ApiCode.FILE_LIMIT_REACHED, CommercialBlockData.builder()
+                        .reasonCode("file_limit_reached")
+                        .purchaseProductId("assignment")
+                        .blockedAction("assignment_generate")
+                        .maxFiles(3)
+                        .activeFiles(4L)
+                        .build()))
+                .when(entitlementService).assertAssignmentFileLimit(entitlements, 74L);
+        VerlaTurnOrchestrator orchestrator = new VerlaTurnOrchestrator(
+                new VerlaConversationService(conversationRepository, messageRepository,
+                        new ConversationStateMachine(), new com.fasterxml.jackson.databind.ObjectMapper()),
+                conversationRepository,
+                turnRepository,
+                new FakeSessionRepository(),
+                messageRepository,
+                new NoopAttachmentRepository(),
+                new NoopArtifactRepository(),
+                null,
+                new TurnStateMachine(),
+                new SessionStateMachine(),
+                new MqOutboxService(mqOutboxRepository, event -> { }, objectMapper),
+                objectMapper,
+                quotaService,
+                entitlementService,
+                null,
+                event -> {},
+                mockAnalyticsService());
+        conversationRepository.conversation = VerlaConversation.builder()
+                .id(74L)
+                .userId("free_user")
+                .status(ConversationStatus.ACTIVE.getDbValue())
+                .build();
+        turnRepository.turn = VerlaTurn.builder()
+                .id(700L)
+                .conversationId(74L)
+                .userMessageId(901L)
+                .resolvedIntent("ASSIGNMENT")
+                .status(TurnStatus.PLANNING.name())
+                .build();
+
+        BusinessException ex = assertThrows(BusinessException.class,
+                () -> orchestrator.finalizeAssignmentClarify(
+                        "free_user", 74L, null, "form-files", "Too many files",
+                        Map.of(), List.of(),
+                        Map.of("deliverable_count", Map.of("markdown", 1, "ppt", 0, "code", 0)),
+                        List.of(), null));
+
+        assertEquals(ApiCode.FILE_LIMIT_REACHED.getCode(), ex.getCode());
+        CommercialBlockData data = assertInstanceOf(CommercialBlockData.class, ex.getData());
+        assertEquals("assignment", data.getPurchaseProductId());
+        assertEquals("assignment_generate", data.getBlockedAction());
+        assertEquals(3, data.getMaxFiles());
+        assertEquals(4L, data.getActiveFiles());
+        Mockito.verify(entitlementService).assertAssignmentOutputAllowed(Mockito.eq(entitlements), Mockito.anyMap());
+        Mockito.verify(quotaService, Mockito.never()).consumeForAssignmentRun(Mockito.any());
+        assertTrue(messageRepository.savedMessages.isEmpty());
+        assertNull(mqOutboxRepository.findSavedByAction("cmd.assignment.clarify"));
     }
 
     @Test
@@ -701,7 +1021,7 @@ class VerlaTurnOrchestratorTest {
     }
 
     @Test
-    void finalizeAssignmentClarify_duplicateFormIdReturnsExistingResultWithoutSideEffects() throws Exception {
+    void finalizeAssignmentClarify_duplicateOrUnstableFormIdReturnsExistingResultWithoutSideEffects() throws Exception {
         FakeSessionRepository sessionRepository = new FakeSessionRepository();
         FakeTurnRepository turnRepository = new FakeTurnRepository();
         FakeMessageRepository messageRepository = new FakeMessageRepository();
@@ -774,10 +1094,93 @@ class VerlaTurnOrchestratorTest {
         assertTrue(messageRepository.savedMessages.isEmpty());
         assertNull(mqOutboxRepository.findSavedByAction("cmd.assignment.clarify"));
         Mockito.verifyNoInteractions(quotaService);
+
+        // formId 在前端不同加载路径下可能不一致：按 turn 兜底仍应命中已有提交。
+        messageRepository.existingClarifySubmission = null;
+        messageRepository.existingTurnFinalize = VerlaMessage.builder()
+                .id(888L)
+                .conversationId(74L)
+                .turnId(700L)
+                .role("user")
+                .textContent("submitted with another form id")
+                .blocksJson("{\"phase\":\"assignment_clarify\",\"formId\":\"form-vs-live\","
+                        + "\"requirementForm\":{}}")
+                .createdAt(LocalDateTime.now())
+                .build();
+
+        SendMessageResult fallback = orchestrator.finalizeAssignmentClarify(
+                "free_user",
+                74L,
+                null,
+                "form-vc-history",
+                "Different form id",
+                Map.of("subject", "Economics"),
+                List.of(),
+                Map.of("subject", "Economics"),
+                List.of(),
+                null);
+
+        assertEquals(888L, fallback.getUserMessageId());
+        assertTrue(messageRepository.savedMessages.isEmpty());
+        assertNull(mqOutboxRepository.findSavedByAction("cmd.assignment.clarify"));
+        Mockito.verifyNoInteractions(quotaService);
     }
 
     @Test
-    void startAssignmentRunFromFinalClarify_rechecksEntitlementBeforeDispatch() throws Exception {
+    void onAssignmentClarifyFormReady_persistsStableFormIdForFrontend() {
+        FakeSessionRepository sessionRepository = new FakeSessionRepository();
+        FakeTurnRepository turnRepository = new FakeTurnRepository();
+        FakeMessageRepository messageRepository = new FakeMessageRepository();
+        FakeConversationRepository conversationRepository = new FakeConversationRepository();
+        FakeMqOutboxRepository mqOutboxRepository = new FakeMqOutboxRepository();
+        ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        MqOutboxService mqOutboxService = new MqOutboxService(mqOutboxRepository, event -> { }, objectMapper);
+        VerlaConversationService conversationService = new VerlaConversationService(
+                conversationRepository, messageRepository, new ConversationStateMachine(),
+                new com.fasterxml.jackson.databind.ObjectMapper());
+        VerlaTurnOrchestrator orchestrator = new VerlaTurnOrchestrator(
+                conversationService,
+                conversationRepository,
+                turnRepository,
+                sessionRepository,
+                messageRepository,
+                new NoopAttachmentRepository(),
+                new NoopArtifactRepository(),
+                null,
+                new TurnStateMachine(),
+                new SessionStateMachine(),
+                mqOutboxService,
+                objectMapper,
+                Mockito.mock(VerlaQuotaService.class),
+                Mockito.mock(EntitlementService.class),
+                null,
+                event -> {},
+                mockAnalyticsService());
+
+        turnRepository.turn = VerlaTurn.builder()
+                .id(700L)
+                .conversationId(74L)
+                .status(TurnStatus.RUNNING_AGENT.name())
+                .build();
+        sessionRepository.session = VerlaSession.builder()
+                .id(1001L)
+                .conversationId(74L)
+                .turnId(700L)
+                .kind("ASSIGNMENT")
+                .status(SessionStatus.DISPATCHING.name())
+                .build();
+
+        orchestrator.onAssignmentClarifyFormReady(1001L, Map.of(
+                "content", "form ready",
+                "appendAsk", Map.of("questions", List.of())));
+
+        assertNotNull(messageRepository.saved);
+        assertTrue(messageRepository.saved.getBlocksJson().contains("\"formId\":\"form-1001\""));
+        assertEquals(SessionStatus.SUCCEEDED.name(), sessionRepository.saved.getStatus());
+    }
+
+    @Test
+    void startAssignmentRunFromFinalClarify_skipsEntitlementRecheckAfterFinalizeGate() throws Exception {
         FakeSessionRepository sessionRepository = new FakeSessionRepository();
         FakeTurnRepository turnRepository = new FakeTurnRepository();
         FakeMessageRepository messageRepository = new FakeMessageRepository();
@@ -836,9 +1239,14 @@ class VerlaTurnOrchestratorTest {
                                         "deliverable_count", Map.of("markdown", 0, "ppt", 1, "code", 0)))))
                         .build());
 
-        assertThrows(BusinessException.class,
-                () -> orchestrator.startAssignmentRunFromFinalClarify("free_user", 74L));
-        Mockito.verifyNoInteractions(quotaService);
+        orchestrator.startAssignmentRunFromFinalClarify("free_user", 74L);
+
+        assertNotNull(mqOutboxRepository.findSavedByAction("cmd.assignment.run"));
+        Mockito.verify(entitlementService, Mockito.never())
+                .assertAssignmentOutputAllowed(Mockito.any(EffectiveEntitlements.class), Mockito.anyMap());
+        Mockito.verify(entitlementService, Mockito.never()).assertAssignmentFileLimit(Mockito.any(), Mockito.any());
+        Mockito.verify(quotaService, Mockito.never()).consumeForAssignmentRun(Mockito.any());
+        Mockito.verify(quotaService).inheritAssignmentQuotaLedger(Mockito.any(), Mockito.eq(700L));
     }
 
     @Test
@@ -1071,7 +1479,7 @@ class VerlaTurnOrchestratorTest {
     }
 
     @Test
-    void onAssignmentClarifyCompleted_marksRunFailedAndPersistsDiagnosticsWhenAutoRunSetupFails() throws Exception {
+    void onAssignmentClarifyCompleted_marksRunFailedAndPersistsDiagnosticsWhenQuotaLedgerInheritFails() throws Exception {
         FakeSessionRepository sessionRepository = new FakeSessionRepository();
         FakeTurnRepository turnRepository = new FakeTurnRepository();
         FakeMessageRepository messageRepository = new FakeMessageRepository();
@@ -1085,9 +1493,10 @@ class VerlaTurnOrchestratorTest {
         EntitlementService entitlementService = Mockito.mock(EntitlementService.class);
         Mockito.when(entitlementService.getEffectiveEntitlements("free_user"))
                 .thenReturn(new EffectiveEntitlements("free", "free", 3, 3, Set.of("writing")));
-        Mockito.doThrow(new BusinessException(ApiCode.OUTPUT_TYPE_NOT_ALLOWED))
-                .when(entitlementService)
-                .assertAssignmentOutputAllowed(Mockito.any(EffectiveEntitlements.class), Mockito.anyMap());
+        // Auto-run 失败由额度台账继承失败触发；被测能力不变：setup 抛错 → run 标 FAILED + 持久化诊断。
+        Mockito.doThrow(new IllegalStateException("assignment quota ledger not found"))
+                .when(quotaService)
+                .inheritAssignmentQuotaLedger(Mockito.any(), Mockito.any());
         VerlaTurnOrchestrator orchestrator = new VerlaTurnOrchestrator(
                 conversationService,
                 conversationRepository,
@@ -1127,7 +1536,7 @@ class VerlaTurnOrchestratorTest {
                 .status(SessionStatus.RUNNING.name())
                 .build();
 
-        // A genuine ppt deliverable (deliverable_count.ppt=1) that the free plan does not allow.
+        // 权益已在 finalize 入口判定，auto-run 阶段不再拦截；这里用 ledger 继承失败触发 setup 失败。
         orchestrator.onAssignmentClarifyCompleted(800L, Map.of(
                 "isReadyForGeneration", true,
                 "requirementForm", Map.of(
@@ -2079,6 +2488,7 @@ class VerlaTurnOrchestratorTest {
     private static final class FakeMessageRepository implements VerlaMessageRepository {
         VerlaMessage saved;
         VerlaMessage existingClarifySubmission;
+        VerlaMessage existingTurnFinalize;
         List<VerlaMessage> savedMessages = new ArrayList<>();
         long nextId = 200L;
 
@@ -2110,6 +2520,14 @@ class VerlaTurnOrchestratorTest {
         }
 
         @Override
+        public VerlaMessage findAssignmentFirstSubmit(Long conversationId, String submitId) {
+            return savedMessages.stream()
+                    .filter(message -> conversationId.equals(message.getConversationId())
+                            && message.getMetaJson() != null && message.getMetaJson().contains(submitId))
+                    .findFirst().orElse(null);
+        }
+
+        @Override
         public List<VerlaMessage> findByCursor(Long conversationId, Long cursor, int limit) {
             return List.of();
         }
@@ -2137,6 +2555,11 @@ class VerlaTurnOrchestratorTest {
         @Override
         public VerlaMessage findUserClarifyByTurnAndFormIdForUpdate(Long turnId, String formId) {
             return existingClarifySubmission;
+        }
+
+        @Override
+        public VerlaMessage findUserFinalizeByTurnForUpdate(Long turnId) {
+            return existingTurnFinalize;
         }
     }
 
@@ -2347,11 +2770,31 @@ class VerlaTurnOrchestratorTest {
         }
 
         @Override
-        public void assertSufficientForAssignmentRun(String clerkUserId) {
+        public boolean isCommercialExempt(String clerkUserId) {
+            return false;
+        }
+
+        @Override
+        public com.studyagent.service.application.verla.quota.NoteInfographicReservation reserveForNoteInfographic(VerlaQuotaContext ctx) {
+            return com.studyagent.service.application.verla.quota.NoteInfographicReservation.exempt();
+        }
+
+        @Override
+        public com.studyagent.service.application.verla.quota.NoteInfographicReservation reserveForNoteInfographic(VerlaQuotaContext ctx, boolean throwIfInsufficient) {
+            return com.studyagent.service.application.verla.quota.NoteInfographicReservation.exempt();
+        }
+
+        @Override
+        public void assertSufficientForAssignmentRun(String clerkUserId, Long turnId) {
         }
 
         @Override
         public void inheritAssignmentQuotaLedger(Long targetSessionId, Long turnId) {
+        }
+
+        @Override
+        public Long recordSimulationUsage(String clerkUserId, Long sessionId, String title) {
+            return null;
         }
     }
 

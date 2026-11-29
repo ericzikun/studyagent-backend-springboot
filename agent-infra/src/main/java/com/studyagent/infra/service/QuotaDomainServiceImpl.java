@@ -615,6 +615,42 @@ public class QuotaDomainServiceImpl implements QuotaDomainService {
     }
 
     @Override
+    public Long recordUsageLedger(
+            String clerkUserId,
+            String featureCode,
+            long amount,
+            String sourceType,
+            String sourceId,
+            Map<String, Object> bizContext,
+            String idempotencyKey) {
+        if (clerkUserId == null || clerkUserId.isBlank()) {
+            return null;
+        }
+        if (idempotencyKey != null && !idempotencyKey.isBlank()) {
+            QuotaLedgerEntity existing = quotaLedgerMapper.selectOne(
+                    new LambdaQueryWrapper<QuotaLedgerEntity>()
+                            .eq(QuotaLedgerEntity::getIdempotencyKey, idempotencyKey)
+                            .last("LIMIT 1"));
+            if (existing != null) {
+                return existing.getId();
+            }
+        }
+        QuotaLedgerEntity ledger = new QuotaLedgerEntity();
+        ledger.setLedgerNo(generateLedgerNo());
+        ledger.setClerkUserId(clerkUserId);
+        ledger.setFeatureCode(featureCode);
+        ledger.setLedgerType(LEDGER_TYPE_CONSUME);
+        ledger.setAmount(-Math.abs(amount));
+        ledger.setSourceType(sourceType);
+        ledger.setSourceId(sourceId);
+        ledger.setIdempotencyKey(idempotencyKey);
+        ledger.setBizContext(bizContext == null ? null : GSON.toJson(bizContext));
+        ledger.setCreatedAt(DateTimeFormats.now());
+        quotaLedgerMapper.insert(ledger);
+        return ledger.getId();
+    }
+
+    @Override
     @Transactional(readOnly = true)
     public QuotaLedgerPageResult getLedgerPage(String clerkUserId, String featureCode, int page, int pageSize) {
         LambdaQueryWrapper<QuotaLedgerEntity> wrapper = new LambdaQueryWrapper<QuotaLedgerEntity>()
@@ -738,11 +774,13 @@ public class QuotaDomainServiceImpl implements QuotaDomainService {
                 case "task" -> featureDisplayName + " consumed " + absAmount + " " + unitStr;
                 // V2 verla 链路扣费：与 V1 task 文案一致，前端无需新增分支
                 case "verla_session" -> featureDisplayName + " consumed " + absAmount + " " + unitStr;
+                case "note_infographic" -> "Infographic generated";
                 default -> "Consumed " + absAmount + " " + unitStr;
             };
             case LEDGER_TYPE_REFUND -> switch (entity.getSourceType()) {
                 case "task" -> "Task failed, refunded " + absAmount + " " + unitStr;
                 case "verla_session" -> "Task failed, refunded " + absAmount + " " + unitStr;
+                case "note_infographic" -> "Infographic not delivered, refunded " + absAmount + " " + unitStr;
                 default -> "Refunded " + absAmount + " " + unitStr;
             };
             case LEDGER_TYPE_RECHARGE -> {
@@ -863,6 +901,8 @@ public class QuotaDomainServiceImpl implements QuotaDomainService {
             case "task_create" -> "Assignment";
             case "ai_detection" -> "AI Detection";
             case "humanizer" -> "Humanizer";
+            case "note_infographic" -> "Infographics";
+            case "simulation" -> "Simulation Lab";
             default -> featureCode;
         };
     }

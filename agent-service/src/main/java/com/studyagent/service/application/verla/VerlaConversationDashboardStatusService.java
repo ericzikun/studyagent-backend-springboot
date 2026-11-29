@@ -48,6 +48,9 @@ public class VerlaConversationDashboardStatusService {
     public static final String STATUS_COMPLETED = "completed";
     public static final String STATUS_FAILED = "failed";
 
+    /** 笔记 demo 会话：turn 状态机刻意不推进，状态改由 session 推导（见 NoteEventHandler）。 */
+    private static final String PRIMARY_INTENT_NOTE = "NOTE_MAKER";
+
     private final VerlaTurnRepository turnRepository;
     private final VerlaSessionRepository sessionRepository;
     private final VerlaClarifyFormRepository clarifyFormRepository;
@@ -93,6 +96,11 @@ public class VerlaConversationDashboardStatusService {
         if (IntentLifecycle.conversationIsDraft(conversation.getIntentLifecycle())) {
             return STATUS_NEEDS_CHOICE;
         }
+        // 笔记的 verla_turns 永远是 CREATED（NoteEventHandler 刻意不碰 turn 状态机），
+        // 只能看 session：任一回合成功即「已完成」，后续对话不再改状态。
+        if (PRIMARY_INTENT_NOTE.equals(conversation.getPrimaryIntent())) {
+            return resolveNoteStatus(conversation, batch);
+        }
 
         VerlaTurn turn = findLatestTurn(conversation, batch);
         String eventStatus = resolveFromLatestEvents(conversation.getId(), batch.eventsByConversation());
@@ -133,6 +141,32 @@ public class VerlaConversationDashboardStatusService {
             return STATUS_PROGRESSING;
         }
         return STATUS_PROGRESSING;
+    }
+
+    /**
+     * 笔记会话的状态只看 session：
+     * <ul>
+     *   <li>任一回合的 session 成功 → 已完成（首轮写完笔记后即为完成，追问不会把它改回进行中）</li>
+     *   <li>否则只要有过失败/取消 → 失败</li>
+     *   <li>其余（尚无终态 session）→ 进行中</li>
+     * </ul>
+     */
+    private String resolveNoteStatus(VerlaConversation conversation, DashboardBatchContext batch) {
+        List<VerlaTurn> turns = limitTurns(
+                batch.turnsByConversation().getOrDefault(conversation.getId(), List.of()),
+                TURN_SCAN_LIMIT);
+        boolean sawFailure = false;
+        for (VerlaTurn turn : turns) {
+            VerlaSession session = findRelevantSession(turn, batch);
+            SessionStatus status = parseSessionStatus(session == null ? null : session.getStatus());
+            if (status == SessionStatus.SUCCEEDED) {
+                return STATUS_COMPLETED;
+            }
+            if (status == SessionStatus.FAILED || status == SessionStatus.CANCELLED) {
+                sawFailure = true;
+            }
+        }
+        return sawFailure ? STATUS_FAILED : STATUS_PROGRESSING;
     }
 
     private DashboardBatchContext prefetch(List<VerlaConversation> conversations) {
@@ -290,14 +324,17 @@ public class VerlaConversationDashboardStatusService {
                             ? STATUS_NEEDS_CHOICE
                             : STATUS_PROGRESSING;
             case ASSIGNMENT_AGENT_FLOW_COMPLETED, ASSIGNMENT_COMPLETED, AGENT_COMPLETED,
-                    MATERIALS_COMPLETED, AI_DETECTION_COMPLETED, AI_HUMANIZER_COMPLETED -> STATUS_COMPLETED;
+                    MATERIALS_COMPLETED, AI_DETECTION_COMPLETED, AI_HUMANIZER_COMPLETED,
+                    SIMULATION_COMPLETED -> STATUS_COMPLETED;
             case ASSIGNMENT_INIT_FAILED, ASSIGNMENT_DEEP_UNDERSTANDING_FAILED,
                     ASSIGNMENT_CLARIFY_FAILED, ASSIGNMENT_FAILED, ASSIGNMENT_AGENT_FLOW_FAILED,
-                    AGENT_FAILED, AI_DETECTION_FAILED, AI_HUMANIZER_FAILED -> STATUS_FAILED;
+                    AGENT_FAILED, AI_DETECTION_FAILED, AI_HUMANIZER_FAILED,
+                    SIMULATION_FAILED -> STATUS_FAILED;
             case ASSIGNMENT_CLARIFY_CANCELLED, ASSIGNMENT_CANCELLED,
                     ASSIGNMENT_INIT_CANCELLED, ASSIGNMENT_DEEP_UNDERSTANDING_CANCELLED,
                     ASSIGNMENT_AGENT_FLOW_CANCELLED, AGENT_CANCELLED,
-                    AI_DETECTION_CANCELLED, AI_HUMANIZER_CANCELLED -> STATUS_FAILED;
+                    AI_DETECTION_CANCELLED, AI_HUMANIZER_CANCELLED,
+                    SIMULATION_CANCELLED -> STATUS_FAILED;
             case PLAN_INTENT_STARTED, PLAN_INTENT_STREAM_CHUNK,
                     ASSIGNMENT_INIT_STARTED, ASSIGNMENT_INIT_STREAM_CHUNK,
                     ASSIGNMENT_DEEP_UNDERSTANDING_STARTED, ASSIGNMENT_DEEP_UNDERSTANDING_STREAM_CHUNK,
@@ -316,14 +353,25 @@ public class VerlaConversationDashboardStatusService {
                     AGENT_STARTED, AGENT_PLAN_DECOMPOSED, AGENT_STEP_STARTED,
                     AGENT_STEP_STREAM_CHUNK, AGENT_STEP_PROGRESS, AGENT_STEP_COMPLETED,
                     AGENT_BLOCK_ISSUED, AGENT_PROGRESS, AGENT_ARTIFACT_UPDATED,
-                    AGENT_TOOL_CALL_RECORDED, ATTACHMENT_PARSED -> STATUS_PROGRESSING;
+                    AGENT_TOOL_CALL_RECORDED, ATTACHMENT_PARSED,
+                    SIMULATION_STARTED, SIMULATION_PROGRESS,
+                    SIMULATION_ARTIFACT_UPDATED -> STATUS_PROGRESSING;
             case FILE_CHAT_STARTED, FILE_CHAT_STREAM_CHUNK, FILE_CHAT_COMPLETED,
                     FILE_CHAT_FAILED, FILE_CHAT_CANCELLED -> null;
+            case SIMULATION_CHAT_STARTED, SIMULATION_CHAT_DELTA,
+                    SIMULATION_CHAT_THINKING_DELTA, SIMULATION_CHAT_COMPLETED,
+                    SIMULATION_CHAT_FAILED, SIMULATION_CHAT_CANCELLED -> null;
             case ASSIGNMENT_CHAT_STARTED, ASSIGNMENT_CHAT_STREAM_CHUNK, ASSIGNMENT_CHAT_COMPLETED,
                     ASSIGNMENT_CHAT_FAILED, ASSIGNMENT_CHAT_CANCELLED -> null;
             case ARTIFACT_EDIT_PROPOSAL_STARTED, ARTIFACT_EDIT_PROPOSAL_READY,
                     ARTIFACT_EDIT_PROPOSAL_FAILED -> null;
             case PLAN_INTENT_RESOLVED, PLAN_TASK_NAME_RESOLVED, PLAN_TASK_NAME_FAILED -> null;
+            // 笔记事件不参与通用推导：NOTE_MAKER 在 resolve() 里按 session 单独算状态。
+            case NOTE_PARSE_STARTED, NOTE_PARSE_COMPLETED, NOTE_TITLE_RESOLVED, NOTE_SUMMARIZE_STARTED,
+                    NOTE_CHAT_STREAM_CHUNK, NOTE_ARTIFACT_BEGIN, NOTE_ARTIFACT_DELTA,
+                    NOTE_ARTIFACT_COMMIT, NOTE_EXTRAS_COMMIT, NOTE_INFOGRAPHIC_STATUS,
+                    NOTE_EDIT_PROPOSAL_READY, NOTE_TURN_COMPLETED,
+                    NOTE_FAILED, NOTE_CANCELLED -> null;
         };
     }
 

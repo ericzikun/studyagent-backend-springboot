@@ -14,6 +14,7 @@ import com.studyagent.infra.entity.QuotaLedgerEntity;
 import com.studyagent.infra.entity.SubscriptionPlanEntity;
 import com.studyagent.infra.entity.UserAiQuotaEntity;
 import com.studyagent.infra.entity.UserSubscriptionEntity;
+import com.studyagent.infra.service.simulation.SimulationQuotaLedgerService;
 import com.studyagent.infra.mapper.AiFeatureDefsMapper;
 import com.studyagent.infra.mapper.QuotaLedgerMapper;
 import com.studyagent.infra.mapper.SubscriptionPlanMapper;
@@ -45,7 +46,8 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
     private static final List<String> PLAN_FEATURE_CODES = List.of(
             FeatureCode.TASK_CREATE.getCode(),
             FeatureCode.AI_DETECTION.getCode(),
-            FeatureCode.HUMANIZER.getCode());
+            FeatureCode.HUMANIZER.getCode(),
+            FeatureCode.NOTE_INFOGRAPHIC.getCode());
     private static final String LEDGER_TYPE_PLAN_RESET = "plan_reset";
     private static final String LEDGER_TYPE_UPGRADE_GRANT = "upgrade_grant";
     private static final String LEDGER_TYPE_PLAN_CLEAR = "plan_clear";
@@ -66,6 +68,9 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
 
     @Autowired
     private QuotaGrantAnalyticsPublisher quotaGrantAnalyticsPublisher;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private SimulationQuotaLedgerService simulationQuotaLedgerService;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -182,13 +187,32 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
     @Transactional(rollbackFor = Exception.class)
     public void clearPlanQuota(String clerkUserId, String subscriptionId, String planCode, String idempotencyKey) {
         clearPlanQuotaAt(clerkUserId, subscriptionId, planCode, idempotencyKey,
-                resolveRefreshTime(subscriptionId, DateTimeFormats.now()).atZone(DateTimeFormats.APP_ZONE).toInstant());
+                resolveRefreshTime(subscriptionId, DateTimeFormats.now()).atZone(DateTimeFormats.APP_ZONE).toInstant(),
+                null, null, null);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void clearPlanQuota(String clerkUserId, String subscriptionId, String planCode,
+            String idempotencyKey, LocalDateTime periodStart, LocalDateTime periodEnd,
+            String periodTimeZone) {
+        clearPlanQuotaAt(clerkUserId, subscriptionId, planCode, idempotencyKey,
+                resolveRefreshTime(subscriptionId, DateTimeFormats.now()).atZone(DateTimeFormats.APP_ZONE).toInstant(),
+                periodStart, periodEnd, periodTimeZone);
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void clearPlanQuotaAt(String clerkUserId, String subscriptionId, String planCode,
             String idempotencyKey, Instant businessNow) {
+        clearPlanQuotaAt(clerkUserId, subscriptionId, planCode, idempotencyKey, businessNow,
+                null, null, null);
+    }
+
+    void clearPlanQuotaAt(String clerkUserId, String subscriptionId, String planCode,
+            String idempotencyKey, Instant businessNow,
+            LocalDateTime capturedPeriodStart, LocalDateTime capturedPeriodEnd,
+            String capturedPeriodTimeZone) {
         if (businessNow == null) throw new IllegalStateException("RECOVERY_BUSINESS_TIME_MISSING");
         LocalDateTime now = DateTimeFormats.fromInstant(businessNow);
         List<UserAiQuotaEntity> quotas = userAiQuotaMapper.selectList(
@@ -235,6 +259,29 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
             }
             ledger.setCreatedAt(now);
             quotaLedgerMapper.insert(ledger);
+        }
+        if (simulationQuotaLedgerService != null && subscription != null && effectivePlanCode != null) {
+            try {
+                SubscriptionPlanEntity simulationPlan = requirePlan(effectivePlanCode);
+                LocalDateTime periodStart = capturedPeriodStart != null
+                        ? capturedPeriodStart : subscription.getQuotaPeriodStart();
+                LocalDateTime periodEnd = capturedPeriodEnd != null
+                        ? capturedPeriodEnd : subscription.getQuotaPeriodEnd();
+                String periodTimeZone = capturedPeriodTimeZone != null
+                        ? capturedPeriodTimeZone : "UTC";
+                simulationQuotaLedgerService.recordPlanClear(
+                        clerkUserId,
+                        subscriptionId,
+                        effectivePlanCode,
+                        defaultLong(simulationPlan.getAssignmentQuota()),
+                        periodStart,
+                        periodTimeZone,
+                        periodEnd,
+                        idempotencyKey,
+                        now);
+            } catch (IllegalArgumentException unknownPlan) {
+                log.warn("Skip simulation quota clear ledger: {}", unknownPlan.getMessage());
+            }
         }
     }
 
@@ -464,6 +511,17 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
                 idempotencyKey,
                 windowStart,
                 windowEnd);
+
+        if (simulationQuotaLedgerService != null) {
+            simulationQuotaLedgerService.recordPlanRefresh(
+                    clerkUserId,
+                    subscription.getStripeSubscriptionId(),
+                    subscription.getPlanCode(),
+                    defaultLong(plan.getAssignmentQuota()),
+                    windowStart,
+                    windowEnd,
+                    now);
+        }
     }
 
     private void applyPlanGrant(
@@ -566,6 +624,12 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
                     periodStart,
                     periodEnd);
         }
+        if (simulationQuotaLedgerService != null) {
+            simulationQuotaLedgerService.recordPlanGrant(
+                    clerkUserId, subscriptionId, planCode, ledgerType, sourceType, sourceId,
+                    idempotencyPrefix, additive, defaultLong(plan.getAssignmentQuota()),
+                    periodStart, periodEnd, now);
+        }
     }
 
     private void refreshAnnualPlanQuota(
@@ -645,6 +709,17 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
                 idempotencyKey,
                 windowStart,
                 windowEnd);
+
+        if (simulationQuotaLedgerService != null) {
+            simulationQuotaLedgerService.recordPlanRefresh(
+                    clerkUserId,
+                    subscription.getStripeSubscriptionId(),
+                    subscription.getPlanCode(),
+                    defaultLong(plan.getAssignmentQuota()),
+                    windowStart,
+                    windowEnd,
+                    now);
+        }
     }
 
     private String normalizeResetGrantType(String grantType) {
@@ -788,6 +863,7 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
         grants.add(new FeatureGrant(FeatureCode.TASK_CREATE.getCode(), defaultLong(plan.getAssignmentQuota())));
         grants.add(new FeatureGrant(FeatureCode.AI_DETECTION.getCode(), defaultLong(plan.getDetectionQuota())));
         grants.add(new FeatureGrant(FeatureCode.HUMANIZER.getCode(), defaultLong(plan.getHumanizerQuota())));
+        grants.add(new FeatureGrant(FeatureCode.NOTE_INFOGRAPHIC.getCode(), defaultLong(plan.getNoteInfographicQuota())));
         return grants;
     }
 
@@ -796,6 +872,7 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
             case "task_create" -> defaultLong(plan.getAssignmentQuota());
             case "ai_detection" -> defaultLong(plan.getDetectionQuota());
             case "humanizer" -> defaultLong(plan.getHumanizerQuota());
+            case "note_infographic" -> defaultLong(plan.getNoteInfographicQuota());
             default -> throw new IllegalArgumentException("Unsupported feature for plan refresh: " + featureCode);
         };
     }

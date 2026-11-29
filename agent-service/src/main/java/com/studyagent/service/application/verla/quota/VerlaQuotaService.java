@@ -57,8 +57,41 @@ public interface VerlaQuotaService {
     boolean isQuotaExempt(String clerkUserId);
 
     /**
+     * 商业化豁免（admin / Quota VIP / env 白名单）。
+     * <p>
+     * 与 {@link #isQuotaExempt(String)} 的区别：这里不受全局配额开关影响，
+     * 用于「笔记是否允许免费会员使用」这类会员准入判断。
+     */
+    boolean isCommercialExempt(String clerkUserId);
+
+    /**
+     * 知识图预占：成功则扣 1 次并绑定 session；余额不足返回
+     * {@link NoteInfographicReservation.Status#INSUFFICIENT}，<b>不抛异常</b>，
+     * 由调用方决定是跳过图片（首轮）还是提示升级（重试）。
+     */
+    NoteInfographicReservation reserveForNoteInfographic(VerlaQuotaContext ctx);
+
+    /**
+     * 知识图预占；{@code throwIfInsufficient=true} 时余额不足抛
+     * {@link com.studyagent.common.exception.InsufficientQuotaException}，供重试端点触发升级弹窗。
+     */
+    NoteInfographicReservation reserveForNoteInfographic(VerlaQuotaContext ctx, boolean throwIfInsufficient);
+
+    /**
      * Assignment Clarify 流程入口前只读校验：余额不足时抛 {@link com.studyagent.common.exception.InsufficientQuotaException}，
      * 不扣费。真正扣费在 {@link #consumeForAssignmentRun}（{@code assignment/clarify/finalize} 派发前）。
+     * 同 turn 已扣费时直接放行，与 {@link #consumeForAssignmentRun} 的 ledger 复用规则一致。
      */
-    void assertSufficientForAssignmentRun(String clerkUserId);
+    void assertSufficientForAssignmentRun(String clerkUserId, Long turnId);
+
+    /**
+     * Simulation 成功会话的使用流水（仅写入展示用 consume 流水，不扣减任何余额）。
+     * 豁免账号（admin / Quota VIP / 白名单）同样记录，保证使用记录完整。
+     *
+     * @param clerkUserId 会话归属用户
+     * @param sessionId   verla agent session id（幂等键来源）
+     * @param title       会话标题（可为空）
+     * @return 写入的 quota_ledger.id；失败返回 null，不阻断 agent 终态
+     */
+    Long recordSimulationUsage(String clerkUserId, Long sessionId, String title);
 }

@@ -14,6 +14,10 @@ public interface VerlaMessageRepository {
 
     VerlaMessage findById(Long id);
 
+    default VerlaMessage findAssignmentFirstSubmit(Long conversationId, String submitId) {
+        return null;
+    }
+
     /**
      * 主对话历史游标分页（id < cursor 倒序，cursor 为 null 时取最新）。
      * 文件对话消息通过 scene=FILE_CHAT 隔离，不进入主聊天历史。
@@ -45,6 +49,13 @@ public interface VerlaMessageRepository {
      * 同一 turn 同一 formId 的作业澄清提交；仅供 finalize 幂等去重，生产实现必须加锁读。
      */
     default VerlaMessage findUserClarifyByTurnAndFormIdForUpdate(Long turnId, String formId) {
+        return null;
+    }
+
+    /**
+     * 同一 turn 的作业澄清提交（不依赖 formId）；finalize 幂等兜底，生产实现必须加锁读。
+     */
+    default VerlaMessage findUserFinalizeByTurnForUpdate(Long turnId) {
         return null;
     }
 

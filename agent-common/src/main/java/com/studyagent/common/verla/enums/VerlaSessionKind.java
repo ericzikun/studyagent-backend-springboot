@@ -22,6 +22,15 @@ public enum VerlaSessionKind {
     /** 学习材料生成 */
     MATERIALS,
 
+    /** Simulation Lab：单轮生成仿真 HTML */
+    SIMULATION,
+
+    /** Simulation Lab：生成完成后的伴随教学对话（只读，不修改 HTML） */
+    SIMULATION_CHAT,
+
     /** 对话标题生成（与 PLAN 并行，Java 单独分流） */
-    TASK_NAME
+    TASK_NAME,
+
+    /** Notes: 单轮「素材 → 笔记」生成（必须与 Python VerlaSessionKind.NOTE 同名） */
+    NOTE
 }

@@ -21,6 +21,37 @@ class SubscriptionPaymentRecoveryMysqlIT {
     private static boolean created;
     private static final LocalDateTime NOW = LocalDateTime.of(2026,11,11,10,0);
 
+    @Test void publicReferenceMigrationBackfillsOnceAndPreservesTheBillingRecord() throws Exception {
+        migrate();
+        String reference;
+        try(var session=factory.openSession(true)) {
+            var roots=session.getMapper(SubscriptionPaymentRecoveryMapper.class);
+            var root=roots.selectById(1L);reference=root.getPublicReference();
+            assertTrue(reference.matches("pr_[0-9a-f]{32}"));
+            assertEquals("in_test",root.getStripeInvoiceId());assertEquals(2900L,root.getAmountDueMinor());
+            assertNotNull(roots.selectByPublicReferenceAndUser(reference,"test_user"));
+            assertNull(roots.selectByPublicReferenceAndUser(reference,"another_user"));
+            assertNull(roots.selectByPublicReferenceAndUser(reference.toUpperCase(),"test_user"));
+        }
+        migrate();
+        try(var session=factory.openSession(true)) {
+            assertEquals(reference,session.getMapper(SubscriptionPaymentRecoveryMapper.class).selectById(1L).getPublicReference());
+        }
+    }
+
+    @Test void publicReferenceIsUniqueAndCompareAndSetCannotReplaceTheWinner() throws Exception {
+        try(var session=factory.openSession(true)) {
+            var roots=session.getMapper(SubscriptionPaymentRecoveryMapper.class);
+            String reference=RecoveryPublicLinks.newReference();
+            assertEquals(1,roots.assignPublicReferenceIfAbsent(1L,reference));
+            assertEquals(0,roots.assignPublicReferenceIfAbsent(1L,RecoveryPublicLinks.newReference()));
+            assertEquals(reference,roots.selectById(1L).getPublicReference());
+            var other=roots.selectById(1L);other.setId(null);other.setStripeInvoiceId("in_another");
+            var failure=assertThrows(RuntimeException.class,()->roots.insert(other));
+            assertTrue(failure.toString().contains("uk_recovery_public_reference"));
+        }
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings={"month","year"})
     void normalCallbackKeepsUtcStorageAndApiReturnsActualEpochAfterRecoveryHandoff(String interval) throws Exception {
@@ -159,7 +190,7 @@ class SubscriptionPaymentRecoveryMysqlIT {
         factory.getConfiguration().addMapper(SubscriptionPriceRolloutMapper.class);
     }
     private static void migrate() throws Exception {
-        for(String name:java.util.List.of("097_subscription_payment_recovery.sql","098_subscription_period_time_zones.sql")){
+        for(String name:java.util.List.of("097_subscription_payment_recovery.sql","098_subscription_period_time_zones.sql","104_payment_recovery_public_reference.sql")){
             String sql=Files.readString(Path.of("../sql/"+name)).replace("USE studyagent;", "USE " + schema + ";");
             try(Connection c=ds.getConnection();Statement s=c.createStatement()) {
                 for(String part:sql.split(";")) if(!part.isBlank()) s.execute(part);

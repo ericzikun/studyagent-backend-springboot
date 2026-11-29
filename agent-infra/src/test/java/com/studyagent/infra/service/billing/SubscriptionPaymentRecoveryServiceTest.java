@@ -1090,13 +1090,13 @@ class SubscriptionPaymentRecoveryServiceTest {
         var body=new com.fasterxml.jackson.databind.ObjectMapper().readTree(frozen);
         assertEquals("own@example.test",body.path("to").get(0).asText());assertEquals("billing@example.test",body.path("from").asText());
         assertTrue(body.path("text").asText().contains("29.00 USD"));
-        assertTrue(body.path("text").asText().endsWith("https://app.example.test/?payment_recovery_id=1"));
+        assertTrue(body.path("text").asText().endsWith("https://app.example.test/billing/recovery/"+root.getPublicReference()+""));
         assertTrue(service.tryProcessEvent(manualFailure));assertTrue(service.tryProcessEvent(failureEvent("evt_manual_replayed","ch_manual")));
         service.runDueAction(reminder.getId());service.reconcile(1L);service.runDueAction(reminder.getId());
         assertSame(reminder,ledger.stream().filter(a->"SEND_EMAIL".equals(a.getActionType())).findFirst().orElseThrow());
         assertEquals(1,ledger.stream().filter(a->"SEND_EMAIL".equals(a.getActionType())).count());
         assertEquals(frozen,reminder.getPayloadJson());assertEquals(originalKey,reminder.getProviderIdempotencyKey());assertEquals("SUCCEEDED",reminder.getStatus());
-        verify(sender,times(1)).prepare(root,"https://app.example.test/?payment_recovery_id=1");
+        verify(sender,times(1)).prepare(root,"https://app.example.test/billing/recovery/"+root.getPublicReference()+"");
         verify(sender,times(1)).send(frozen,originalKey);verify(clerk,times(1)).getUserEmail("user");
         assertEquals(1,requests.size());assertEquals(org.springframework.http.HttpMethod.POST,requests.get(0).method());
         assertEquals("https://api.resend.com/emails",requests.get(0).url().toString());assertEquals(originalKey,requests.get(0).headers().getFirst("Idempotency-Key"));
@@ -1805,7 +1805,7 @@ class SubscriptionPaymentRecoveryServiceTest {
         when(stripe.preview("sub_old")).thenReturn(new SubscriptionRecoveryStripeGateway.Preview(invoice,List.of(line)));
     }
     private SubscriptionPaymentRecoveryEntity existingRoot(){
-        var r=new SubscriptionPaymentRecoveryEntity();r.setId(1L);r.setClerkUserId("user");r.setStripeCustomerId("cus_old");r.setStripeSubscriptionId("sub_old");r.setStripeInvoiceId("in_old");r.setStatus("OPEN_AUTO");r.setProtectionState("ACTIVE");r.setPlanCode("pro_monthly");r.setCurrency("usd");r.setBillingInterval("month");r.setIntervalCount(1);r.setVersion(0);r.setFirstFailedAt(com.studyagent.common.datetime.DateTimeFormats.fromInstant(now));r.setDeadlineAt(com.studyagent.common.datetime.DateTimeFormats.fromInstant(now.plusSeconds(86400)));return r;
+        var r=new SubscriptionPaymentRecoveryEntity();r.setPublicReference("pr_0123456789abcdef0123456789abcdef");r.setId(1L);r.setClerkUserId("user");r.setStripeCustomerId("cus_old");r.setStripeSubscriptionId("sub_old");r.setStripeInvoiceId("in_old");r.setStatus("OPEN_AUTO");r.setProtectionState("ACTIVE");r.setPlanCode("pro_monthly");r.setCurrency("usd");r.setBillingInterval("month");r.setIntervalCount(1);r.setVersion(0);r.setFirstFailedAt(com.studyagent.common.datetime.DateTimeFormats.fromInstant(now));r.setDeadlineAt(com.studyagent.common.datetime.DateTimeFormats.fromInstant(now.plusSeconds(86400)));return r;
     }
     private void ownedFixture(SubscriptionPaymentRecoveryEntity root,SubscriptionRecoveryStripeGateway.Snapshot snap){
         snap.invoice().setAutoAdvance(false);

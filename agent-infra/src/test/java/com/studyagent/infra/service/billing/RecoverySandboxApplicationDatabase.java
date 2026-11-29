@@ -92,7 +92,7 @@ final class RecoverySandboxApplicationDatabase implements AutoCloseable {
         factory.getConfiguration().addMapper(SubscriptionPriceRolloutMapper.class);
     }
     private void migrate() throws Exception {
-        for(String name:java.util.List.of("097_subscription_payment_recovery.sql","098_subscription_period_time_zones.sql")){
+        for(String name:java.util.List.of("097_subscription_payment_recovery.sql","098_subscription_period_time_zones.sql","104_payment_recovery_public_reference.sql")){
             String sql=Files.readString(Path.of("../sql/"+name)).replace("USE studyagent;", "USE " + schema + ";");
             try(Connection c=ds.getConnection();Statement s=c.createStatement()) {
                 for(String part:sql.split(";")) if(!part.isBlank()) s.execute(part);

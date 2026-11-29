@@ -9,6 +9,7 @@ public interface BillingDomainService {
     CheckoutSessionResult createRecoveryReplacementCheckout(String user, String email, RecoveryReplacementCheckoutCommand command);
     BillingHostedInvoiceResult createRecoveryHostedInvoice(String user, String recoveryId);
     PaymentRecoverySummary reconcilePaymentRecovery(String user, String recoveryId);
+    PaymentRecoverySummary getRecoveryByPublicReference(String user, String reference);
     PaymentRecoverySummary exitRecoveryReplacement(String user, String recoveryId, String orderNo);
     BillingPortalSessionResult createRecoveryAwarePortalSession(String user, String returnUrl, String purpose);
 

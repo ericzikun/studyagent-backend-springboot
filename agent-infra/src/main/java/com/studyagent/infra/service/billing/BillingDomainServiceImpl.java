@@ -649,6 +649,11 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     }
 
     @Override
+    public PaymentRecoverySummary getRecoveryByPublicReference(String user, String reference) {
+        return paymentRecoveryService.summaryByPublicReference(user, reference);
+    }
+
+    @Override
     public PaymentRecoverySummary reconcilePaymentRecovery(String user, String recovery) {
         long id = recoveryId(recovery);
         paymentRecoveryService.summary(user, id); // Validate ownership before any reconciliation intent.

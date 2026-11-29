@@ -204,7 +204,7 @@ public class SubscriptionPaymentRecoveryService {
             firstEvidence.put("observed_event_id",event.getId());firstEvidence.put("observed_event_created",event.getCreated());firstEvidence.put("observed_charge_id",snapshot.charge()==null?null:snapshot.charge().getId());
             firstEvidence.put("selected_at",failed.getEpochSecond());firstEvidence.put("selected_source",proof.source());
             var saved=JsonParser.parseString(contract.json()).getAsJsonObject();saved.add("first_failure_evidence",JSON.toJsonTree(firstEvidence));
-            var root=new SubscriptionPaymentRecoveryEntity();fillInvoice(root,snapshot);
+            var root=new SubscriptionPaymentRecoveryEntity();root.setPublicReference(RecoveryPublicLinks.newReference());fillInvoice(root,snapshot);
             root.setClerkUserId(user.getClerkUserId());root.setPlanCode(contract.plan().getPlanCode());root.setDisplayTier(contract.plan().getTier());
             root.setBillingInterval(contract.interval());root.setIntervalCount(contract.count());root.setContractSnapshot(JSON.toJson(saved));
             root.setFirstFailedAt(local(failed));root.setDeadlineAt(local(SubscriptionRecoveryPolicy.deadline(failed)));
@@ -501,7 +501,7 @@ public class SubscriptionPaymentRecoveryService {
             action.setResultJson(JSON.toJson(merged));if(action.getId()!=null)actions.mergeFailureEvidence(action.getId(),JSON.toJson(patch));
         }
         if("OPEN_MANUAL".equals(root.getStatus())&&!"insufficient_funds".equals(root.getLatestDeclineCode()))
-            addAction(root,"SEND_EMAIL","recovery:"+root.getStripeInvoiceId()+":manual-email",root.getStripeInvoiceId(),Map.of("recovery_id",root.getId(),"url",frontendUrl+"/?payment_recovery_id="+root.getId()),null,Instant.now());
+            addAction(root,"SEND_EMAIL","recovery:"+root.getStripeInvoiceId()+":manual-email",root.getStripeInvoiceId(),Map.of("recovery_id",root.getId()),null,Instant.now());
     }
     private static boolean aliasMatches(Map<String,Object> aliases,String key,String value){
         return value!=null && aliases.get(key) instanceof List<?> values && values.contains(value);
@@ -963,7 +963,7 @@ public class SubscriptionPaymentRecoveryService {
                 &&com.studyagent.infra.notification.BillingPaymentRecoveryEmailSender.eligible(root)
                 &&reminderProviderEligible(snapshot) && !paymentInFlight(snapshot)
                 &&!SubscriptionRecoveryStripeGateway.thaw(candidate.getPayloadJson()).containsKey("to"))
-            preparedEmail=emailSender.prepare(root,frontendUrl+"/?payment_recovery_id="+root.getId());
+            preparedEmail=emailSender.prepare(root,new RecoveryPublicLinks(recoveries).emailUrl(root,frontendUrl));
         final String frozenEmail=preparedEmail;
         var claimed=locked(root.getId(),(user,r)->{
             var action=actions.selectForUpdate(actionId);if(action==null||!"READY".equals(action.getStatus()))return null;
@@ -1805,6 +1805,11 @@ public class SubscriptionPaymentRecoveryService {
         locked(id,(user,r)->{requireReplacementEligible(user,r,snapshot);if(replacements.selectActive(r.getStripeSubscriptionId())!=null)throw new BillingDomainException("PAYMENT_PROCESSING","Checkout is in progress");return null;});
         if(!"open".equals(snapshot.invoice().getStatus())||snapshot.invoice().getHostedInvoiceUrl()==null)throw new BillingDomainException("BILLING_INVOICE_NOT_AVAILABLE","Invoice is not available");
         return BillingHostedInvoiceResult.builder().url(snapshot.invoice().getHostedInvoiceUrl()).build();
+    }
+    /** Authenticated, read-only lookup: opening a mail link never reconciles or creates payment links. */
+    public PaymentRecoverySummary summaryByPublicReference(String userId,String reference){
+        var root=new RecoveryPublicLinks(recoveries).owned(userId,reference);
+        return summary(userId,root.getId());
     }
     public PaymentRecoverySummary summary(String userId,long id){
         var root=owned(userId,id);var user=users.selectByUser(userId);var current=access.resolve(userId,user==null?null:user.getStripeSubscriptionId());

@@ -12,6 +12,8 @@ import java.time.LocalDateTime;
 @EqualsAndHashCode(callSuper = true)
 @TableName("subscription_payment_recoveries")
 public class SubscriptionPaymentRecoveryEntity extends BaseEntity {
+    @TableField("public_reference")
+    private String publicReference;
     @TableField("clerk_user_id")
     private String clerkUserId;
     @TableField("stripe_livemode")

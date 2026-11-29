@@ -7,6 +7,12 @@ import java.time.LocalDateTime;
 import java.util.List;
 
 public interface SubscriptionPaymentRecoveryMapper extends BaseMapper<SubscriptionPaymentRecoveryEntity> {
+    @Select("SELECT * FROM subscription_payment_recoveries WHERE public_reference=#{reference} AND clerk_user_id=#{user} AND owner_recovery_id IS NULL LIMIT 1")
+    SubscriptionPaymentRecoveryEntity selectByPublicReferenceAndUser(@Param("reference") String reference,@Param("user") String user);
+
+    @Update("UPDATE subscription_payment_recoveries SET public_reference=#{reference} WHERE id=#{id} AND public_reference IS NULL")
+    int assignPublicReferenceIfAbsent(@Param("id") long id,@Param("reference") String reference);
+
     @Select("SELECT * FROM subscription_payment_recoveries WHERE stripe_invoice_id=#{invoiceId} LIMIT 1")
     SubscriptionPaymentRecoveryEntity selectByInvoice(@Param("invoiceId") String invoiceId);
 

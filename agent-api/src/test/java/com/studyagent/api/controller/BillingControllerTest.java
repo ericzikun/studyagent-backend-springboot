@@ -41,6 +41,17 @@ class BillingControllerTest {
     }
 
     @Test
+    void publicRecoveryLookupRequiresLoginAndKeepsOwnershipErrorsGeneric() {
+        String reference="pr_0123456789abcdef0123456789abcdef";
+        assertThat(controller.recoveryByReference(reference,null).getMeta().getStatusCode()).isEqualTo(ApiCode.USER_NOT_LOGGED_IN.getCode());
+        verifyNoInteractions(billingDomainService);
+        when(billingDomainService.getRecoveryByPublicReference("user_1",reference))
+                .thenThrow(new BillingDomainException("BILLING_RECORD_NOT_FOUND","Unavailable"));
+        assertThat(controller.recoveryByReference(reference,"user_1").getMeta().getStatusCode()).isEqualTo(1026);
+        verify(billingDomainService).getRecoveryByPublicReference("user_1",reference);
+    }
+
+    @Test
     void recoveryActionsMapOwnershipAndProcessingToStableBusinessCodes() {
         when(billingDomainService.createRecoveryHostedInvoice("user_1", "91"))
                 .thenThrow(new BillingDomainException("BILLING_RECORD_NOT_FOUND", "Not found"));

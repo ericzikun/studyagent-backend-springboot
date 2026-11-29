@@ -130,6 +130,15 @@ public class BillingController {
         }
     }
 
+    @GetMapping("/recoveries/by-reference/{reference}")
+    public Result<com.studyagent.service.domain.billing.PaymentRecoverySummary> recoveryByReference(
+            @PathVariable String reference,
+            @RequestAttribute(value = "clerkUserId", required = false) String user) {
+        if (user == null || user.isBlank()) return Result.error(ApiCode.USER_NOT_LOGGED_IN);
+        try { return Result.success(billingDomainService.getRecoveryByPublicReference(user, reference)); }
+        catch (BillingDomainException error) { return mapBillingException(error); }
+    }
+
     @PostMapping("/recoveries/{id}/hosted-invoice")
     public Result<Map<String, Object>> recoveryHostedInvoice(
             @PathVariable String id,

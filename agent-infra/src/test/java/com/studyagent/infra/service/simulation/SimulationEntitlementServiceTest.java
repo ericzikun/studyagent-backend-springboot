@@ -3,6 +3,8 @@ package com.studyagent.infra.service.simulation;
 import com.studyagent.service.domain.billing.BillingDomainService;
 import com.studyagent.service.domain.billing.BillingPlan;
 import com.studyagent.service.domain.billing.SubscriptionResult;
+import com.studyagent.service.domain.billing.PaymentRecoveryAccess;
+import com.studyagent.service.domain.billing.PaymentRecoveryAccessService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -25,6 +27,7 @@ class SimulationEntitlementServiceTest {
     private BillingDomainService billing;
     private SimulationPassService passService;
     private SimulationTrialGrantService trialGrantService;
+    private PaymentRecoveryAccessService paymentRecoveryAccessService;
     private JdbcTemplate jdbcTemplate;
     private SimulationEntitlementService service;
 
@@ -33,9 +36,11 @@ class SimulationEntitlementServiceTest {
         billing = mock(BillingDomainService.class);
         passService = mock(SimulationPassService.class);
         trialGrantService = mock(SimulationTrialGrantService.class);
+        paymentRecoveryAccessService = mock(PaymentRecoveryAccessService.class);
         jdbcTemplate = mock(JdbcTemplate.class);
         service = new SimulationEntitlementService(
-                billing, passService, trialGrantService, jdbcTemplate);
+                billing, passService, trialGrantService, paymentRecoveryAccessService, jdbcTemplate);
+        when(paymentRecoveryAccessService.resolve(anyString(), any())).thenReturn(PaymentRecoveryAccess.none());
         when(billing.isPaidMember(anyString())).thenReturn(false);
         when(billing.getCurrentSubscription(anyString())).thenReturn(null);
         when(passService.access(anyString(), anyBoolean())).thenReturn(
@@ -226,5 +231,52 @@ class SimulationEntitlementServiceTest {
         assertEquals(8L, entitlement.limit());
         assertEquals(2L, entitlement.used());
         assertEquals(6L, entitlement.remaining());
+    }
+
+    @Test
+    void paymentRecoveryLockBeatsActivePassAndStopsNewPassPurchase() {
+        LocalDateTime passEnd = LocalDateTime.of(2026, 11, 20, 0, 0);
+        when(passService.hasActivePass("user_locked")).thenReturn(true);
+        when(passService.activePassStartedAt("user_locked")).thenReturn(passEnd.minusDays(7));
+        when(passService.access(eq("user_locked"), anyBoolean())).thenReturn(
+                new SimulationPassService.Access(
+                        true, false, true, "simulation_lab_7d",
+                        passEnd, 199, "usd", 7, false));
+        when(paymentRecoveryAccessService.resolve(eq("user_locked"), any()))
+                .thenReturn(new PaymentRecoveryAccess(true, false, null, null, null));
+
+        SimulationEntitlementService.Entitlement entitlement = service.resolve("user_locked");
+
+        assertFalse(entitlement.canCreate());
+        assertTrue(entitlement.previewLocked());
+        assertEquals(SimulationEntitlementService.ENTITLEMENT_PAYMENT_RECOVERY, entitlement.entitlement());
+        assertFalse(entitlement.purchasable());
+        assertFalse(entitlement.membershipIncluded());
+    }
+
+    @Test
+    void paymentRecoveryLockAlsoBeatsActiveMembership() {
+        when(billing.isPaidMember("member_locked")).thenReturn(true);
+        when(paymentRecoveryAccessService.resolve(eq("member_locked"), any()))
+                .thenReturn(new PaymentRecoveryAccess(true, false, null, null, null));
+
+        SimulationEntitlementService.Entitlement entitlement = service.resolve("member_locked");
+
+        assertFalse(entitlement.canCreate());
+        assertEquals(SimulationEntitlementService.ENTITLEMENT_PAYMENT_RECOVERY, entitlement.entitlement());
+    }
+
+    @Test
+    void adminKeepsIndependentAccessWhileRecoveryIsLocked() {
+        when(passService.access(eq("user_admin"), anyBoolean())).thenReturn(
+                new SimulationPassService.Access(
+                        false, true, true, "simulation_lab_7d", null, 199, "usd", 7, false));
+        when(paymentRecoveryAccessService.resolve(eq("user_admin"), any()))
+                .thenReturn(new PaymentRecoveryAccess(true, false, null, null, null));
+
+        SimulationEntitlementService.Entitlement entitlement = service.resolve("user_admin");
+
+        assertTrue(entitlement.canCreate());
+        assertEquals(SimulationEntitlementService.ENTITLEMENT_ADMIN, entitlement.entitlement());
     }
 }

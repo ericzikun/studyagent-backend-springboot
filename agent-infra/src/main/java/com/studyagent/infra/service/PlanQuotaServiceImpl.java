@@ -63,6 +63,9 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
     private final QuotaLedgerMapper quotaLedgerMapper;
     private final UserSubscriptionMapper userSubscriptionMapper;
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.studyagent.service.domain.billing.PaymentRecoveryAccessService paymentRecoveryAccessService;
+
     @Autowired
     private QuotaGrantAnalyticsPublisher quotaGrantAnalyticsPublisher;
 
@@ -73,7 +76,7 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
     @Transactional(rollbackFor = Exception.class)
     public void refreshPlanQuotaIfNeeded(String clerkUserId, String featureCode) {
         LocalDateTime fallbackNow = DateTimeFormats.now();
-        UserSubscriptionEntity subscription = userSubscriptionMapper.selectByUser(clerkUserId);
+        UserSubscriptionEntity subscription = recoveryQuotaProjection(userSubscriptionMapper.selectByUser(clerkUserId));
         refreshPlanQuotaIfNeeded(clerkUserId, featureCode, resolveRefreshTime(subscription, fallbackNow));
     }
 
@@ -81,7 +84,7 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
     @Transactional(rollbackFor = Exception.class)
     public void refreshAllPlanQuotasIfNeeded(String clerkUserId) {
         LocalDateTime fallbackNow = DateTimeFormats.now();
-        UserSubscriptionEntity subscription = userSubscriptionMapper.selectByUser(clerkUserId);
+        UserSubscriptionEntity subscription = recoveryQuotaProjection(userSubscriptionMapper.selectByUser(clerkUserId));
         refreshAllPlanQuotasIfNeeded(clerkUserId, resolveRefreshTime(subscription, fallbackNow));
     }
 
@@ -124,6 +127,16 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
                 LEDGER_TYPE_PLAN_RESET,
                 false,
                 normalizeResetGrantType(grantType));
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void resetFromPaidInvoiceAt(String clerkUserId, String subscriptionId, String planCode,
+            Instant quotaPeriodStart, Instant quotaPeriodEnd, String invoiceId, Instant businessNow) {
+        if (businessNow == null) throw new IllegalStateException("RECOVERY_BUSINESS_TIME_MISSING");
+        applyPlanGrantFromSource(clerkUserId, subscriptionId, planCode, quotaPeriodStart, quotaPeriodEnd,
+                invoiceId, "invoice", "invoice", LEDGER_TYPE_PLAN_RESET, false, GRANT_TYPE_SUBSCRIPTION_RENEWAL,
+                DateTimeFormats.fromInstant(businessNow));
     }
 
     @Override
@@ -188,6 +201,7 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
                 periodStart, periodEnd, periodTimeZone);
     }
 
+    @Override
     @Transactional(rollbackFor = Exception.class)
     public void clearPlanQuotaAt(String clerkUserId, String subscriptionId, String planCode,
             String idempotencyKey, Instant businessNow) {
@@ -277,7 +291,7 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
             return;
         }
 
-        UserSubscriptionEntity subscription = userSubscriptionMapper.selectByUser(clerkUserId);
+        UserSubscriptionEntity subscription = recoveryQuotaProjection(userSubscriptionMapper.selectByUser(clerkUserId));
         if (subscription == null
                 || !BillingEntitlementPolicy.allowsPlanRefresh(subscription.getStatus())
                 || subscription.getPlanCode() == null
@@ -294,7 +308,7 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
             return;
         }
 
-        UserSubscriptionEntity lockedSubscription = userSubscriptionMapper.selectByUserForUpdate(clerkUserId);
+        UserSubscriptionEntity lockedSubscription = recoveryQuotaProjection(userSubscriptionMapper.selectByUserForUpdate(clerkUserId), true);
         if (lockedSubscription == null
                 || !BillingEntitlementPolicy.allowsPlanRefresh(lockedSubscription.getStatus())
                 || lockedSubscription.getPlanCode() == null
@@ -331,7 +345,7 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
             return;
         }
 
-        UserSubscriptionEntity subscription = userSubscriptionMapper.selectByUser(clerkUserId);
+        UserSubscriptionEntity subscription = recoveryQuotaProjection(userSubscriptionMapper.selectByUser(clerkUserId));
         if (subscription == null
                 || !BillingEntitlementPolicy.allowsPlanRefresh(subscription.getStatus())
                 || subscription.getPlanCode() == null
@@ -347,7 +361,7 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
             return;
         }
 
-        UserSubscriptionEntity lockedSubscription = userSubscriptionMapper.selectByUserForUpdate(clerkUserId);
+        UserSubscriptionEntity lockedSubscription = recoveryQuotaProjection(userSubscriptionMapper.selectByUserForUpdate(clerkUserId), true);
         if (lockedSubscription == null
                 || !BillingEntitlementPolicy.allowsPlanRefresh(lockedSubscription.getStatus())
                 || lockedSubscription.getPlanCode() == null
@@ -367,6 +381,32 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
             }
             refreshResolvedPlanQuotaIfNeeded(clerkUserId, featureCode, now, lockedSubscription, plan, billingInterval, quota);
         }
+    }
+
+    private UserSubscriptionEntity recoveryQuotaProjection(UserSubscriptionEntity subscription) {
+        return recoveryQuotaProjection(subscription, false);
+    }
+
+    private UserSubscriptionEntity recoveryQuotaProjection(UserSubscriptionEntity subscription, boolean userLocked) {
+        if (subscription == null || paymentRecoveryAccessService == null) return subscription;
+        var access = userLocked
+                ? paymentRecoveryAccessService.resolveForUpdate(subscription.getClerkUserId(), subscription.getStripeSubscriptionId())
+                : paymentRecoveryAccessService.resolve(subscription.getClerkUserId(), subscription.getStripeSubscriptionId());
+        if (access == null) return subscription;
+        if (access.locked() || (access.summary() != null && "PAID".equals(access.summary().state()) && !access.paidCycleValid())) return null;
+        if (!access.paidCycleValid()) return subscription;
+        var paid = new UserSubscriptionEntity();
+        org.springframework.beans.BeanUtils.copyProperties(subscription, paid);
+        paid.setStatus("active");
+        paid.setPlanCode(access.summary().displayPlanCode());
+        paid.setTier(access.summary().displayTier());
+        paid.setCurrentPeriodStart(DateTimeFormats.fromInstant(access.paidPeriodStart()));
+        paid.setCurrentPeriodEnd(DateTimeFormats.fromInstant(access.paidPeriodEnd()));
+        paid.setQuotaPeriodStart(paid.getCurrentPeriodStart());
+        paid.setQuotaPeriodEnd(paid.getCurrentPeriodEnd());
+        paid.setCurrentPeriodTimeZone(DateTimeFormats.APP_ZONE.getId());
+        paid.setQuotaPeriodTimeZone(DateTimeFormats.APP_ZONE.getId());
+        return paid;
     }
 
     private Map<String, UserAiQuotaEntity> quotasByFeatureCode(String clerkUserId) {
@@ -520,10 +560,17 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
             String ledgerType,
             boolean additive,
             String grantType) {
+        applyPlanGrantFromSource(clerkUserId, subscriptionId, planCode, quotaPeriodStart, quotaPeriodEnd,
+                sourceId, sourceType, idempotencyPrefix, ledgerType, additive, grantType,
+                resolveRefreshTime(subscriptionId, DateTimeFormats.now()));
+    }
+
+    private void applyPlanGrantFromSource(String clerkUserId, String subscriptionId, String planCode,
+            Instant quotaPeriodStart, Instant quotaPeriodEnd, String sourceId, String sourceType,
+            String idempotencyPrefix, String ledgerType, boolean additive, String grantType, LocalDateTime now) {
         SubscriptionPlanEntity plan = requirePlan(planCode);
         LocalDateTime periodStart = DateTimeFormats.fromInstant(quotaPeriodStart);
         LocalDateTime periodEnd = DateTimeFormats.fromInstant(quotaPeriodEnd);
-        LocalDateTime now = resolveRefreshTime(subscriptionId, DateTimeFormats.now());
 
         for (FeatureGrant featureGrant : featureGrants(plan)) {
             String idempotencyKey = idempotencyPrefix + ":" + sourceId + ":"
@@ -602,6 +649,14 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
             windowStart = windowStart.plusMonths(1);
         }
         LocalDateTime windowEnd = windowStart.plusMonths(1);
+        if (paymentRecoveryAccessService != null) {
+            var access = paymentRecoveryAccessService.resolveForUpdate(clerkUserId, subscription.getStripeSubscriptionId());
+            if (access != null && access.paidCycleValid()) {
+                var paidEnd = DateTimeFormats.fromInstant(access.paidPeriodEnd());
+                if (!now.isBefore(paidEnd)) return;
+                if (windowEnd.isAfter(paidEnd)) windowEnd = paidEnd;
+            }
+        }
 
         syncAnnualSubscriptionQuotaWindow(subscription, windowStart, windowEnd, now);
 
@@ -724,6 +779,7 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
                         .eq("clerk_user_id", subscription.getClerkUserId())
                         .set("quota_period_start", windowStart)
                         .set("quota_period_end", windowEnd)
+                        .set("quota_period_time_zone", subscription.getQuotaPeriodTimeZone())
                         .set("updated_at", now));
         if (updated != 1) {
             throw new IllegalStateException("Subscription update conflict during annual quota window sync: clerkUserId="
@@ -909,7 +965,14 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
         return missingPlanWindow || planWindowExpired;
     }
 
+    @Autowired(required=false)
+    private com.studyagent.infra.service.billing.RecoveryTestClockSupport recoveryTestClockSupport;
+
     LocalDateTime resolveRefreshTime(UserSubscriptionEntity subscription, LocalDateTime fallbackNow) {
+        if (recoveryTestClockSupport != null && subscription != null) {
+            Instant observed = recoveryTestClockSupport.localTime(subscription.getClerkUserId(), subscription.getStripeSubscriptionId(), subscription.getStripeCustomerId());
+            if (observed != null) return DateTimeFormats.fromInstant(observed);
+        }
         if (!shouldUseStripeSimulationTime(subscription)) {
             return fallbackNow;
         }

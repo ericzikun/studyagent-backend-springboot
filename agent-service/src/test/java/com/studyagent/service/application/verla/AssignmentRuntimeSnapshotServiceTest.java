@@ -233,6 +233,76 @@ class AssignmentRuntimeSnapshotServiceTest {
         }
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void getSnapshot_restoresAllPlannedNodesAndAuthoritativeProgress() {
+        long conversationId = 95L;
+        long sessionId = 95L;
+        eventInboxRepository.add(conversationId, event(
+                5000L,
+                conversationId,
+                sessionId,
+                VerlaAgentEventType.ASSIGNMENT_AGENT_NODE_UPDATED,
+                "{\"payload\":{\"node\":{\"id\":\"task-1.3\",\"taskName\":\"Task 3\",\"status\":\"completed\"}}}"));
+        eventInboxRepository.add(conversationId, event(
+                5001L,
+                conversationId,
+                sessionId,
+                VerlaAgentEventType.ASSIGNMENT_AGENT_NODE_UPDATED,
+                "{\"payload\":{\"node\":{\"id\":\"task-1.4\",\"taskName\":\"Task 4\",\"status\":\"running\"}}}"));
+
+        String planSteps = "["
+                + "{\"id\":\"step-1-1\",\"title\":\"T1\",\"status\":\"completed\"},"
+                + "{\"id\":\"step-1-2\",\"title\":\"T2\",\"status\":\"completed\"},"
+                + "{\"id\":\"step-1-3\",\"title\":\"T3\",\"status\":\"completed\"},"
+                + "{\"id\":\"step-1-4\",\"title\":\"T4\",\"status\":\"completed\"},"
+                + "{\"id\":\"step-1-5\",\"title\":\"T5\",\"status\":\"completed\"},"
+                + "{\"id\":\"step-1-6\",\"title\":\"T6\",\"status\":\"completed\"}]";
+        workforceTaskRepository.tasksBySession.put(sessionId, List.of(
+                VerlaWorkforceTask.builder()
+                        .sessionId(sessionId)
+                        .nodeId("assignment-plan")
+                        .nodeKind("plan")
+                        .taskName("Make plan")
+                        .status("completed")
+                        .planTaskCount(6)
+                        .planStepsJson(planSteps)
+                        .build(),
+                workforceTask(sessionId, "task-1.1", "1.1", "completed"),
+                workforceTask(sessionId, "task-1.2", "1.2", "completed"),
+                workforceTask(sessionId, "task-1.3", "1.3", "completed"),
+                workforceTask(sessionId, "task-1.4", "1.4", "running")));
+
+        AssignmentRuntimeSnapshotView snapshot = service.getSnapshot(conversationId);
+
+        List<Map<String, Object>> nodes = snapshot.payload().agentNodes();
+        assertEquals(
+                List.of("assignment-plan", "task-1.1", "task-1.2", "task-1.3", "task-1.4"),
+                nodes.stream().map(node -> String.valueOf(node.get("id"))).toList());
+        List<Map<String, Object>> steps =
+                (List<Map<String, Object>>) nodes.get(0).get("steps");
+        assertEquals("completed", steps.get(0).get("status"));
+        assertEquals("running", steps.get(3).get("status"));
+        assertEquals("pending", steps.get(4).get("status"));
+        assertEquals(6, snapshot.payload().progress().get("totalTaskCount"));
+        assertEquals(3, snapshot.payload().progress().get("completedTaskCount"));
+        assertEquals(29.2,
+                ((Number) snapshot.payload().progress().get("completePercent")).doubleValue(),
+                0.001);
+    }
+
+    private static VerlaWorkforceTask workforceTask(
+            long sessionId, String nodeId, String camelTaskId, String status) {
+        return VerlaWorkforceTask.builder()
+                .sessionId(sessionId)
+                .nodeId(nodeId)
+                .camelTaskId(camelTaskId)
+                .nodeKind("task")
+                .taskName(nodeId)
+                .status(status)
+                .build();
+    }
+
     @SuppressWarnings("unchecked")
     @Test
     void getSnapshot_embedsPersistedNodeDetailsInAgentNodes() {

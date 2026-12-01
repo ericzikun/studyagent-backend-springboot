@@ -26,9 +26,12 @@ import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Builds the Assignment runtime recovery snapshot from existing Verla tables.
@@ -43,6 +46,11 @@ public class AssignmentRuntimeSnapshotService {
 
     private static final int MESSAGE_LIMIT = 100;
     private static final int EVENT_SCAN_LIMIT = 100;
+    private static final String PLAN_NODE_ID = "assignment-plan";
+    private static final Pattern TASK_NODE_ID_PATTERN =
+            Pattern.compile("^task-(\\d+)(?:\\.(\\d+))?$");
+    private static final Pattern PLAN_STEP_ID_PATTERN =
+            Pattern.compile("^step-(\\d+)(?:-(\\d+))?$");
 
     private static final List<String> GATED_ASSIGNMENT_RUN_ACTIONS = List.of(
             VerlaCommandAction.CMD_ASSIGNMENT_RUN.getCode(),
@@ -84,11 +92,16 @@ public class AssignmentRuntimeSnapshotService {
             stateEvent = resolveLatestStateEvent(conversationId);
             stateEventRecoveredFromHistory = stateEvent != null;
         }
+        Long sessionId = resolveCurrentSessionId(recentEvents);
+        List<VerlaWorkforceTask> sessionTasks = sessionId == null
+                ? List.of()
+                : taskRepository.listBySession(sessionId);
         List<Map<String, Object>> agentNodes = withPersistedNodeDetails(
-                progressEstimator.foldAgentNodes(recentEvents),
-                resolveCurrentSessionId(recentEvents));
+                buildAgentNodes(recentEvents, sessionTasks),
+                sessionId);
         Map<String, Object> progress =
                 resolveSnapshotProgress(recentEvents, stateEvent, stateEventRecoveredFromHistory);
+        progress = applyAuthoritativeTaskProgress(progress, sessionTasks);
 
         return AssignmentRuntimeSnapshotView.builder()
                 .conversationId(conversationId)
@@ -156,6 +169,255 @@ public class AssignmentRuntimeSnapshotService {
         } catch (Exception e) {
             return Map.of();
         }
+    }
+
+    /**
+     * Merges event-folded nodes with workforce task rows so a reopened page restores
+     * every planned card, even when early node events fell out of the recent window.
+     */
+    private List<Map<String, Object>> buildAgentNodes(
+            List<VerlaEventInbox> recentEvents,
+            List<VerlaWorkforceTask> sessionTasks) {
+        List<Map<String, Object>> eventNodes = progressEstimator.foldAgentNodes(recentEvents);
+        if (sessionTasks == null || sessionTasks.isEmpty()) {
+            return eventNodes == null ? List.of() : eventNodes;
+        }
+
+        Map<String, Map<String, Object>> nodesById = new LinkedHashMap<>();
+        if (eventNodes != null) {
+            for (Map<String, Object> node : eventNodes) {
+                String nodeId = node == null ? null : stringValue(node.get("id"));
+                if (nodeId != null) {
+                    nodesById.put(nodeId, node);
+                }
+            }
+        }
+
+        VerlaWorkforceTask planTask = null;
+        List<VerlaWorkforceTask> taskRows = new ArrayList<>();
+        List<VerlaWorkforceTask> otherRows = new ArrayList<>();
+        for (VerlaWorkforceTask task : sessionTasks) {
+            String nodeId = task == null ? null : stringValue(task.getNodeId());
+            if (nodeId == null) {
+                continue;
+            }
+            if (PLAN_NODE_ID.equals(nodeId)) {
+                planTask = task;
+            } else if (isTaskNodeRow(task)) {
+                taskRows.add(task);
+            } else {
+                otherRows.add(task);
+            }
+        }
+
+        if (planTask != null) {
+            Map<String, Object> planNode = nodesById.get(PLAN_NODE_ID);
+            Map<String, Object> nextPlanNode = planNode == null
+                    ? nodeFromWorkforceTask(planTask)
+                    : new LinkedHashMap<>(planNode);
+            List<Map<String, Object>> steps = parsePlanSteps(planTask.getPlanStepsJson());
+            if (!steps.isEmpty()) {
+                nextPlanNode.put("steps", reconcilePlanStepStatuses(steps, taskRows));
+            }
+            nodesById.put(PLAN_NODE_ID, nextPlanNode);
+        }
+        for (VerlaWorkforceTask task : taskRows) {
+            nodesById.putIfAbsent(task.getNodeId(), nodeFromWorkforceTask(task));
+        }
+        for (VerlaWorkforceTask task : otherRows) {
+            nodesById.putIfAbsent(task.getNodeId(), nodeFromWorkforceTask(task));
+        }
+
+        List<Map<String, Object>> ordered = new ArrayList<>(nodesById.values());
+        ordered.sort(Comparator
+                .comparingInt((Map<String, Object> node) -> nodeOrderGroup(node))
+                .thenComparingLong(node -> nodeSortIndex(node)));
+        return ordered;
+    }
+
+    private Map<String, Object> nodeFromWorkforceTask(VerlaWorkforceTask task) {
+        Map<String, Object> node = new LinkedHashMap<>();
+        node.put("id", task.getNodeId());
+        if (task.getTaskName() != null) {
+            node.put("taskName", task.getTaskName());
+        }
+        if (task.getTaskAgent() != null) {
+            node.put("taskAgent", task.getTaskAgent());
+        }
+        if (task.getNodeKind() != null && !task.getNodeKind().isBlank()) {
+            node.put("nodeType", task.getNodeKind());
+        }
+        if (task.getStatus() != null) {
+            node.put("status", task.getStatus());
+        }
+        if (task.getContent() != null && !task.getContent().isBlank()) {
+            node.put("content", task.getContent());
+        }
+        List<Map<String, Object>> steps = parsePlanSteps(task.getPlanStepsJson());
+        if (!steps.isEmpty()) {
+            node.put("steps", steps);
+        }
+        return node;
+    }
+
+    private List<Map<String, Object>> reconcilePlanStepStatuses(
+            List<Map<String, Object>> steps,
+            List<VerlaWorkforceTask> taskRows) {
+        Map<String, String> statusByTaskId = new LinkedHashMap<>();
+        for (VerlaWorkforceTask task : taskRows) {
+            String taskId = task.getCamelTaskId();
+            if (taskId == null || taskId.isBlank()) {
+                taskId = taskIdFromNodeId(task.getNodeId());
+            }
+            String status = normalizeTaskStatus(task.getStatus());
+            if (taskId != null && !taskId.isBlank() && !status.isBlank()) {
+                statusByTaskId.put(taskId, status);
+            }
+        }
+        List<Map<String, Object>> reconciled = new ArrayList<>();
+        for (Map<String, Object> step : steps) {
+            Map<String, Object> next = new LinkedHashMap<>(step);
+            String taskId = taskIdFromPlanStepId(stringValue(step.get("id")));
+            String status = taskId == null ? null : statusByTaskId.get(taskId);
+            next.put("status", status == null ? "pending" : status);
+            reconciled.add(next);
+        }
+        return reconciled;
+    }
+
+    private String taskIdFromNodeId(String nodeId) {
+        if (nodeId == null) {
+            return null;
+        }
+        Matcher matcher = TASK_NODE_ID_PATTERN.matcher(nodeId.trim());
+        if (!matcher.matches()) {
+            return null;
+        }
+        return matcher.group(2) == null
+                ? matcher.group(1)
+                : matcher.group(1) + "." + matcher.group(2);
+    }
+
+    private String taskIdFromPlanStepId(String stepId) {
+        if (stepId == null) {
+            return null;
+        }
+        Matcher matcher = PLAN_STEP_ID_PATTERN.matcher(stepId.trim());
+        if (!matcher.matches()) {
+            return null;
+        }
+        return matcher.group(2) == null
+                ? matcher.group(1)
+                : matcher.group(1) + "." + matcher.group(2);
+    }
+
+    private boolean isTaskNodeRow(VerlaWorkforceTask task) {
+        if (task.getNodeKind() != null && "task".equalsIgnoreCase(task.getNodeKind())) {
+            return true;
+        }
+        String nodeId = task.getNodeId();
+        return nodeId != null && nodeId.startsWith("task-");
+    }
+
+    private int nodeOrderGroup(Map<String, Object> node) {
+        String nodeId = stringValue(node.get("id"));
+        if (PLAN_NODE_ID.equals(nodeId)) {
+            return 0;
+        }
+        String nodeType = stringValue(node.get("nodeType"));
+        if ((nodeType != null && "task".equalsIgnoreCase(nodeType))
+                || (nodeId != null && nodeId.startsWith("task-"))) {
+            return 1;
+        }
+        if ((nodeType != null && "compose".equalsIgnoreCase(nodeType))
+                || (nodeId != null && nodeId.startsWith("compose"))) {
+            return 2;
+        }
+        return 3;
+    }
+
+    private long nodeSortIndex(Map<String, Object> node) {
+        String nodeId = stringValue(node.get("id"));
+        if (nodeId == null) {
+            return Long.MAX_VALUE;
+        }
+        if (PLAN_NODE_ID.equals(nodeId)) {
+            return 0L;
+        }
+        Matcher matcher = TASK_NODE_ID_PATTERN.matcher(nodeId.trim());
+        if (!matcher.matches()) {
+            return Long.MAX_VALUE;
+        }
+        long major = Long.parseLong(matcher.group(1));
+        long minor = matcher.group(2) == null ? 0L : Long.parseLong(matcher.group(2));
+        return major * 1000L + minor;
+    }
+
+    private List<Map<String, Object>> parsePlanSteps(String planStepsJson) {
+        return readJsonList(planStepsJson);
+    }
+
+    /**
+     * Corrects task counts/percent using plan + workforce rows so reopening a run does
+     * not reset progress to the recent-event window subset.
+     */
+    private Map<String, Object> applyAuthoritativeTaskProgress(
+            Map<String, Object> progress,
+            List<VerlaWorkforceTask> sessionTasks) {
+        if (sessionTasks == null || sessionTasks.isEmpty()) {
+            return progress;
+        }
+        VerlaWorkforceTask planTask = null;
+        List<VerlaWorkforceTask> taskRows = new ArrayList<>();
+        for (VerlaWorkforceTask task : sessionTasks) {
+            String nodeId = task == null ? null : stringValue(task.getNodeId());
+            if (nodeId == null) {
+                continue;
+            }
+            if (PLAN_NODE_ID.equals(nodeId)) {
+                planTask = task;
+            } else if (isTaskNodeRow(task)) {
+                taskRows.add(task);
+            }
+        }
+        if (planTask == null || taskRows.isEmpty()) {
+            return progress;
+        }
+        int plannedTotal = planTask.getPlanTaskCount() == null ? 0 : planTask.getPlanTaskCount();
+        if (plannedTotal <= 0) {
+            plannedTotal = parsePlanSteps(planTask.getPlanStepsJson()).size();
+        }
+        if (plannedTotal <= 0) {
+            plannedTotal = taskRows.size();
+        }
+        int completed = 0;
+        int running = 0;
+        for (VerlaWorkforceTask task : taskRows) {
+            String status = normalizeTaskStatus(task.getStatus());
+            if ("completed".equals(status)) {
+                completed++;
+            } else if ("running".equals(status)) {
+                running++;
+            }
+        }
+        Map<String, Object> adjusted = progress == null
+                ? new LinkedHashMap<>()
+                : new LinkedHashMap<>(progress);
+        adjusted.put("completedTaskCount", completed);
+        adjusted.put("totalTaskCount", plannedTotal);
+        if (completed < plannedTotal || running > 0) {
+            double weighted = completed + (running > 0 ? 0.5 : 0.0);
+            double percent = Math.min(50.0, (weighted / plannedTotal) * 50.0);
+            adjusted.put("completePercent", Math.round(percent * 10.0) / 10.0);
+        }
+        return adjusted;
+    }
+
+    private String normalizeTaskStatus(String status) {
+        if (status == null) {
+            return "";
+        }
+        return status.trim().toLowerCase();
     }
 
     /**

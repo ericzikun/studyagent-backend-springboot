@@ -104,4 +104,21 @@ public interface VerlaEventInboxMapper extends BaseMapper<VerlaEventInboxEntity>
             + "SELECT MAX(id) FROM verla_event_inbox "
             + "WHERE session_id = #{sessionId} AND status = 'PROCESSED')")
     VerlaEventInboxEntity selectLatestProcessedBySession(@Param("sessionId") Long sessionId);
+
+    /**
+     * 某 conversation 最近一条指定类型集合的 PROCESSED 事件。
+     * <p>
+     * 用 idx_conv_status_id 倒序回扫并按 event_type 过滤，避免 filesort 含大 payload 的行。
+     */
+    @Select("<script>"
+            + "SELECT id, message_id, correlation_id, conversation_id, turn_id, session_id, event_seq, "
+            + "event_type, step_id, step_seq, payload_json, status, error_message, received_at, processed_at "
+            + "FROM verla_event_inbox FORCE INDEX (idx_conv_status_id) "
+            + "WHERE conversation_id = #{cid} AND status = 'PROCESSED' AND event_type IN "
+            + "<foreach item='type' collection='eventTypes' open='(' separator=',' close=')'>#{type}</foreach> "
+            + "ORDER BY id DESC LIMIT 1"
+            + "</script>")
+    VerlaEventInboxEntity selectLatestProcessedByEventTypes(
+            @Param("cid") Long conversationId,
+            @Param("eventTypes") List<String> eventTypes);
 }

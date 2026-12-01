@@ -54,6 +54,14 @@ public interface VerlaEventInboxRepository {
             List<Long> conversationIds, int limitPerConversation);
 
     /**
+     * 某 conversation 最近一条已处理、且 event_type 属于给定集合的事件。
+     * <p>
+     * Runtime snapshot 用它恢复状态事件，避免长任务中状态事件被最近 N 条节点/工具事件挤出窗口。
+     */
+    VerlaEventInbox findLatestProcessedByConversationAndEventTypes(
+            Long conversationId, List<String> eventTypes);
+
+    /**
      * 某 session 最近一条已处理事件（运维看板用）。
      */
     VerlaEventInbox findLatestProcessedBySession(Long sessionId);

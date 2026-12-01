@@ -116,6 +116,10 @@ public class VerlaTurnOrchestrator {
     private static final String PLAN_CONFIRM_NO_TEXT = "No, let’s keep chatting.";
     private static final String ASSIGNMENT_START_YES_TEXT = "Yes, let's complete the assignment.";
     private static final String ASSIGNMENT_START_NO_TEXT = "No，let’s keep chatting.";
+    /** 交付语言锁定字段（snake_case 为 Java→Python 协议口径，camelCase 仅用于读取旧/混合客户端）。 */
+    private static final String DELIVERABLE_LANGUAGE_KEY = "deliverable_language";
+    private static final List<String> DELIVERABLE_LANGUAGE_KEYS =
+            List.of(DELIVERABLE_LANGUAGE_KEY, "deliverableLanguage");
     /**
      * 命令 exchange，与 RabbitMQConfig.COMMAND_EXCHANGE / VerlaRabbitConfig.COMMAND_EXCHANGE 保持一致。
      */
@@ -1686,6 +1690,8 @@ public class VerlaTurnOrchestrator {
             throw new BusinessException(ApiCode.ILLEGAL_STATE,
                     "assignment clarify is not finalized");
         }
+        // 交付语言锁定值优先：用户 finalize 提交的值覆盖 DU/clarify 预测值，再随运行命令下发。
+        finalClarifyResult = applyLockedDeliverableLanguage(turn, finalClarifyResult);
 
         analyticsService.capture(userId, AnalyticsEvents.ASSIGNMENT_GENERATION_STARTED, Map.of(
                 "conversation_id", conversationId,
@@ -2115,7 +2121,8 @@ public class VerlaTurnOrchestrator {
                     "conversation_id", turn.getConversationId(),
                     "task_type", "assignment"));
             try {
-                spawnAssignmentRunSession(conv, turn, intent, result);
+                // 自动开跑与手动开跑同一口径：交付语言锁定值覆盖 clarify 结果里的预测值。
+                spawnAssignmentRunSession(conv, turn, intent, applyLockedDeliverableLanguage(turn, result));
             } catch (RuntimeException ex) {
                 handleAssignmentAutoRunSetupFailure(conv, turn, result, ex);
             }
@@ -3387,6 +3394,50 @@ public class VerlaTurnOrchestrator {
     }
 
     /**
+     * 锁定值优先：finalize 用户提交的 {@code deliverable_language} 覆盖 DU/clarify 预测值。
+     *
+     * <p>DU 预测的交付语言随 clarify 结果进 {@code requirementForm}；用户提交后锁定值留在
+     * finalize 用户消息的 blocks_json 里。Python 的 clarify 通常会把提交值合并回结果，但 Java
+     * 不依赖这层回显：老版本 Python 只回显预测值时，锁定值仍必须随最终 assignment command 下发。
+     * 旧客户端/旧 payload 不带该字段时原样返回，保持既有 {@code output_language} 行为。
+     */
+    private Map<String, Object> applyLockedDeliverableLanguage(VerlaTurn turn,
+                                                               Map<String, Object> finalClarifyResult) {
+        String lockedLanguage = findLockedDeliverableLanguage(turn);
+        if (lockedLanguage == null) {
+            return finalClarifyResult;
+        }
+        Map<String, Object> lockedResult = new LinkedHashMap<>(finalClarifyResult);
+        Map<String, Object> requirementForm =
+                new LinkedHashMap<>(castMap(finalClarifyResult.get("requirementForm")));
+        // 只收敛语言字段：协议只认 snake_case，读到 camelCase 旧字段后统一写回 canonical key。
+        requirementForm.remove("deliverableLanguage");
+        requirementForm.put(DELIVERABLE_LANGUAGE_KEY, lockedLanguage);
+        lockedResult.put("requirementForm", requirementForm);
+        return lockedResult;
+    }
+
+    /**
+     * 从本 turn 的 finalize 用户消息里取用户锁定的交付语言；没有提交或字段缺失时返回 null。
+     */
+    private String findLockedDeliverableLanguage(VerlaTurn turn) {
+        VerlaMessage submission = messageRepository.findUserFinalizeByTurnForUpdate(turn.getId());
+        if (submission == null || submission.getBlocksJson() == null
+                || submission.getBlocksJson().isBlank()) {
+            return null;
+        }
+        Map<String, Object> submittedForm =
+                castMap(parseSlotsJson(submission.getBlocksJson()).get("requirementForm"));
+        for (String key : DELIVERABLE_LANGUAGE_KEYS) {
+            Object value = submittedForm.get(key);
+            if (value instanceof String text && !text.isBlank()) {
+                return text.trim();
+            }
+        }
+        return null;
+    }
+
+    /**
      * 取本 turn 最近一次识别（deep_understanding / clarify）产出的 requirementForm。
      * finalize 请求只回传表单字段，deliverable_count 等推断字段只存在于该结果里。
      */
@@ -3597,6 +3648,13 @@ public class VerlaTurnOrchestrator {
         putDeliverableCountFloor(deliverableCount, "ppt", 0);
         putDeliverableCountFloor(deliverableCount, "code", 0);
         normalized.put("deliverable_count", deliverableCount);
+        // 兼容旧前端 camelCase，但 Java→Python 协议统一使用 snake_case。
+        if (!normalized.containsKey(DELIVERABLE_LANGUAGE_KEY)
+                && normalized.get("deliverableLanguage") instanceof String text
+                && !text.isBlank()) {
+            normalized.put(DELIVERABLE_LANGUAGE_KEY, text.trim());
+        }
+        normalized.remove("deliverableLanguage");
         return normalized;
     }
 

@@ -29,6 +29,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
 class AssignmentRuntimeSnapshotServiceTest {
@@ -203,6 +204,33 @@ class AssignmentRuntimeSnapshotServiceTest {
         assertEquals("failed", node.get("status"));
         assertEquals("Task execution failed.", node.get("content"));
         assertEquals(1, snapshot.payload().artifacts().size());
+    }
+
+    @Test
+    void getSnapshot_recoversStateEventOutsideRecentWindow() {
+        long conversationId = 94L;
+        eventInboxRepository.add(conversationId, event(
+                1000L,
+                conversationId,
+                VerlaAgentEventType.ASSIGNMENT_RUN_DISPATCHED,
+                "{\"payload\":{\"maxConcurrency\":2,\"activeCount\":1}}"));
+        for (int i = 0; i < 105; i++) {
+            eventInboxRepository.add(conversationId, event(
+                    2000L + i,
+                    conversationId,
+                    VerlaAgentEventType.ASSIGNMENT_AGENT_NODE_UPDATED,
+                    "{\"payload\":{\"node\":{\"id\":\"task-1\",\"taskName\":\"Research\",\"status\":\"running\"}}}"));
+        }
+
+        AssignmentRuntimeSnapshotView snapshot = service.getSnapshot(conversationId);
+
+        assertEquals(2104L, snapshot.resumeAfterEventId());
+        assertEquals(VerlaAgentEventType.ASSIGNMENT_RUN_DISPATCHED.name(), snapshot.stateEventType());
+        assertEquals(2, snapshot.payload().stateEventPayload().get("maxConcurrency"));
+        Map<String, Object> progress = snapshot.payload().progress();
+        if (progress != null) {
+            assertNotEquals("Starting assignment workflow", progress.get("label"));
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -523,6 +551,16 @@ class AssignmentRuntimeSnapshotServiceTest {
         @Override
         public VerlaEventInbox findLatestProcessedBySession(Long sessionId) {
             return null;
+        }
+
+        @Override
+        public VerlaEventInbox findLatestProcessedByConversationAndEventTypes(
+                Long conversationId, List<String> eventTypes) {
+            return eventsByConversation.getOrDefault(conversationId, List.of())
+                    .stream()
+                    .filter(event -> eventTypes.contains(event.getEventType()))
+                    .max((a, b) -> Long.compare(a.getId(), b.getId()))
+                    .orElse(null);
         }
     }
 

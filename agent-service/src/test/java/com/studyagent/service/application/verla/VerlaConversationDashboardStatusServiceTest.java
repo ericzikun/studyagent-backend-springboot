@@ -438,6 +438,12 @@ class VerlaConversationDashboardStatusServiceTest {
         public VerlaEventInbox findLatestProcessedBySession(Long sessionId) {
             return null;
         }
+
+        @Override
+        public VerlaEventInbox findLatestProcessedByConversationAndEventTypes(
+                Long conversationId, List<String> eventTypes) {
+            return null;
+        }
     }
 
     private static class FakeTurnRepository implements VerlaTurnRepository {

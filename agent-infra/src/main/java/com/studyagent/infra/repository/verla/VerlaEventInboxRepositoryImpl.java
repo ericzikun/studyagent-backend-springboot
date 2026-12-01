@@ -106,6 +106,15 @@ public class VerlaEventInboxRepositoryImpl
         return toDomain(this.baseMapper.selectLatestProcessedBySession(sessionId));
     }
 
+    @Override
+    public VerlaEventInbox findLatestProcessedByConversationAndEventTypes(
+            Long conversationId, List<String> eventTypes) {
+        if (conversationId == null || eventTypes == null || eventTypes.isEmpty()) {
+            return null;
+        }
+        return toDomain(this.baseMapper.selectLatestProcessedByEventTypes(conversationId, eventTypes));
+    }
+
     private VerlaEventInbox toDomain(VerlaEventInboxEntity e) {
         if (e == null) {
             return null;

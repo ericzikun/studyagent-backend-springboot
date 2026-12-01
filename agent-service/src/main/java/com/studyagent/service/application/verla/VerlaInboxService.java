@@ -5,6 +5,8 @@ import com.studyagent.common.api.ApiCode;
 import com.studyagent.common.exception.BusinessException;
 import com.studyagent.common.verla.envelope.VerlaEventEnvelope;
 import com.studyagent.service.application.verla.handler.VerlaEventHandlerDispatcher;
+import com.studyagent.service.application.verla.notification.OpsAlertEventTypes;
+import com.studyagent.service.application.verla.notification.OpsTaskFailureEvent;
 import com.studyagent.service.application.verla.sse.VerlaSseEventPayload;
 import com.studyagent.service.application.verla.sse.VerlaSsePublisher;
 import com.studyagent.service.domain.verla.VerlaEventCursor;
@@ -16,6 +18,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -49,6 +52,7 @@ public class VerlaInboxService {
     /** 可选：在 unit test / mock-only profile 下可能不存在 */
     private final ObjectProvider<VerlaSsePublisher> ssePublisherProvider;
     private final AssignmentRuntimeProgressEstimator progressEstimator;
+    private final ApplicationEventPublisher eventPublisher;
 
     private Counter dupCounter;
     private Counter skippedCounter;
@@ -63,7 +67,8 @@ public class VerlaInboxService {
                              MeterRegistry meterRegistry,
                              ObjectMapper objectMapper,
                              ObjectProvider<VerlaSsePublisher> ssePublisherProvider,
-                             AssignmentRuntimeProgressEstimator progressEstimator) {
+                             AssignmentRuntimeProgressEstimator progressEstimator,
+                             ApplicationEventPublisher eventPublisher) {
         this.inboxRepository = inboxRepository;
         this.cursorRepository = cursorRepository;
         this.handlerDispatcher = handlerDispatcher;
@@ -71,6 +76,7 @@ public class VerlaInboxService {
         this.objectMapper = objectMapper;
         this.ssePublisherProvider = ssePublisherProvider;
         this.progressEstimator = progressEstimator;
+        this.eventPublisher = eventPublisher;
     }
 
     @PostConstruct
@@ -185,6 +191,7 @@ public class VerlaInboxService {
                 handlerDispatcher.dispatch(ready, env);
                 inboxRepository.markProcessed(ready.getId());
                 processedCounter.increment();
+                publishOpsFailureIfNeeded(ready, env);
                 // assignment_code_file 是后端内部索引行（支撑单文件懒加载 / 整包 zip），
                 // 已落库但不应推成前端卡片；正文走 /files、整包走 /archive（见技术方案 §4.2）。
                 if (!isInternalCodeFileArtifactEvent(ready, env)) {
@@ -247,6 +254,27 @@ public class VerlaInboxService {
             });
         } else {
             flush.run();
+        }
+    }
+
+    /**
+     * 失败事件已成功处理（session 已在本事务内置 FAILED）后，投递 Spring 事件。
+     * 告警发送由 API 层 AFTER_COMMIT 监听器在独立线程执行，绝不影响事件管道。
+     */
+    private void publishOpsFailureIfNeeded(VerlaEventInbox row, VerlaEventEnvelope env) {
+        if (!OpsAlertEventTypes.isAlertable(row.getEventType())) {
+            return;
+        }
+        try {
+            eventPublisher.publishEvent(new OpsTaskFailureEvent(
+                    row.getSessionId(),
+                    row.getConversationId(),
+                    row.getTurnId(),
+                    row.getEventType(),
+                    env == null || env.getPayload() == null ? Map.of() : env.getPayload()));
+        } catch (Exception e) {
+            log.warn("[Verla/inbox] ops alert publish failed sessionId={} type={}: {}",
+                    row.getSessionId(), row.getEventType(), e.getMessage());
         }
     }
 

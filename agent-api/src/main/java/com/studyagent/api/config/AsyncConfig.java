@@ -129,7 +129,30 @@ public class AsyncConfig {
     }
 
     /**
-     * 钉钉 / Notify 机器人推送（与主业务隔离，小队列即可）
+     * Ops 失败告警专用线程池。
+     *
+     * <p>刻意不复用 {@link #robotNotifyExecutor()}：后者使用 CallerRunsPolicy，
+     * 队列满时会把飞书发送回压到 MQ listener / 调度线程。这里用 AbortPolicy，
+     * 拒绝时只记日志，绝不阻塞事件管道和原有派发链路。</p>
+     */
+    @Bean("opsAlertExecutor")
+    public Executor opsAlertExecutor() {
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(1);
+        executor.setMaxPoolSize(2);
+        executor.setQueueCapacity(200);
+        executor.setKeepAliveSeconds(60);
+        executor.setThreadNamePrefix("ops-alert-");
+        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.AbortPolicy());
+        executor.setWaitForTasksToCompleteOnShutdown(true);
+        executor.setAwaitTerminationSeconds(10);
+        executor.initialize();
+        log.info("Ops alert 线程池已初始化: corePoolSize=1, maxPoolSize=2, queueCapacity=200");
+        return executor;
+    }
+
+    /**
+     * 飞书机器人推送（与主业务隔离，小队列即可）
      */
     @Bean("robotNotifyExecutor")
     public Executor robotNotifyExecutor() {

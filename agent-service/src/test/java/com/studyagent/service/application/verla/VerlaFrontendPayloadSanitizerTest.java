@@ -26,6 +26,7 @@ class VerlaFrontendPayloadSanitizerTest {
                         "citation_style", "APA",
                         "pageLength", "6 pages",
                         "output_language", "日本語",
+                        "deliverable_language", "English",
                         "rubric", "Not specified",
                         "input_relationship_analysis", "The user provided clear instructions."),
                 "appendAsk", appendAsk);
@@ -39,7 +40,8 @@ class VerlaFrontendPayloadSanitizerTest {
                 "academic_level", "Undergraduate",
                 "citation_style", "APA",
                 "estimated_length", "6 pages",
-                "output_language", "日本語"), sanitized.get("requirementForm"));
+                "output_language", "日本語",
+                "deliverable_language", "English"), sanitized.get("requirementForm"));
         assertFalse(((Map<?, ?>) sanitized.get("requirementForm")).containsKey("task_title"));
         assertFalse(((Map<?, ?>) sanitized.get("requirementForm")).containsKey("rubric"));
     }
@@ -55,6 +57,7 @@ class VerlaFrontendPayloadSanitizerTest {
                         "citationStyle", "APA",
                         "estimatedLength", "6 pages",
                         "output_language", "日本語",
+                        "deliverable_language", "English",
                         "rubric", "Not specified"),
                 "appendAsk", Map.of("questions", List.of()));
 
@@ -66,10 +69,44 @@ class VerlaFrontendPayloadSanitizerTest {
                 "academic_level", "Undergraduate",
                 "citation_style", "APA",
                 "estimated_length", "6 pages",
-                "output_language", "日本語"), sanitized.get("requirementForm"));
+                "output_language", "日本語",
+                "deliverable_language", "English"), sanitized.get("requirementForm"));
         assertEquals(Map.of("questions", List.of()), sanitized.get("appendAsk"));
         assertFalse(((Map<?, ?>) sanitized.get("requirementForm")).containsKey("task_title"));
         assertFalse(((Map<?, ?>) sanitized.get("requirementForm")).containsKey("rubric"));
+    }
+
+    @Test
+    void sanitize_keepsLegacyCamelCaseDeliverableLanguageAsCanonicalKey() {
+        Map<String, Object> payload = Map.of(
+                "requirementForm", Map.of(
+                        "subject", "Chemistry",
+                        "output_language", "日本語",
+                        "deliverable_language", "日本語",
+                        "deliverableLanguage", "English"));
+
+        Map<String, Object> sanitized = VerlaFrontendPayloadSanitizer.sanitize(
+                VerlaAgentEventType.ASSIGNMENT_DEEP_UNDERSTANDING_COMPLETED.name(), payload);
+
+        Map<?, ?> form = (Map<?, ?>) sanitized.get("requirementForm");
+        // snake_case 优先；旧/混合字段只作为读取别名，不向前端暴露第二个 key。
+        assertEquals("日本語", form.get("deliverable_language"));
+        assertFalse(form.containsKey("deliverableLanguage"));
+    }
+
+    @Test
+    void sanitize_deepUnderstandingWithoutDeliverableLanguageDoesNotInventIt() {
+        Map<String, Object> payload = Map.of(
+                "requirementForm", Map.of(
+                        "subject", "Chemistry",
+                        "output_language", "日本語"));
+
+        Map<String, Object> sanitized = VerlaFrontendPayloadSanitizer.sanitize(
+                VerlaAgentEventType.ASSIGNMENT_DEEP_UNDERSTANDING_COMPLETED.name(), payload);
+
+        Map<?, ?> form = (Map<?, ?>) sanitized.get("requirementForm");
+        assertEquals("日本語", form.get("output_language"));
+        assertFalse(form.containsKey("deliverable_language"));
     }
 
     @Test

@@ -38,6 +38,18 @@ public class RobotNotifyService {
             String markdownContent,
             Map<String, Object> metadata
     ) {
+        dispatch(routeKind, eventId, scene, "info", title, markdownContent, metadata);
+    }
+
+    public void dispatch(
+            RobotNotifyRouteKind routeKind,
+            String eventId,
+            String scene,
+            String level,
+            String title,
+            String markdownContent,
+            Map<String, Object> metadata
+    ) {
         if (!notifyConfig.isEnabled()) {
             log.debug("robot notify skipped: notify.enabled=false");
             return;
@@ -54,7 +66,7 @@ public class RobotNotifyService {
                 .target(target)
                 .title(title)
                 .content(markdownContent)
-                .level("info")
+                .level(StringUtils.defaultIfBlank(level, "info"))
                 .contentType("markdown")
                 .env(notifyConfig.getDefaultEnv())
                 .metadata(metadata != null ? metadata : Collections.emptyMap())
@@ -78,6 +90,7 @@ public class RobotNotifyService {
             case ASSIGNMENT -> routes.getAssignment();
             case FEEDBACK -> routes.getFeedback();
             case REPORT -> routes.getReport();
+            case OPS -> routes.getOps();
             case DEFAULT -> notifyConfig.getDefaultTarget();
         };
         return StringUtils.defaultIfBlank(key, "default");

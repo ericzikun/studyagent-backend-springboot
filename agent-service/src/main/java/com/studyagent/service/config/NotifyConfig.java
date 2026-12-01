@@ -33,6 +33,8 @@ public class NotifyConfig {
         private String feedback = "default";
         /** 数据日报、周报 */
         private String report = "default";
+        /** 作业/仿真等任务失败告警 */
+        private String ops = "ops";
     }
 
     @Data

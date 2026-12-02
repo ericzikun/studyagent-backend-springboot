@@ -30,6 +30,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -56,11 +57,42 @@ public class AssignmentRuntimeSnapshotService {
             VerlaCommandAction.CMD_ASSIGNMENT_RUN.getCode(),
             VerlaCommandAction.CMD_AGENT_RETRY.getCode());
 
-    /** Event types that can serve as snapshot state events (see {@link #mapStateEventType}). */
-    private static final List<String> STATE_EVENT_TYPES = Arrays.stream(VerlaAgentEventType.values())
-            .filter(type -> mapStateEventType(type) != null)
+    /**
+     * State-event precedence: terminal > run > setup (clarify/init/deep understanding).
+     * A late INIT_COMPLETED must never override an already-started or finished run.
+     */
+    private static final Set<String> TERMINAL_STATE_EVENT_NAMES = Set.of(
+            VerlaAgentEventType.ASSIGNMENT_AGENT_FLOW_COMPLETED.name(),
+            VerlaAgentEventType.ASSIGNMENT_AGENT_FLOW_FAILED.name(),
+            VerlaAgentEventType.ASSIGNMENT_AGENT_FLOW_CANCELLED.name());
+    private static final Set<String> RUN_STATE_EVENT_NAMES = Set.of(
+            VerlaAgentEventType.ASSIGNMENT_RUN_DISPATCHED.name(),
+            VerlaAgentEventType.ASSIGNMENT_RUN_DISPATCH_QUEUED.name(),
+            VerlaAgentEventType.ASSIGNMENT_AGENT_FLOW_STARTED.name());
+
+    private static final List<String> TERMINAL_STATE_EVENT_TYPES =
+            rawStateEventTypes(TERMINAL_STATE_EVENT_NAMES);
+    private static final List<String> RUN_STATE_EVENT_TYPES =
+            rawStateEventTypes(RUN_STATE_EVENT_NAMES);
+    private static final List<String> SETUP_STATE_EVENT_TYPES = Arrays.stream(VerlaAgentEventType.values())
+            .filter(type -> {
+                String resolved = mapStateEventType(type);
+                return resolved != null
+                        && !TERMINAL_STATE_EVENT_NAMES.contains(resolved)
+                        && !RUN_STATE_EVENT_NAMES.contains(resolved);
+            })
             .map(Enum::name)
             .toList();
+
+    private static List<String> rawStateEventTypes(Set<String> resolvedNames) {
+        return Arrays.stream(VerlaAgentEventType.values())
+                .filter(type -> {
+                    String resolved = mapStateEventType(type);
+                    return resolved != null && resolvedNames.contains(resolved);
+                })
+                .map(Enum::name)
+                .toList();
+    }
 
     private final VerlaMessageRepository messageRepository;
     private final VerlaArtifactRepository artifactRepository;
@@ -85,13 +117,7 @@ public class AssignmentRuntimeSnapshotService {
         List<VerlaMessage> messages = chronologicalMessages(
                 messageRepository.findByCursor(conversationId, null, MESSAGE_LIMIT));
         List<VerlaArtifact> artifacts = artifactRepository.findByConversation(conversationId);
-        ResolvedStateEvent stateEvent = resolveStateEvent(recentEvents);
-        boolean stateEventRecoveredFromHistory = false;
-        if (stateEvent == null) {
-            // 长任务中 run-start 状态事件会被节点/工具事件挤出 recent 窗口，单独按类型回查。
-            stateEvent = resolveLatestStateEvent(conversationId);
-            stateEventRecoveredFromHistory = stateEvent != null;
-        }
+        ResolvedStateEvent stateEvent = resolveStateEvent(conversationId, recentEvents);
         Long sessionId = resolveCurrentSessionId(recentEvents);
         List<VerlaWorkforceTask> sessionTasks = sessionId == null
                 ? List.of()
@@ -100,7 +126,7 @@ public class AssignmentRuntimeSnapshotService {
                 buildAgentNodes(recentEvents, sessionTasks),
                 sessionId);
         Map<String, Object> progress =
-                resolveSnapshotProgress(recentEvents, stateEvent, stateEventRecoveredFromHistory);
+                resolveSnapshotProgress(recentEvents, stateEvent, sessionTasks);
         progress = applyAuthoritativeTaskProgress(progress, sessionTasks);
 
         return AssignmentRuntimeSnapshotView.builder()
@@ -537,16 +563,57 @@ public class AssignmentRuntimeSnapshotService {
     private Map<String, Object> resolveSnapshotProgress(
             List<VerlaEventInbox> recentEvents,
             ResolvedStateEvent stateEvent,
-            boolean stateEventRecoveredFromHistory) {
-        if (!stateEventRecoveredFromHistory
-                && stateEvent != null
-                && VerlaAgentEventType.ASSIGNMENT_RUN_DISPATCHED.name().equals(stateEvent.stateEventType())) {
+            List<VerlaWorkforceTask> sessionTasks) {
+        if (stateEvent != null
+                && VerlaAgentEventType.ASSIGNMENT_RUN_DISPATCHED.name().equals(stateEvent.stateEventType())
+                && !hasTaskRows(sessionTasks)) {
             return dispatchedProgress(stateEvent.payload());
         }
         return progressEstimator.resolveProgress(recentEvents);
     }
 
-    private ResolvedStateEvent resolveStateEvent(List<VerlaEventInbox> recentEvents) {
+    private boolean hasTaskRows(List<VerlaWorkforceTask> sessionTasks) {
+        if (sessionTasks == null) {
+            return false;
+        }
+        for (VerlaWorkforceTask task : sessionTasks) {
+            if (isTaskNodeRow(task)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Resolve by priority tier, independent of event arrival order or the recent-event window. */
+    private ResolvedStateEvent resolveStateEvent(
+            Long conversationId,
+            List<VerlaEventInbox> recentEvents) {
+        ResolvedStateEvent terminal = resolveLatestStateEvent(conversationId, TERMINAL_STATE_EVENT_TYPES);
+        if (terminal != null) {
+            return terminal;
+        }
+        ResolvedStateEvent run = resolveLatestStateEvent(conversationId, RUN_STATE_EVENT_TYPES);
+        if (run != null) {
+            return run;
+        }
+        ResolvedStateEvent setup = resolveLatestStateEvent(conversationId, SETUP_STATE_EVENT_TYPES);
+        if (setup != null) {
+            return setup;
+        }
+        // Last-resort fallback for environments that have not populated the type query yet.
+        return resolveStateEventFromEvents(recentEvents);
+    }
+
+    private ResolvedStateEvent resolveLatestStateEvent(Long conversationId, List<String> eventTypes) {
+        if (eventTypes == null || eventTypes.isEmpty()) {
+            return null;
+        }
+        VerlaEventInbox event = eventInboxRepository
+                .findLatestProcessedByConversationAndEventTypes(conversationId, eventTypes);
+        return event == null ? null : resolveStateEventFromEvent(event);
+    }
+
+    private ResolvedStateEvent resolveStateEventFromEvents(List<VerlaEventInbox> recentEvents) {
         if (recentEvents == null || recentEvents.isEmpty()) {
             return null;
         }
@@ -557,12 +624,6 @@ public class AssignmentRuntimeSnapshotService {
             }
         }
         return null;
-    }
-
-    private ResolvedStateEvent resolveLatestStateEvent(Long conversationId) {
-        VerlaEventInbox event = eventInboxRepository
-                .findLatestProcessedByConversationAndEventTypes(conversationId, STATE_EVENT_TYPES);
-        return event == null ? null : resolveStateEventFromEvent(event);
     }
 
     private ResolvedStateEvent resolveStateEventFromEvent(VerlaEventInbox event) {

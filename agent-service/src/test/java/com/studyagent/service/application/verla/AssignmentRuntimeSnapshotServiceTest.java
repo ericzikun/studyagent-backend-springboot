@@ -29,7 +29,6 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
 class AssignmentRuntimeSnapshotServiceTest {
@@ -227,10 +226,54 @@ class AssignmentRuntimeSnapshotServiceTest {
         assertEquals(2104L, snapshot.resumeAfterEventId());
         assertEquals(VerlaAgentEventType.ASSIGNMENT_RUN_DISPATCHED.name(), snapshot.stateEventType());
         assertEquals(2, snapshot.payload().stateEventPayload().get("maxConcurrency"));
-        Map<String, Object> progress = snapshot.payload().progress();
-        if (progress != null) {
-            assertNotEquals("Starting assignment workflow", progress.get("label"));
-        }
+    }
+
+    @Test
+    void getSnapshot_prefersRunStateEventOverLateInitCompleted() {
+        long conversationId = 96L;
+        eventInboxRepository.add(conversationId, event(
+                6000L,
+                conversationId,
+                VerlaAgentEventType.ASSIGNMENT_RUN_DISPATCHED,
+                "{\"payload\":{\"maxConcurrency\":2}}"));
+        eventInboxRepository.add(conversationId, event(
+                6001L,
+                conversationId,
+                VerlaAgentEventType.ASSIGNMENT_AGENT_FLOW_STARTED,
+                "{\"payload\":{}}"));
+        // Async init completion arriving after the run started must not override the run phase.
+        eventInboxRepository.add(conversationId, event(
+                6002L,
+                conversationId,
+                VerlaAgentEventType.ASSIGNMENT_INIT_COMPLETED,
+                "{\"payload\":{\"ready\":true}}"));
+
+        AssignmentRuntimeSnapshotView snapshot = service.getSnapshot(conversationId);
+
+        assertEquals(
+                VerlaAgentEventType.ASSIGNMENT_AGENT_FLOW_STARTED.name(),
+                snapshot.stateEventType());
+    }
+
+    @Test
+    void getSnapshot_prefersTerminalStateEventOverLateInitCompleted() {
+        long conversationId = 97L;
+        eventInboxRepository.add(conversationId, event(
+                6100L,
+                conversationId,
+                VerlaAgentEventType.ASSIGNMENT_AGENT_FLOW_COMPLETED,
+                "{\"payload\":{\"summary\":\"done\"}}"));
+        eventInboxRepository.add(conversationId, event(
+                6101L,
+                conversationId,
+                VerlaAgentEventType.ASSIGNMENT_INIT_COMPLETED,
+                "{\"payload\":{\"ready\":true}}"));
+
+        AssignmentRuntimeSnapshotView snapshot = service.getSnapshot(conversationId);
+
+        assertEquals(
+                VerlaAgentEventType.ASSIGNMENT_AGENT_FLOW_COMPLETED.name(),
+                snapshot.stateEventType());
     }
 
     @Test

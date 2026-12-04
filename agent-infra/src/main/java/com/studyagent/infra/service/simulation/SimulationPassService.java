@@ -40,7 +40,7 @@ public class SimulationPassService {
     @Value("${stripe.secret-key:}")
     private String stripeSecretKey;
 
-    @Value("${frontend-url:https://verla.io}")
+    @Value("${app.public-site-url:https://verla.io}")
     private String frontendUrl;
 
     public record Access(

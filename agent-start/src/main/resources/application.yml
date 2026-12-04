@@ -202,9 +202,10 @@ ops:
     include-capability: ${OPS_ALERT_INCLUDE_CAPABILITY:true}
     max-per-minute: ${OPS_ALERT_MAX_PER_MINUTE:8}
 
-# 前端站点根 URL（用于机器人推送中的任务链接，如 /editor/{taskId}）
+# 前端站点根 URL（用于机器人推送/邮件/跳转链接）
+# 生产 https://verla.io；测试环境由 PUBLIC_SITE_URL=https://test.verla.io 覆盖
 app:
-  public-site-url: ${PUBLIC_SITE_URL:http://101.251.176.55:13000}
+  public-site-url: ${PUBLIC_SITE_URL:https://verla.io}
 
 # Humanizer/AI检测 Python 服务配置（独立 Docker 容器，端口 9000）
 humanizer-service:

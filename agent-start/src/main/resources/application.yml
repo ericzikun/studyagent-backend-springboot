@@ -169,6 +169,8 @@ notify:
     assignment: ${NOTIFY_ROBOT_TARGET_ASSIGNMENT:assignment}
     feedback: ${NOTIFY_ROBOT_TARGET_FEEDBACK:feedback}
     report: ${NOTIFY_ROBOT_TARGET_REPORT:report}
+    # 作业/仿真等任务失败告警（独立飞书机器人）
+    ops: ${NOTIFY_ROBOT_TARGET_OPS:ops}
   default-env: ${NOTIFY_DEFAULT_ENV:online}
   robot:
     # 推荐路径：复制仓库 config/robot-webhook-config.example.json 后设置绝对路径。
@@ -190,9 +192,20 @@ report:
   daily-cron: ${REPORT_DAILY_CRON:0 0 12 * * ?}
   weekly-cron: ${REPORT_WEEKLY_CRON:0 0 12 ? * SUN}
 
-# 前端站点根 URL（用于机器人推送中的任务链接，如 /editor/{taskId}）
+# Ops 失败告警（独立飞书机器人，不占用支付/日报机器人）
+ops:
+  alert:
+    enabled: ${OPS_ALERT_ENABLED:false}
+    dry-run: ${OPS_ALERT_DRY_RUN:true}
+    env: ${OPS_ALERT_ENV:online}
+    include-pre-run: ${OPS_ALERT_INCLUDE_PRE_RUN:true}
+    include-capability: ${OPS_ALERT_INCLUDE_CAPABILITY:true}
+    max-per-minute: ${OPS_ALERT_MAX_PER_MINUTE:8}
+
+# 前端站点根 URL（用于机器人推送/邮件/跳转链接）
+# 生产 https://verla.io；测试环境由 PUBLIC_SITE_URL=https://test.verla.io 覆盖
 app:
-  public-site-url: ${PUBLIC_SITE_URL:http://101.251.176.55:13000}
+  public-site-url: ${PUBLIC_SITE_URL:https://verla.io}
 
 # Humanizer/AI检测 Python 服务配置（独立 Docker 容器，端口 9000）
 humanizer-service:

@@ -16,7 +16,6 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -27,6 +26,11 @@ import java.util.UUID;
 @Component
 @RequiredArgsConstructor
 public class RobotNotifySender implements NotifySender {
+
+    private static final java.util.regex.Pattern CARD_HEADING =
+            java.util.regex.Pattern.compile("^#{1,6}\\s+(.*)$");
+    private static final java.util.regex.Pattern CARD_BARE_URL =
+            java.util.regex.Pattern.compile("(?<!\\()(?<!\\[)(https?://[^\\s<>()]+)");
 
     private final WebClient webClient;
     private final RobotWebhookConfigLoader configLoader;
@@ -74,7 +78,7 @@ public class RobotNotifySender implements NotifySender {
         }
     }
 
-    private Map<String, Object> buildFeishuPayload(NotifyMessage message, String secret) {
+    Map<String, Object> buildFeishuPayload(NotifyMessage message, String secret) {
         String contentType = StringUtils.defaultIfBlank(message.getContentType(), "markdown");
         Map<String, Object> payload = new LinkedHashMap<>();
 
@@ -82,14 +86,18 @@ public class RobotNotifySender implements NotifySender {
             payload.put("msg_type", "text");
             payload.put("content", Map.of("text", buildTextMessage(message)));
         } else {
-            payload.put("msg_type", "post");
-            payload.put("content", Map.of(
-                    "post", Map.of(
-                            "zh_cn", Map.of(
-                                    "title", buildMarkdownTitle(message),
-                                    "content", buildFeishuPostLines(message)
-                            )
-                    )
+            // 飞书 post 的 text 标签不渲染 Markdown；改用 interactive 卡片 + lark_md。
+            payload.put("msg_type", "interactive");
+            payload.put("card", Map.of(
+                    "config", Map.of("wide_screen_mode", true),
+                    "header", Map.of(
+                            "title", Map.of("tag", "plain_text", "content", buildMarkdownTitle(message)),
+                            "template", resolveHeaderTemplate(message.getLevel())
+                    ),
+                    "elements", List.of(Map.of(
+                            "tag", "div",
+                            "text", Map.of("tag", "lark_md", "content", buildCardMarkdown(message))
+                    ))
             ));
         }
 
@@ -101,34 +109,23 @@ public class RobotNotifySender implements NotifySender {
         return payload;
     }
 
-    private List<List<Map<String, String>>> buildFeishuPostLines(NotifyMessage message) {
-        List<List<Map<String, String>>> lines = new ArrayList<>();
-        for (String line : buildMarkdownMessage(message).split("\n")) {
-            if (StringUtils.isBlank(line)) {
-                continue;
-            }
-            lines.add(List.of(Map.of("tag", "text", "text", line)));
-        }
-        return lines;
-    }
-
     private String buildMarkdownTitle(NotifyMessage message) {
         return "【通知级别：" + resolveLevelLabel(message.getLevel()) + "】" + StringUtils.defaultString(message.getTitle());
     }
 
-    private String buildMarkdownMessage(NotifyMessage message) {
-        String levelLabel = resolveLevelLabel(message.getLevel());
+    /**
+     * 飞书卡片 lark_md 的正文；标题由 card.header 承担，不再输出 #### 标题。
+     */
+    private String buildCardMarkdown(NotifyMessage message) {
         StringBuilder builder = new StringBuilder();
-        builder.append("#### ")
-                .append(StringUtils.defaultString(message.getTitle()))
-                .append("\n\n")
-                .append("- 通知级别：").append(levelLabel).append("\n")
-                .append("- 来源服务：").append(StringUtils.defaultString(message.getSourceService())).append("\n")
-                .append("- 触发时间：").append(StringUtils.defaultString(message.getTimestamp())).append("\n")
-                .append("- 通知内容：").append(StringUtils.defaultString(message.getContent())).append("\n");
+        builder.append("**通知级别**：").append(resolveLevelLabel(message.getLevel())).append("\n");
+        builder.append("**来源服务**：").append(StringUtils.defaultString(message.getSourceService())).append("\n");
+        builder.append("**触发时间**：").append(StringUtils.defaultString(message.getTimestamp())).append("\n\n");
+        builder.append("**通知内容**：\n")
+                .append(normalizeCardMarkdown(message.getContent()));
 
         if (message.getMetadata() != null && !message.getMetadata().isEmpty()) {
-            builder.append("\n补充信息：\n");
+            builder.append("\n\n**补充信息**：\n");
             for (Map.Entry<String, Object> entry : message.getMetadata().entrySet()) {
                 builder.append("- ")
                         .append(resolveMetadataDisplayKey(entry.getKey()))
@@ -138,6 +135,38 @@ public class RobotNotifySender implements NotifySender {
             }
         }
         return builder.toString();
+    }
+
+    /**
+     * 飞书卡片 lark_md 不支持标题语法；把 Markdown 标题降级为加粗，并把裸 URL 变成可点击链接。
+     */
+    static String normalizeCardMarkdown(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder();
+        for (String line : raw.replace("\r\n", "\n").replace('\r', '\n').split("\n", -1)) {
+            String normalized = line;
+            var heading = CARD_HEADING.matcher(normalized);
+            if (heading.matches()) {
+                normalized = "**" + heading.group(1).trim() + "**";
+            }
+            if (normalized.startsWith("> ")) {
+                normalized = normalized.substring(2);
+            }
+            normalized = CARD_BARE_URL.matcher(normalized).replaceAll("[$1]($1)");
+            out.append(normalized).append('\n');
+        }
+        return out.toString().stripTrailing();
+    }
+
+    private String resolveHeaderTemplate(String rawLevel) {
+        String level = StringUtils.lowerCase(StringUtils.defaultIfBlank(rawLevel, "info"));
+        return switch (level) {
+            case "warn" -> "orange";
+            case "error", "critical" -> "red";
+            default -> "blue";
+        };
     }
 
     private String buildTextMessage(NotifyMessage message) {

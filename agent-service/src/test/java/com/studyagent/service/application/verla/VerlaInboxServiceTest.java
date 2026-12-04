@@ -8,6 +8,7 @@ import com.studyagent.common.verla.envelope.VerlaSessionRef;
 import com.studyagent.common.verla.envelope.VerlaTurnRef;
 import com.studyagent.common.verla.enums.VerlaSessionKind;
 import com.studyagent.service.application.verla.handler.VerlaEventHandlerDispatcher;
+import com.studyagent.service.application.verla.notification.OpsTaskFailureEvent;
 import com.studyagent.service.application.verla.sse.VerlaSsePublisher;
 import com.studyagent.service.domain.verla.VerlaEventCursor;
 import com.studyagent.service.domain.verla.VerlaEventInbox;
@@ -23,10 +24,13 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.context.ApplicationEventPublisher;
 
 import java.time.Instant;
 import java.time.LocalDateTime;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -61,6 +65,9 @@ class VerlaInboxServiceTest {
     @Mock
     AssignmentRuntimeProgressEstimator progressEstimator;
 
+    @Mock
+    ApplicationEventPublisher eventPublisher;
+
     final MeterRegistry meterRegistry = new SimpleMeterRegistry();
     final ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
 
@@ -72,7 +79,7 @@ class VerlaInboxServiceTest {
                 .thenAnswer(invocation -> invocation.getArgument(1));
         service = new VerlaInboxService(
                 inboxRepo, cursorRepo, dispatcher, meterRegistry, objectMapper,
-                ssePublisherProvider, progressEstimator);
+                ssePublisherProvider, progressEstimator, eventPublisher);
         service.init();
     }
 
@@ -297,6 +304,61 @@ class VerlaInboxServiceTest {
                         && "ASSIGNMENT_AGENT_FLOW_ARTIFACT_UPDATED".equals(payload.getType())
                         && payload.getPayload() != null
                         && "assignment_code_project".equals(payload.getPayload().get("kind"))));
+    }
+
+    @Test
+    void failure_event_publishes_ops_alert() {
+        when(inboxRepo.tryInsert(any())).thenAnswer(inv -> {
+            VerlaEventInbox r = inv.getArgument(0);
+            r.setId(8L);
+            return true;
+        });
+        when(cursorRepo.lockOrInit(eq(9005L), any(), any()))
+                .thenReturn(cursor(9005L, 1L, 0L));
+        VerlaEventInbox readyRow = sampleInboxRow(8L, 9005L, 1L, "ASSIGNMENT_AGENT_FLOW_FAILED");
+        when(inboxRepo.findReady(9005L, 1L)).thenReturn(readyRow);
+        when(inboxRepo.findReady(9005L, 2L)).thenReturn(null);
+
+        service.ingest(envelope(9005L, 1L, "ASSIGNMENT_AGENT_FLOW_FAILED"));
+
+        verify(eventPublisher).publishEvent(any(OpsTaskFailureEvent.class));
+    }
+
+    @Test
+    void completed_event_does_not_publish_ops_alert() {
+        when(inboxRepo.tryInsert(any())).thenAnswer(inv -> {
+            VerlaEventInbox r = inv.getArgument(0);
+            r.setId(9L);
+            return true;
+        });
+        when(cursorRepo.lockOrInit(eq(9006L), any(), any()))
+                .thenReturn(cursor(9006L, 1L, 0L));
+        VerlaEventInbox readyRow = sampleInboxRow(9L, 9006L, 1L, "ASSIGNMENT_AGENT_FLOW_COMPLETED");
+        when(inboxRepo.findReady(9006L, 1L)).thenReturn(readyRow);
+        when(inboxRepo.findReady(9006L, 2L)).thenReturn(null);
+
+        service.ingest(envelope(9006L, 1L, "ASSIGNMENT_AGENT_FLOW_COMPLETED"));
+
+        verify(eventPublisher, never()).publishEvent(any(OpsTaskFailureEvent.class));
+    }
+
+    @Test
+    void handler_failure_does_not_publish_ops_alert() {
+        when(inboxRepo.tryInsert(any())).thenAnswer(inv -> {
+            VerlaEventInbox r = inv.getArgument(0);
+            r.setId(10L);
+            return true;
+        });
+        when(cursorRepo.lockOrInit(eq(9007L), any(), any()))
+                .thenReturn(cursor(9007L, 1L, 0L));
+        VerlaEventInbox readyRow = sampleInboxRow(10L, 9007L, 1L, "ASSIGNMENT_AGENT_FLOW_FAILED");
+        when(inboxRepo.findReady(9007L, 1L)).thenReturn(readyRow);
+        doThrow(new RuntimeException("boom")).when(dispatcher).dispatch(any(), any());
+
+        assertThrows(RuntimeException.class,
+                () -> service.ingest(envelope(9007L, 1L, "ASSIGNMENT_AGENT_FLOW_FAILED")));
+
+        verify(eventPublisher, never()).publishEvent(any(OpsTaskFailureEvent.class));
     }
 
     // -----------------------------------------------------------

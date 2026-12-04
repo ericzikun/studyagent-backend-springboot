@@ -27,6 +27,11 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class RobotNotifySender implements NotifySender {
 
+    private static final java.util.regex.Pattern CARD_HEADING =
+            java.util.regex.Pattern.compile("^#{1,6}\\s+(.*)$");
+    private static final java.util.regex.Pattern CARD_BARE_URL =
+            java.util.regex.Pattern.compile("(?<!\\()(?<!\\[)(https?://[^\\s<>()]+)");
+
     private final WebClient webClient;
     private final RobotWebhookConfigLoader configLoader;
 
@@ -73,7 +78,7 @@ public class RobotNotifySender implements NotifySender {
         }
     }
 
-    private Map<String, Object> buildFeishuPayload(NotifyMessage message, String secret) {
+    Map<String, Object> buildFeishuPayload(NotifyMessage message, String secret) {
         String contentType = StringUtils.defaultIfBlank(message.getContentType(), "markdown");
         Map<String, Object> payload = new LinkedHashMap<>();
 
@@ -117,7 +122,7 @@ public class RobotNotifySender implements NotifySender {
         builder.append("**来源服务**：").append(StringUtils.defaultString(message.getSourceService())).append("\n");
         builder.append("**触发时间**：").append(StringUtils.defaultString(message.getTimestamp())).append("\n\n");
         builder.append("**通知内容**：\n")
-                .append(StringUtils.defaultString(message.getContent()));
+                .append(normalizeCardMarkdown(message.getContent()));
 
         if (message.getMetadata() != null && !message.getMetadata().isEmpty()) {
             builder.append("\n\n**补充信息**：\n");
@@ -130,6 +135,29 @@ public class RobotNotifySender implements NotifySender {
             }
         }
         return builder.toString();
+    }
+
+    /**
+     * 飞书卡片 lark_md 不支持标题语法；把 Markdown 标题降级为加粗，并把裸 URL 变成可点击链接。
+     */
+    static String normalizeCardMarkdown(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder();
+        for (String line : raw.replace("\r\n", "\n").replace('\r', '\n').split("\n", -1)) {
+            String normalized = line;
+            var heading = CARD_HEADING.matcher(normalized);
+            if (heading.matches()) {
+                normalized = "**" + heading.group(1).trim() + "**";
+            }
+            if (normalized.startsWith("> ")) {
+                normalized = normalized.substring(2);
+            }
+            normalized = CARD_BARE_URL.matcher(normalized).replaceAll("[$1]($1)");
+            out.append(normalized).append('\n');
+        }
+        return out.toString().stripTrailing();
     }
 
     private String resolveHeaderTemplate(String rawLevel) {

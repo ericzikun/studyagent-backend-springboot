@@ -119,6 +119,18 @@ public class DemoNoteRepositoryImpl implements DemoNoteRepository {
     }
 
     @Override
+    public int failStaleGenerating(LocalDateTime cutoff) {
+        return convMapper.update(null, new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<DemoNoteConversationEntity>()
+                .eq(DemoNoteConversationEntity::getStatus, "generating")
+                .lt(DemoNoteConversationEntity::getUpdatedAt, cutoff)
+                .set(DemoNoteConversationEntity::getStatus, "failed")
+                // 与 markFailed 口径一致：仍在生成、且没有任何 URL 的知识图收口为 FAILED。
+                .setSql("infographic_status = CASE WHEN infographic_status = 'GENERATING' "
+                        + "AND (infographic_url IS NULL OR infographic_url = '') "
+                        + "THEN 'FAILED' ELSE infographic_status END"));
+    }
+
+    @Override
     public Optional<NoteConversation> findLatestDraft(String clerkUserId) {
         DemoNoteConversationEntity e = convMapper.selectOne(new LambdaQueryWrapper<DemoNoteConversationEntity>()
                 .eq(DemoNoteConversationEntity::getClerkUserId, clerkUserId)

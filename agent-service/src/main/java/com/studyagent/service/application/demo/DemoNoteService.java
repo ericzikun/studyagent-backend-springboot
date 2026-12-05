@@ -972,6 +972,17 @@ public class DemoNoteService {
         return repo.failStaleBlogAudio(LocalDateTime.now().minusMinutes(minutes));
     }
 
+    /**
+     * 回收长时间停在 {@code generating} 的会话：prepare 已落库、dispatch 异常回滚时
+     * 会留下无 turn / 无命令的残留态（长笔记 payload 超限、额度扣减异常都踩过）。
+     * <p>正常笔记回合上限 900s，超过阈值仍未收口必然是异常，置 FAILED 让用户可重试。
+     */
+    @Transactional
+    public int failStaleGenerating(int staleMinutes) {
+        int minutes = Math.max(1, staleMinutes);
+        return repo.failStaleGenerating(LocalDateTime.now().minusMinutes(minutes));
+    }
+
     /** 预生成失败：保留 blog_md，前端可回退到按需 /blog/tts。 */
     @Transactional
     public void markBlogAudioFailed(Long conversationId, String sourceHash, String reason) {

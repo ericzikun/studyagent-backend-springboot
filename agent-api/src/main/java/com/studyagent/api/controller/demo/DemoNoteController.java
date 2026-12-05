@@ -23,6 +23,7 @@ import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -322,8 +323,12 @@ public class DemoNoteController {
      * 解析 → 归纳 → 写整篇笔记。<br>
      * 后续轮（只有 {@code message}）：落用户消息 + 带上编辑器基线（{@code documentContentMd} /
      * {@code documentBaseVersion}）与会话历史，agent 自行判断要不要改文档。
+     * <p>prepare 与 dispatch 必须在同一个事务里：prepare 会先提交用户消息并把会话置为
+     * generating，若 dispatch（写 turn/session/mq_outbox）单独失败回滚，会话会永久卡在
+     * generating（长笔记 payload 超限、额度扣减异常都踩过）。
      */
     @PostMapping("/conversations/{id}/generate")
+    @Transactional
     public Result<NoteGenerateResponseVO> generate(
             @RequestAttribute("clerkUserId") String clerkUserId,
             @PathVariable Long id,

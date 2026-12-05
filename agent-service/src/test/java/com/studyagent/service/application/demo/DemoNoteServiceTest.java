@@ -14,6 +14,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -828,6 +829,21 @@ class DemoNoteServiceTest {
         List<NoteMessage> messages = service.listMessages(NOTE_CONVERSATION_ID);
 
         assertEquals(List.of("问", "答"), messages.stream().map(NoteMessage::getContentMd).toList());
+    }
+
+    @Test
+    void fail_stale_generating_uses_a_bounded_cutoff_derived_from_now() {
+        when(repo.failStaleGenerating(any(LocalDateTime.class))).thenReturn(2);
+        LocalDateTime lowerBound = LocalDateTime.now().minusMinutes(30);
+
+        int reaped = service.failStaleGenerating(30);
+
+        ArgumentCaptor<LocalDateTime> cutoff = ArgumentCaptor.forClass(LocalDateTime.class);
+        verify(repo).failStaleGenerating(cutoff.capture());
+        assertEquals(2, reaped);
+        // cutoff 必须落在「调用前 30 分钟」附近，不能被未来时间或 0 分钟误伤正常回合。
+        assertFalse(cutoff.getValue().isBefore(lowerBound.minusSeconds(2)));
+        assertFalse(cutoff.getValue().isAfter(LocalDateTime.now().minusMinutes(30).plusSeconds(2)));
     }
 
     private static NoteMessage message(String role, String content) {

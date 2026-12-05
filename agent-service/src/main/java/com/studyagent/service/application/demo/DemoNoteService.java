@@ -13,6 +13,7 @@ import com.studyagent.common.verla.id.VerlaPublicIdCodec;
 import com.studyagent.common.verla.id.VerlaPublicIdType;
 import com.studyagent.service.application.demo.dto.NoteTurnPreparation;
 import com.studyagent.service.application.verla.VerlaConversationService;
+import com.studyagent.service.application.demo.note.NoteQuizScoringSupport;
 import com.studyagent.service.domain.demo.note.NoteConversation;
 import com.studyagent.service.domain.demo.note.NoteMessage;
 import com.studyagent.service.domain.demo.note.repo.DemoNoteRepository;
@@ -271,7 +272,7 @@ public class DemoNoteService {
             c.setTitle(truncate(filename == null || filename.isBlank() ? DRAFT_TITLE : filename.trim(),
                     TITLE_MAX_LENGTH));
         } else if (SOURCE_TYPE_YOUTUBE.equals(normalizedType)) {
-            String url = text.trim();
+            String url = normalizeYoutubeUrl(text);
             ensureTextFitsCommandPayload(url, "YouTube 链接");
             c.setSourceType(SOURCE_TYPE_YOUTUBE);
             c.setAttachmentObjectId(null);
@@ -303,6 +304,7 @@ public class DemoNoteService {
         c.setMindmapJson(null);
         c.setBlogMd(null);
         c.setQuizJson(null);
+        c.setQuizAttemptJson(null);
         c.setInfographicUrl(null);
         c.setBlogAudioStatus(null);
         c.setBlogAudioJson(null);
@@ -888,6 +890,7 @@ public class DemoNoteService {
         }
         if (quizJson != null && !quizJson.isBlank()) {
             c.setQuizJson(quizJson);
+            c.setQuizAttemptJson(null);
             changed = true;
         }
         if (infographicUrl != null && !infographicUrl.isBlank()) {
@@ -908,6 +911,95 @@ public class DemoNoteService {
                 c.getInfographicUrl() != null,
                 c.getBlogAudioStatus());
         return c;
+    }
+
+    /** Python 批改完成事件回写完整 quizAttemptJson。 */
+    @Transactional
+    public NoteConversation applyQuizAttempt(Long verlaConversationId, String quizAttemptJson) {
+        if (quizAttemptJson == null || quizAttemptJson.isBlank()) {
+            return null;
+        }
+        NoteConversation c = repo.findByVerlaConversationId(verlaConversationId).orElse(null);
+        if (c == null) {
+            log.warn("[Notes] quizAttempt dropped: no note conversation for verlaConvId={}", verlaConversationId);
+            return null;
+        }
+        c.setQuizAttemptJson(quizAttemptJson);
+        c.setUpdatedAt(LocalDateTime.now());
+        repo.saveConversation(c);
+        log.info("[Notes] quiz attempt saved verlaConvId={} chars={}", verlaConversationId, quizAttemptJson.length());
+        return c;
+    }
+
+    public record QuizSubmitResult(NoteConversation conversation, String attemptJson, boolean needsAiGrading) {
+    }
+
+    /**
+     * 提交模拟试卷作答：客观题在 Java 即时判分并落库；含非空简答题时标记 GRADING 交由 Python 批量 AI 批改。
+     */
+    @Transactional
+    public QuizSubmitResult submitQuizAttempt(String clerkUserId, Long noteConversationId,
+                                              Map<String, Object> answers, Integer durationSec) {
+        NoteConversation c = getOwned(clerkUserId, noteConversationId);
+        NoteQuizScoringSupport.GradedAttemptDraft draft = NoteQuizScoringSupport.buildSubmittedAttempt(
+                c.getQuizJson(), answers, durationSec, c.getOutputLanguage());
+        c.setQuizAttemptJson(draft.attemptJson());
+        c.setUpdatedAt(LocalDateTime.now());
+        repo.saveConversation(c);
+        return new QuizSubmitResult(c, draft.attemptJson(), draft.needsAiGrading());
+    }
+
+    /** 清空模拟试卷最近一次作答与批改记录，用于「重新作答」。 */
+    @Transactional
+    public NoteConversation clearQuizAttempt(String clerkUserId, Long noteConversationId) {
+        NoteConversation c = getOwned(clerkUserId, noteConversationId);
+        c.setQuizAttemptJson(null);
+        c.setUpdatedAt(LocalDateTime.now());
+        repo.saveConversation(c);
+        return c;
+    }
+
+    /** 轻量代理 YouTube 免费 oEmbed，返回视频标题/作者/缩略图供前端表单即时预览。 */
+    public Map<String, Object> fetchYoutubePreview(String rawUrl) {
+        requireYoutubeUrl(rawUrl);
+        String normalized = normalizeYoutubeUrl(rawUrl);
+        java.util.regex.Matcher matcher = YOUTUBE_URL_PATTERN.matcher(normalized);
+        String videoId = matcher.matches() ? matcher.group(1) : "";
+        String watchUrl = "https://www.youtube.com/watch?v=" + videoId;
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("videoId", videoId);
+        result.put("url", watchUrl);
+        result.put("thumbnailUrl", "https://i.ytimg.com/vi/" + videoId + "/hqdefault.jpg");
+        try {
+            String encoded = java.net.URLEncoder.encode(watchUrl, StandardCharsets.UTF_8);
+            java.net.http.HttpClient client = java.net.http.HttpClient.newBuilder()
+                    .connectTimeout(java.time.Duration.ofSeconds(5))
+                    .build();
+            java.net.http.HttpRequest req = java.net.http.HttpRequest.newBuilder()
+                    .uri(java.net.URI.create("https://www.youtube.com/oembed?format=json&url=" + encoded))
+                    .timeout(java.time.Duration.ofSeconds(6))
+                    .GET()
+                    .build();
+            java.net.http.HttpResponse<String> resp = client.send(
+                    req, java.net.http.HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (resp.statusCode() >= 200 && resp.statusCode() < 300 && resp.body() != null && !resp.body().isBlank()) {
+                Map<String, Object> body = readJson(resp.body());
+                if (body != null) {
+                    if (body.get("title") != null) {
+                        result.put("title", String.valueOf(body.get("title")).trim());
+                    }
+                    if (body.get("author_name") != null) {
+                        result.put("authorName", String.valueOf(body.get("author_name")).trim());
+                    }
+                    if (body.get("thumbnail_url") != null) {
+                        result.put("thumbnailUrl", String.valueOf(body.get("thumbnail_url")).trim());
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            log.info("[Notes] YouTube oEmbed preview fallback videoId={}: {}", videoId, ex.getMessage());
+        }
+        return result;
     }
 
     /** 只读：事件处理器按主线 id 反查笔记会话（知识图状态/退款判断用）。 */
@@ -1122,11 +1214,26 @@ public class DemoNoteService {
         }
     }
 
+    private static String normalizeYoutubeUrl(String text) {
+        if (text == null) {
+            return "";
+        }
+        String trimmed = text.trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        if (!trimmed.regionMatches(true, 0, "http://", 0, 7)
+                && !trimmed.regionMatches(true, 0, "https://", 0, 8)) {
+            return "https://" + trimmed;
+        }
+        return trimmed;
+    }
+
     private static void requireYoutubeUrl(String text) {
         if (text == null || text.isBlank()) {
             throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "必须提供 YouTube 链接");
         }
-        if (!YOUTUBE_URL_PATTERN.matcher(text.trim()).matches()) {
+        if (!YOUTUBE_URL_PATTERN.matcher(normalizeYoutubeUrl(text)).matches()) {
             throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "YouTube 链接无效");
         }
     }

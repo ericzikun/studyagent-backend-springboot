@@ -157,6 +157,7 @@ public class DemoNoteRepositoryImpl implements DemoNoteRepository {
         e.setMindmapJson(c.getMindmapJson());
         e.setBlogMd(c.getBlogMd());
         e.setQuizJson(c.getQuizJson());
+        e.setQuizAttemptJson(c.getQuizAttemptJson());
         e.setInfographicUrl(c.getInfographicUrl());
         e.setInfographicStatus(c.getInfographicStatus());
         e.setInfographicStyle(c.getInfographicStyle());
@@ -213,6 +214,7 @@ public class DemoNoteRepositoryImpl implements DemoNoteRepository {
         c.setMindmapJson(e.getMindmapJson());
         c.setBlogMd(e.getBlogMd());
         c.setQuizJson(e.getQuizJson());
+        c.setQuizAttemptJson(e.getQuizAttemptJson());
         c.setInfographicUrl(e.getInfographicUrl());
         c.setInfographicStatus(e.getInfographicStatus());
         c.setInfographicStyle(e.getInfographicStyle());

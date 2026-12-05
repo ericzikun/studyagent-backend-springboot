@@ -52,9 +52,12 @@ public class DemoNoteConversationEntity {
     private String mindmapJson;
     @TableField(value = "blog_md", updateStrategy = FieldStrategy.ALWAYS)
     private String blogMd;
-    /** 四选一测验 JSON；重新生成时必须能写回 NULL。 */
+    /** 模拟试卷 JSON；重新生成时必须能写回 NULL。 */
     @TableField(value = "quiz_json", updateStrategy = FieldStrategy.ALWAYS)
     private String quizJson;
+    /** 模拟试卷最近一次作答与 AI 批改结果 JSON；重置作答时必须能写回 NULL。 */
+    @TableField(value = "quiz_attempt_json", updateStrategy = FieldStrategy.ALWAYS)
+    private String quizAttemptJson;
     /** 知识图 OSS URL；重新生成时必须能写回 NULL。 */
     @TableField(value = "infographic_url", updateStrategy = FieldStrategy.ALWAYS)
     private String infographicUrl;

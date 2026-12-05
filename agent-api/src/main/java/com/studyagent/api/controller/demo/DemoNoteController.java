@@ -9,6 +9,7 @@ import com.studyagent.api.dto.demo.note.NoteDraftRequest;
 import com.studyagent.api.dto.demo.note.NoteGenerateRequest;
 import com.studyagent.api.dto.demo.note.NoteGenerateResponseVO;
 import com.studyagent.api.dto.demo.note.NoteProposalCommitRequest;
+import com.studyagent.api.dto.demo.note.NoteQuizSubmitRequest;
 import com.studyagent.service.application.demo.DemoNoteService;
 import com.studyagent.service.application.demo.NoteAccessService;
 import com.studyagent.service.application.demo.note.NoteBlogTtsService;
@@ -23,6 +24,7 @@ import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -314,6 +316,47 @@ public class DemoNoteController {
                 ? null : String.valueOf(body.get("requestId"));
         return Result.success(NoteGenerateResponseVO.from(
                 commandDispatcher.dispatchExtraGeneration(conv, feature, requestId)));
+    }
+
+    /**
+     * 提交模拟试卷作答：客观题即时判分并落库；包含简答题作答时异步触发 Python AI 批改。
+     */
+    @PostMapping("/conversations/{id}/quiz/submit")
+    public Result<NoteConversationVO> submitQuiz(
+            @RequestAttribute("clerkUserId") String clerkUserId,
+            @PathVariable String id,
+            @RequestBody(required = false) NoteQuizSubmitRequest req) {
+        noteAccessService.assertCanUseNotes(clerkUserId);
+        Long noteId = service.resolveConversationId(clerkUserId, id);
+        DemoNoteService.QuizSubmitResult result = service.submitQuizAttempt(
+                clerkUserId,
+                noteId,
+                req == null ? null : req.getAnswers(),
+                req == null ? null : req.getDurationSec());
+        if (result.needsAiGrading()) {
+            commandDispatcher.dispatchQuizGrade(result.conversation(), result.attemptJson());
+        }
+        return Result.success(NoteConversationVO.from(result.conversation()));
+    }
+
+    /** 清空模拟试卷最近一次作答与批改记录（用于重新作答）。 */
+    @DeleteMapping("/conversations/{id}/quiz/attempt")
+    public Result<NoteConversationVO> clearQuizAttempt(
+            @RequestAttribute("clerkUserId") String clerkUserId,
+            @PathVariable String id) {
+        noteAccessService.assertCanUseNotes(clerkUserId);
+        Long noteId = service.resolveConversationId(clerkUserId, id);
+        NoteConversation conv = service.clearQuizAttempt(clerkUserId, noteId);
+        return Result.success(NoteConversationVO.from(conv));
+    }
+
+    /** 预览 YouTube 视频元信息（标题/作者/缩略图），供上传表单即时校验与展示。 */
+    @GetMapping("/youtube/preview")
+    public Result<Map<String, Object>> previewYoutube(
+            @RequestAttribute("clerkUserId") String clerkUserId,
+            @RequestParam("url") String url) {
+        noteAccessService.assertCanUseNotes(clerkUserId);
+        return Result.success(service.fetchYoutubePreview(url));
     }
 
     /**

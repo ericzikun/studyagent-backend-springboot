@@ -54,8 +54,10 @@ public class NoteConversation {
     private String mindmapJson;
     /** 博客 Markdown，与笔记同轮生成；旧会话为 null。 */
     private String blogMd;
-    /** 四选一测验 JSON（questions/options/answerIndex/explanation）；旧会话为 null。 */
+    /** 模拟试卷 JSON（单选/判断/多选/简答）；旧会话为 null。 */
     private String quizJson;
+    /** 模拟试卷最近一次作答与批改结果 JSON；未提交或已重置为 null。 */
+    private String quizAttemptJson;
     /** 知识图 OSS URL；与首轮 extras 同批生成，旧会话为 null。 */
     private String infographicUrl;
     /** 知识图状态：NONE / GENERATING / READY / FAILED / QUOTA_EXHAUSTED。 */

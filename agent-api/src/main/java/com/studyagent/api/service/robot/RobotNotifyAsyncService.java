@@ -67,7 +67,7 @@ public class RobotNotifyAsyncService {
     private final FeedbackSubmissionMapper feedbackSubmissionMapper;
     private final VerlaConversationMapper verlaConversationMapper;
 
-    @Value("${app.public-site-url:http://localhost:3000}")
+    @Value("${app.public-site-url:https://verla.io}")
     private String publicSiteUrl;
 
     @Async("robotNotifyExecutor")

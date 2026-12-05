@@ -15,6 +15,10 @@
     "report": {
       "webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/REPLACE_REPORT_FEISHU_TOKEN",
       "secret": "REPLACE_REPORT_FEISHU_SECRET"
+    },
+    "ops": {
+      "webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/REPLACE_OPS_FEISHU_TOKEN",
+      "secret": "REPLACE_OPS_FEISHU_SECRET"
     }
   }
 }

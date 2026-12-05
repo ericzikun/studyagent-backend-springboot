@@ -60,7 +60,7 @@ public class RobotNotifyBillingService {
     private final RobotNotifyService robotNotifyService;
     private final RechargeOrderMapper rechargeOrderMapper;
 
-    @Value("${app.public-site-url:http://localhost:3000}")
+    @Value("${app.public-site-url:https://verla.io}")
     private String publicSiteUrl;
 
     @Async("robotNotifyExecutor")

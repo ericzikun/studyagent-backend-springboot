@@ -89,7 +89,7 @@ public class VerlaSimulationController {
     private final SimulationEntitlementService simulationEntitlementService;
     private final EntitlementService planEntitlementService;
 
-    @org.springframework.beans.factory.annotation.Value("${frontend-url:https://verla.io}")
+    @org.springframework.beans.factory.annotation.Value("${app.public-site-url:https://verla.io}")
     private String frontendUrl;
 
     @GetMapping("/config")

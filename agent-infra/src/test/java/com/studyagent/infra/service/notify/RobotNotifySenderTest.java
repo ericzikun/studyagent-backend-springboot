@@ -71,12 +71,18 @@ class RobotNotifySenderTest {
                 .sourceService("springboot_backend")
                 .target("assignment")
                 .title("任务执行失败")
-                .content("任务 task_9527 执行失败")
+                .content("#### 任务详情\n- 任务 task_9527 执行失败 https://test.verla.io/admin")
                 .timestamp("2026-06-29 12:00:00")
                 .level("error")
                 .contentType("markdown")
                 .metadata(Map.of("scene", "task.failed"))
                 .build();
+
+        Map<String, Object> payload = sender.buildFeishuPayload(message, null);
+        assertThat(payload.get("msg_type")).isEqualTo("interactive");
+        assertThat(payload.toString()).contains("lark_md");
+        assertThat(payload.toString()).doesNotContain("####");
+        assertThat(payload.toString()).contains("[https://test.verla.io/admin](https://test.verla.io/admin)");
 
         NotifySendResult result = sender.send(message);
 

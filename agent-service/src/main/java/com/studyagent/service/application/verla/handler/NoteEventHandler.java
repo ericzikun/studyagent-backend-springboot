@@ -144,8 +144,12 @@ public class NoteEventHandler implements VerlaEventHandler {
         demoNoteService.applyArtifactCommit(row.getConversationId(), contentMd, asLong(payload.get("versionNo")));
     }
 
-    /** 导图/播客/测验/知识图 extras：任何一项缺失都只跳过；绝不让 extras 把回合标失败。 */
+    /** 导图/播客/测验/知识图 extras 及试卷批改结果：任何一项缺失都只跳过；绝不让 extras 把回合标失败。 */
     private void saveExtras(VerlaEventInbox row, Map<String, Object> payload) {
+        String quizAttemptJson = asString(payload.get("quizAttemptJson"));
+        if (quizAttemptJson != null && !quizAttemptJson.isBlank()) {
+            demoNoteService.applyQuizAttempt(row.getConversationId(), quizAttemptJson);
+        }
         String blogMd = asString(payload.get("blogMd"));
         NoteConversation saved = demoNoteService.applyExtras(
                 row.getConversationId(),

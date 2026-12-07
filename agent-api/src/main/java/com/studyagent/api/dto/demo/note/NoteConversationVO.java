@@ -67,8 +67,10 @@ public class NoteConversationVO {
     private String mindmapJson;
     /** 博客 Markdown；旧会话为 null。 */
     private String blogMd;
-    /** 四选一测验 JSON；旧会话为 null。 */
+    /** 模拟试卷 JSON；旧会话为 null。 */
     private String quizJson;
+    /** 模拟试卷最近一次作答与批改结果 JSON；未提交为 null。 */
+    private String quizAttemptJson;
     /** 知识图 OSS URL；旧会话为 null。 */
     private String infographicUrl;
     /** 知识图状态：NONE / GENERATING / READY / FAILED / QUOTA_EXHAUSTED。 */
@@ -120,6 +122,7 @@ public class NoteConversationVO {
                 .mindmapJson(c.getMindmapJson())
                 .blogMd(c.getBlogMd())
                 .quizJson(c.getQuizJson())
+                .quizAttemptJson(c.getQuizAttemptJson())
                 .infographicUrl(c.getInfographicUrl())
                 .infographicStatus(c.getInfographicStatus() == null || c.getInfographicStatus().isBlank()
                         ? "NONE" : c.getInfographicStatus())

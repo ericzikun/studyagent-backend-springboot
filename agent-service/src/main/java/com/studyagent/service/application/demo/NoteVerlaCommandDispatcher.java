@@ -496,6 +496,109 @@ public class NoteVerlaCommandDispatcher {
     }
 
     /**
+     * 派发模拟试卷简答题 AI 批改任务：复用 {@code cmd.note.generate} 通道，
+     * payload.mode=quiz_grade 让 Python 批量批改简答题后通过 NOTE_EXTRAS_COMMIT 回写 quizAttemptJson。
+     */
+    @Transactional
+    public NoteGenerateDispatchResult dispatchQuizGrade(NoteConversation noteConv, String attemptJson) {
+        if (noteConv == null) {
+            throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "会话不存在");
+        }
+        Long verlaConversationId = noteConv.getVerlaConversationId();
+        if (verlaConversationId == null) {
+            throw new BusinessException(ApiCode.ILLEGAL_STATE.getCode(), "会话尚未接入主线事件通道");
+        }
+        VerlaConversation verlaConv = conversationRepository.findById(verlaConversationId);
+        if (verlaConv == null) {
+            throw new BusinessException(ApiCode.ILLEGAL_STATE.getCode(),
+                    "主线会话不存在: " + verlaConversationId);
+        }
+
+        LocalDateTime now = DateTimeFormats.now();
+        VerlaTurn turn = VerlaTurn.builder()
+                .conversationId(verlaConversationId)
+                .status(TurnStatus.CREATED.name())
+                .completedSteps(0)
+                .startedAt(now)
+                .lastProgressAt(now)
+                .createdAt(now)
+                .updatedAt(now)
+                .build();
+        turnRepository.save(turn);
+        conversationRepository.touchOnNewTurn(verlaConversationId, turn.getId());
+
+        VerlaSession session = VerlaSession.builder()
+                .conversationId(verlaConversationId)
+                .turnId(turn.getId())
+                .kind(VerlaSessionKind.NOTE.name())
+                .featureCode(FeatureCode.DEMO_NOTE_MAKER.getCode())
+                .status(SessionStatus.CREATED.name())
+                .correlationId("placeholder")
+                .expectedSeq(1L)
+                .lastEventSeq(0L)
+                .startedAt(now)
+                .lastProgressAt(now)
+                .createdAt(now)
+                .updatedAt(now)
+                .build();
+        sessionRepository.save(session);
+        session.setCorrelationId(
+                VerlaCorrelationId.of(verlaConversationId, turn.getId(), session.getId()));
+        SessionStatus dispatching = sessionStateMachine.next(SessionStatus.CREATED, SessionEvent.DISPATCH);
+        session.setStatus(dispatching.name());
+        session.setUpdatedAt(LocalDateTime.now());
+        sessionRepository.save(session);
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("mode", "quiz_grade");
+        payload.put("quizJson", noteConv.getQuizJson());
+        payload.put("attemptJson", attemptJson);
+        payload.put("noteMd", noteConv.getNoteMd());
+        payload.put("outputLanguage", conversationService.resolveOutputLanguage(verlaConv));
+        payload.put("noteConversationId", noteConv.getId());
+        payload.put("documentBaseVersion", noteConv.getNoteVersion() == null ? 0L : noteConv.getNoteVersion());
+
+        VerlaCommandEnvelope envelope = VerlaCommandEnvelope.builder()
+                .schemaVersion(1)
+                .messageId("cmd-" + UUID.randomUUID())
+                .correlationId(session.getCorrelationId())
+                .orderingKey(VerlaCorrelationId.orderingKey(session.getId()))
+                .action(VerlaCommandAction.CMD_NOTE_GENERATE.getCode())
+                .timestamp(Instant.now())
+                .producer(VerlaProducerInfo.builder()
+                        .service(PRODUCER_SERVICE)
+                        .instanceId(INSTANCE_ID)
+                        .build())
+                .conversation(VerlaConversationRef.builder()
+                        .conversationId(verlaConversationId)
+                        .userId(verlaConv.getUserId())
+                        .build())
+                .turn(VerlaTurnRef.builder()
+                        .turnId(turn.getId())
+                        .build())
+                .session(VerlaSessionRef.builder()
+                        .sessionId(session.getId())
+                        .kind(VerlaSessionKind.NOTE)
+                        .feature(session.getFeatureCode())
+                        .build())
+                .payload(payload)
+                .build();
+
+        mqOutboxService.createVerlaCommand(
+                envelope, commandExchange, VerlaCommandAction.CMD_NOTE_GENERATE.getCode());
+
+        log.info("[Notes] dispatched quiz AI grading noteConvId={}, verlaConvId={}, turnId={}, sessionId={}",
+                noteConv.getId(), verlaConversationId, turn.getId(), session.getId());
+
+        return NoteGenerateDispatchResult.builder()
+                .verlaConversationId(verlaConversationId)
+                .turnId(turn.getId())
+                .sessionId(session.getId())
+                .correlationId(session.getCorrelationId())
+                .build();
+    }
+
+    /**
      * payload 字段是 Java / Python 的隐式契约，Python 侧 {@code NoteService} 直接按 key 取值：
      * <ul>
      *   <li>{@code message} —— 本轮用户说了什么（首轮 = 表单 query，可空；后续轮必填）</li>

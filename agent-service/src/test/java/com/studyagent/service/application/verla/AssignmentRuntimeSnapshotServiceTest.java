@@ -407,7 +407,7 @@ class AssignmentRuntimeSnapshotServiceTest {
 
         assertEquals(2001L, snapshot.resumeAfterEventId());
         assertEquals("Make plan", snapshot.payload().progress().get("label"));
-        assertEquals(1170, snapshot.payload().progress().get("estimatedRemainingSeconds"));
+        assertNull(snapshot.payload().progress().get("estimatedRemainingSeconds"));
     }
 
     @Test
@@ -462,7 +462,7 @@ class AssignmentRuntimeSnapshotServiceTest {
         AssignmentRuntimeSnapshotView snapshot = service.getSnapshot(93L);
 
         assertEquals("Make plan", snapshot.payload().progress().get("label"));
-        assertEquals(1200, snapshot.payload().progress().get("estimatedRemainingSeconds"));
+        assertNull(snapshot.payload().progress().get("estimatedRemainingSeconds"));
     }
 
     private static VerlaMessage message(Long id, Long conversationId, String role, String text) {

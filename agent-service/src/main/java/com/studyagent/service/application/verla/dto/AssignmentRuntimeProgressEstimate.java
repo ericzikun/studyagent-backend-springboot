@@ -5,7 +5,7 @@ package com.studyagent.service.application.verla.dto;
  */
 public record AssignmentRuntimeProgressEstimate(
         String label,
-        int estimatedRemainingSeconds,
+        Integer estimatedRemainingSeconds,
         double completePercent,
         Integer completedTaskCount,
         Integer totalTaskCount,

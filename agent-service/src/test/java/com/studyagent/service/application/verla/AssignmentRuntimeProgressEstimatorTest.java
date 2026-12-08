@@ -60,7 +60,8 @@ class AssignmentRuntimeProgressEstimatorTest {
                 100L);
 
         assertEquals(25.0, estimate.completePercent(), 0.01);
-        assertEquals(900, estimate.estimatedRemainingSeconds());
+        // nTasks=5, doc-only, 0 parsed chars -> fitted total = (-5.90 + 3.31*5)*60 = 639s; at 25% -> 479s
+        assertEquals(479, estimate.estimatedRemainingSeconds());
         assertEquals(2, estimate.completedTaskCount());
         assertEquals(5, estimate.totalTaskCount());
     }
@@ -83,8 +84,9 @@ class AssignmentRuntimeProgressEstimatorTest {
                 workforce, events, LocalDateTime.now().minusMinutes(5), 100L);
 
         // (2 + 0.5) / 3 * 50% = 41.67%，来自事件而非 DB 的 25%。
+        // nTasks=3 -> fitted total = (-5.90 + 3.31*3)*60 = 242s; at 41.67% -> 141s
         assertEquals(41.67, estimate.completePercent(), 0.01);
-        assertEquals(700, estimate.estimatedRemainingSeconds());
+        assertEquals(141, estimate.estimatedRemainingSeconds());
         assertEquals(3, estimate.totalTaskCount());
         assertEquals(2, estimate.completedTaskCount());
     }
@@ -104,8 +106,9 @@ class AssignmentRuntimeProgressEstimatorTest {
 
         assertNotNull(progress);
         // (1 + 0.5) / 2 * 50% = 37.5% —— 证明未走 plan-only 阶段。
+        // nTasks=2 -> clamped min 2.0 min = 120s; at 37.5% -> 75s
         assertEquals(37.5, progress.get("completePercent"));
-        assertEquals(750, progress.get("estimatedRemainingSeconds"));
+        assertEquals(75, progress.get("estimatedRemainingSeconds"));
         assertEquals(2, progress.get("totalTaskCount"));
         assertEquals(1, progress.get("completedTaskCount"));
     }
@@ -123,7 +126,8 @@ class AssignmentRuntimeProgressEstimatorTest {
                 workforce, events, LocalDateTime.now().minusMinutes(5), 100L);
 
         assertEquals(65.0, estimate.completePercent(), 0.01);
-        assertEquals(420, estimate.estimatedRemainingSeconds());
+        // nTasks=5 -> 639s; at 65% -> round(639 * 0.35) = 224s
+        assertEquals(224, estimate.estimatedRemainingSeconds());
         assertEquals("Composing part 3/10", estimate.label());
         assertEquals(3, estimate.composeCurrentRound());
         assertEquals(10, estimate.composeTotalRounds());
@@ -171,7 +175,7 @@ class AssignmentRuntimeProgressEstimatorTest {
 
         assertNotNull(progress);
         assertEquals(25.0, progress.get("completePercent"));
-        assertEquals(900, progress.get("estimatedRemainingSeconds"));
+        assertEquals(479, progress.get("estimatedRemainingSeconds"));
         assertEquals(2, progress.get("completedTaskCount"));
         assertEquals(5, progress.get("totalTaskCount"));
     }
@@ -192,25 +196,23 @@ class AssignmentRuntimeProgressEstimatorTest {
     }
 
     @Test
-    void estimateFromPlanPhase_countsDownMonotonicallyOnTotalAxis() {
-        // Plan 阶段映射到 20min 总轴的 warm-up（0→10%），倒计时从 1200s 单调下降，
-        // 与后续 workforce 阶段衔接处不回弹。
+    void estimateFromPlanPhase_omitsEtaUntilPlanCompletes() {
+        // Plan 阶段任务尚未拆解完成，estimatedRemainingSeconds 返回 null（前端展示规划中 + 正在估算）
         var atStart = estimator.estimateFromPlanPhase(
                 LocalDateTime.now(), List.of(node("assignment-plan", "running")));
-        assertEquals(1200, atStart.estimatedRemainingSeconds());
+        assertNull(atStart.estimatedRemainingSeconds());
         assertEquals(0.0, atStart.completePercent(), 0.01);
 
         var halfway = estimator.estimateFromPlanPhase(
                 LocalDateTime.now().minusSeconds(60),
                 List.of(node("assignment-plan", "running")));
-        assertEquals(1140, halfway.estimatedRemainingSeconds());
+        assertNull(halfway.estimatedRemainingSeconds());
         assertEquals(5.0, halfway.completePercent(), 0.01);
 
-        // 超过 2 分钟窗口后 warm-up 封顶 10%，倒计时停在 1080s（≥ workforce 起点，不回弹）。
         var afterWindow = estimator.estimateFromPlanPhase(
                 LocalDateTime.now().minusSeconds(180),
                 List.of(node("assignment-plan", "running")));
-        assertEquals(1080, afterWindow.estimatedRemainingSeconds());
+        assertNull(afterWindow.estimatedRemainingSeconds());
         assertEquals(10.0, afterWindow.completePercent(), 0.01);
     }
 
@@ -228,8 +230,45 @@ class AssignmentRuntimeProgressEstimatorTest {
 
         assertNotNull(progress);
         assertEquals("Make plan", progress.get("label"));
-        assertEquals(1170, progress.get("estimatedRemainingSeconds"));
+        assertNull(progress.get("estimatedRemainingSeconds"));
         assertNull(progress.get("totalTaskCount"));
+    }
+
+    @Test
+    void resolveProgress_computesFittedEtaImmediatelyWhenPlanCompletesWithSteps() {
+        // Plan 完成并下发 4 个 steps（含 1 个 PPT Generation Expert）后，立即切换为拟合 ETA
+        String planCompletedJson = "{\"payload\":{\"node\":{\"id\":\"assignment-plan\",\"nodeType\":\"plan\","
+                + "\"status\":\"completed\",\"steps\":["
+                + "{\"id\":\"task-1.1\",\"taskAgent\":\"Academic Search Expert\",\"taskName\":\"Research\"},"
+                + "{\"id\":\"task-1.2\",\"taskAgent\":\"Literature Analysis Expert\",\"taskName\":\"Analyze\"},"
+                + "{\"id\":\"task-1.3\",\"taskAgent\":\"PPT Generation Expert\",\"taskName\":\"Build slides\"},"
+                + "{\"id\":\"task-1.4\",\"taskAgent\":\"Assignment Compose Expert\",\"taskName\":\"Compose\"}"
+                + "]}}}";
+        List<VerlaEventInbox> events = List.of(
+                eventAt(2L, 100L, LocalDateTime.now().minusSeconds(45),
+                        VerlaAgentEventType.ASSIGNMENT_AGENT_NODE_UPDATED, planCompletedJson),
+                eventAt(1L, 100L, LocalDateTime.now().minusSeconds(45),
+                        VerlaAgentEventType.ASSIGNMENT_AGENT_FLOW_STARTED,
+                        "{\"payload\":{\"stage\":\"assignment_run\"}}"));
+
+        Map<String, Object> progress = estimator.resolveProgress(events);
+
+        assertNotNull(progress);
+        assertEquals(4, progress.get("totalTaskCount"));
+        // nTasks=4, isPpt=true, isPyviz=false, parsedChars=0 -> (-5.90 + 3.31*4 + 12.20) * 60 = 19.54 * 60 = 1172s
+        assertEquals(1172, progress.get("estimatedRemainingSeconds"));
+    }
+
+    @Test
+    void computeFittedPostPlanSeconds_respectsCoefficientsAndClamps() {
+        // 2 tasks doc-only -> -5.90 + 6.62 = 0.72 -> clamped to 2.0 min = 120s
+        assertEquals(120, estimator.computeFittedPostPlanSeconds(2, false, false, 0));
+        // 4 tasks doc-only, 50k parsed chars -> -5.90 + 13.24 + 0.23*5 = 8.49 min = 509s
+        assertEquals(509, estimator.computeFittedPostPlanSeconds(4, false, false, 50_000));
+        // 5 tasks + PyViz + 200k parsed chars (capped at 150k) -> -5.90 + 16.55 + 5.14 + 3.45 = 19.24 min = 1154s
+        assertEquals(1154, estimator.computeFittedPostPlanSeconds(5, false, true, 200_000));
+        // Extreme case -> clamped to 44.0 min = 2640s
+        assertEquals(2640, estimator.computeFittedPostPlanSeconds(12, true, true, 500_000));
     }
 
     @Test
@@ -247,7 +286,8 @@ class AssignmentRuntimeProgressEstimatorTest {
 
         assertNotNull(progress);
         assertEquals(25.0, progress.get("completePercent"));
-        assertEquals(900, progress.get("estimatedRemainingSeconds"));
+        // Event shows 1 running task (clamped 120s); at 25% -> 90s
+        assertEquals(90, progress.get("estimatedRemainingSeconds"));
     }
 
     @Test
@@ -263,7 +303,7 @@ class AssignmentRuntimeProgressEstimatorTest {
                 workforce, events, LocalDateTime.now().minusMinutes(5), 100L);
 
         assertEquals(65.0, estimate.completePercent(), 0.01);
-        assertEquals(420, estimate.estimatedRemainingSeconds());
+        assertEquals(224, estimate.estimatedRemainingSeconds());
         assertEquals(3, estimate.composeCurrentRound());
         assertEquals(10, estimate.composeTotalRounds());
     }
@@ -282,7 +322,7 @@ class AssignmentRuntimeProgressEstimatorTest {
 
         assertNotNull(progress);
         assertEquals("Make plan", progress.get("label"));
-        assertEquals(1170, progress.get("estimatedRemainingSeconds"));
+        assertNull(progress.get("estimatedRemainingSeconds"));
     }
 
     @Test
@@ -325,7 +365,7 @@ class AssignmentRuntimeProgressEstimatorTest {
         @SuppressWarnings("unchecked")
         Map<String, Object> progress = (Map<String, Object>) enriched.get("progress");
         assertEquals("Make plan", progress.get("label"));
-        assertEquals(1180, progress.get("estimatedRemainingSeconds"));
+        assertNull(progress.get("estimatedRemainingSeconds"));
     }
 
     @Test

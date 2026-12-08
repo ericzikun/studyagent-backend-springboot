@@ -5,12 +5,14 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studyagent.common.verla.enums.VerlaAgentEventType;
 import com.studyagent.common.verla.envelope.VerlaEventEnvelope;
 import com.studyagent.service.application.verla.dto.AssignmentRuntimeProgressEstimate;
+import com.studyagent.service.domain.verla.VerlaAttachment;
 import com.studyagent.service.domain.verla.WorkforceTaskProgressSnapshot;
 import com.studyagent.service.domain.verla.VerlaEventInbox;
 import com.studyagent.service.domain.verla.VerlaWorkforceTask;
+import com.studyagent.service.domain.verla.repo.VerlaAttachmentRepository;
 import com.studyagent.service.domain.verla.repo.VerlaEventInboxRepository;
 import com.studyagent.service.domain.verla.repo.VerlaWorkforceTaskRepository;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
@@ -32,7 +34,6 @@ import java.util.Set;
  * rows are not yet available.
  */
 @Service
-@RequiredArgsConstructor
 public class AssignmentRuntimeProgressEstimator {
 
     static final int TOTAL_ESTIMATED_SECONDS = 20 * 60;
@@ -40,6 +41,19 @@ public class AssignmentRuntimeProgressEstimator {
     static final double SIMULATED_PROGRESS_MAX_PERCENT = 10.0;
     static final double RUNNING_NODE_PARTIAL_WEIGHT = 0.5;
     static final double WORKFORCE_PHASE_WEIGHT_PERCENT = 50.0;
+
+    // Claude Opus 5.5 post-plan remaining time regression (LOOCV R²=0.419, n=109):
+    // T_rem_after_plan (min) = clamp(-5.90 + 3.31*nTasks + 12.20*isPpt + 5.14*isPyviz + 0.23*min(parsedChars/10000, 15), 2.0, 44.0)
+    static final double FIT_INTERCEPT_MINUTES = -5.90;
+    static final double FIT_COEF_TASKS = 3.31;
+    static final double FIT_COEF_PPT = 12.20;
+    static final double FIT_COEF_PYVIZ = 5.14;
+    static final double FIT_COEF_PARSED_10K = 0.23;
+    static final double FIT_PARSED_10K_CAP = 15.0;
+    static final double FIT_MIN_MINUTES = 2.0;
+    static final double FIT_MAX_MINUTES = 44.0;
+    static final int DEFAULT_TASK_COUNT = 4;
+    private static final int ATTACHMENT_SCAN_LIMIT = 50;
 
     private static final java.util.regex.Pattern COMPOSE_PART_TITLE =
             java.util.regex.Pattern.compile("Composing part (\\d+)/(\\d+)", java.util.regex.Pattern.CASE_INSENSITIVE);
@@ -67,6 +81,26 @@ public class AssignmentRuntimeProgressEstimator {
     private final ObjectMapper objectMapper;
     private final VerlaEventInboxRepository eventInboxRepository;
     private final VerlaWorkforceTaskRepository workforceTaskRepository;
+    private final VerlaAttachmentRepository attachmentRepository;
+
+    @Autowired
+    public AssignmentRuntimeProgressEstimator(
+            ObjectMapper objectMapper,
+            VerlaEventInboxRepository eventInboxRepository,
+            VerlaWorkforceTaskRepository workforceTaskRepository,
+            @Autowired(required = false) VerlaAttachmentRepository attachmentRepository) {
+        this.objectMapper = objectMapper;
+        this.eventInboxRepository = eventInboxRepository;
+        this.workforceTaskRepository = workforceTaskRepository;
+        this.attachmentRepository = attachmentRepository;
+    }
+
+    public AssignmentRuntimeProgressEstimator(
+            ObjectMapper objectMapper,
+            VerlaEventInboxRepository eventInboxRepository,
+            VerlaWorkforceTaskRepository workforceTaskRepository) {
+        this(objectMapper, eventInboxRepository, workforceTaskRepository, null);
+    }
 
     /**
      * Resolves the latest backend-owned progress map for snapshot recovery.
@@ -114,7 +148,7 @@ public class AssignmentRuntimeProgressEstimator {
         if (payload == null || conversationId == null || !shouldEnrichSse(eventType)) {
             return payload;
         }
-        if (containsExplicitEta(payload)) {
+        if (containsExplicitEta(payload) && !isPlanOnlyPhase(mergeRecentEvents(conversationId, currentEvent))) {
             return payload;
         }
 
@@ -182,7 +216,8 @@ public class AssignmentRuntimeProgressEstimator {
                 ? WorkforceTaskProgressSnapshot.empty()
                 : workforceTaskRepository.aggregateProgressBySession(sessionId);
 
-        if (countTaskNodesFromEvents(recentEvents).hasData()
+        if (hasCompletedPlanSteps(recentEvents)
+                || countTaskNodesFromEvents(recentEvents).hasData()
                 || workforce.hasTaskData()
                 || hasComposeProgressData(workforce, recentEvents)) {
             AssignmentRuntimeProgressEstimate workforceEstimate = estimateFromWorkforceSnapshot(
@@ -206,17 +241,20 @@ public class AssignmentRuntimeProgressEstimator {
     AssignmentRuntimeProgressEstimate estimateFromPlanPhase(
             LocalDateTime flowStartedAt,
             List<Map<String, Object>> agentNodes) {
-        // Plan 阶段映射到 20min 总轴的 warm-up（0→10%），与后续 workforce 阶段共用
-        // computeSimulatedPercent，保证 plan → 子任务执行的衔接处倒计时单调不回弹。
+        // Plan 阶段任务尚未拆解完成，不返回盲猜倒计时（estimatedRemainingSeconds = null），
+        // 前端展示「Verla team is planning / Estimating remaining time…」；
+        // 待 assignment-plan 完成并下发 steps 后，再由拟合公式给出精准剩余时间。
         double completePercent = computeSimulatedPercent(flowStartedAt);
-        int remainingSeconds = computeRemainingSeconds(completePercent);
         String label = resolvePlanPhaseLabel(agentNodes);
         return new AssignmentRuntimeProgressEstimate(
-                label, remainingSeconds, completePercent, null, null, null, null);
+                label, null, completePercent, null, null, null, null);
     }
 
     private boolean isPlanOnlyPhase(List<VerlaEventInbox> recentEvents, WorkforceTaskProgressSnapshot workforce) {
         if (!isAssignmentGenerationActive(recentEvents)) {
+            return false;
+        }
+        if (hasCompletedPlanSteps(recentEvents)) {
             return false;
         }
         // 事件优先：事件折叠后已出现 task 节点即视为已离开 plan-only 阶段
@@ -331,9 +369,13 @@ public class AssignmentRuntimeProgressEstimator {
             return null;
         }
 
-        // 子任务计数：事件折叠优先，DB 聚合兜底（事件窗口内无 task 节点时回退）
+        // 子任务计数：优先取 assignment-plan 已下发的完整 steps 数量作为总任务数（避免流式计数分母偏小），
+        // 否则按事件折叠 > DB 聚合兜底
+        List<Map<String, Object>> foldedNodes = foldAgentNodes(recentEvents);
+        List<Map<String, Object>> planSteps = extractPlanSteps(foldedNodes);
         TaskNodeCounts eventCounts = countTaskNodesFromEvents(recentEvents);
-        int total = eventCounts.hasData() ? eventCounts.total() : workforce.totalTaskCount();
+        int observedTotal = eventCounts.hasData() ? eventCounts.total() : workforce.totalTaskCount();
+        int total = Math.max(planSteps.size(), observedTotal);
         int completed = eventCounts.hasData() ? eventCounts.completed() : workforce.completedTaskCount();
         int running = eventCounts.hasData() ? eventCounts.running() : workforce.activeTaskCount();
 
@@ -366,10 +408,16 @@ public class AssignmentRuntimeProgressEstimator {
             }
         }
 
-        percent = Math.max(computeSimulatedPercent(flowStartedAt), percent);
+        if (completed > 0 || running > 0 || composeTotal > 0) {
+            percent = Math.max(computeSimulatedPercent(flowStartedAt), percent);
+        }
         percent = Math.max(0.0, Math.min(100.0, percent));
 
-        int remainingSeconds = computeRemainingSeconds(percent);
+        boolean isPpt = detectPpt(planSteps, foldedNodes, sessionId);
+        boolean isPyviz = detectPyviz(planSteps, foldedNodes, sessionId);
+        long fileParsedChars = resolveFileParsedChars(resolveConversationId(recentEvents));
+        int dynamicTotalSeconds = computeFittedPostPlanSeconds(total, isPpt, isPyviz, fileParsedChars);
+        int remainingSeconds = computeRemainingSeconds(percent, dynamicTotalSeconds);
         boolean inComposePhase = total > 0 && completed >= total && running == 0;
         String label = resolveWorkforceLabel(sessionId, recentEvents, running > 0, inComposePhase);
         return new AssignmentRuntimeProgressEstimate(
@@ -647,7 +695,186 @@ public class AssignmentRuntimeProgressEstimator {
     }
 
     private int computeRemainingSeconds(double effectivePercent) {
-        return Math.max(0, (int) Math.round(TOTAL_ESTIMATED_SECONDS * (1.0 - effectivePercent / 100.0)));
+        return computeRemainingSeconds(effectivePercent, TOTAL_ESTIMATED_SECONDS);
+    }
+
+    private int computeRemainingSeconds(double effectivePercent, int totalSeconds) {
+        return Math.max(0, (int) Math.round(totalSeconds * (1.0 - effectivePercent / 100.0)));
+    }
+
+    /**
+     * 基于 Claude Opus 5.5 线上数据拟合的 Plan 后剩余耗时公式（LOOCV R²=0.419, n=109）：
+     * {@code T_rem_after_plan (min) = clamp(-5.90 + 3.31*nTasks + 12.20*isPpt + 5.14*isPyviz + 0.23*min(parsedChars/10000, 15), 2.0, 44.0)}
+     */
+    int computeFittedPostPlanSeconds(int taskCount, boolean isPpt, boolean isPyviz, long fileParsedChars) {
+        int effectiveTasks = taskCount > 0 ? taskCount : DEFAULT_TASK_COUNT;
+        double parsed10k = Math.min(Math.max(0L, fileParsedChars) / 10_000.0, FIT_PARSED_10K_CAP);
+        double minutes = FIT_INTERCEPT_MINUTES
+                + FIT_COEF_TASKS * effectiveTasks
+                + (isPpt ? FIT_COEF_PPT : 0.0)
+                + (isPyviz ? FIT_COEF_PYVIZ : 0.0)
+                + FIT_COEF_PARSED_10K * parsed10k;
+        double clampedMinutes = Math.max(FIT_MIN_MINUTES, Math.min(FIT_MAX_MINUTES, minutes));
+        return (int) Math.round(clampedMinutes * 60.0);
+    }
+
+    private boolean hasCompletedPlanSteps(List<VerlaEventInbox> recentEvents) {
+        for (Map<String, Object> node : foldAgentNodes(recentEvents)) {
+            if (node == null || !isPlanNode(node)) {
+                continue;
+            }
+            if ("completed".equals(normalizeNodeStatus(node.get("status")))
+                    && !extractStepsFromPlanNode(node).isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private List<Map<String, Object>> extractPlanSteps(List<Map<String, Object>> foldedNodes) {
+        if (foldedNodes == null || foldedNodes.isEmpty()) {
+            return List.of();
+        }
+        for (Map<String, Object> node : foldedNodes) {
+            if (node == null || !isPlanNode(node)) {
+                continue;
+            }
+            List<Map<String, Object>> steps = extractStepsFromPlanNode(node);
+            if (!steps.isEmpty()) {
+                return steps;
+            }
+        }
+        return List.of();
+    }
+
+    private List<Map<String, Object>> extractStepsFromPlanNode(Map<String, Object> planNode) {
+        Object rawSteps = planNode.get("steps");
+        if (!(rawSteps instanceof List<?> list) || list.isEmpty()) {
+            return List.of();
+        }
+        List<Map<String, Object>> steps = new ArrayList<>();
+        for (Object item : list) {
+            Map<String, Object> step = asMap(item);
+            if (step != null && !step.isEmpty()) {
+                steps.add(step);
+            }
+        }
+        return steps;
+    }
+
+    private boolean detectPpt(
+            List<Map<String, Object>> planSteps,
+            List<Map<String, Object>> foldedNodes,
+            Long sessionId) {
+        if (matchesKeyword(planSteps, "ppt", "slide", "presentation", "deck", "幻灯片")
+                || matchesKeyword(foldedNodes, "ppt", "slide", "presentation", "deck", "幻灯片")) {
+            return true;
+        }
+        if (sessionId != null) {
+            for (VerlaWorkforceTask task : workforceTaskRepository.listBySession(sessionId)) {
+                if (task != null && containsAnyIgnoreCase(
+                        (task.getTaskAgent() == null ? "" : task.getTaskAgent()) + " "
+                                + (task.getTaskName() == null ? "" : task.getTaskName()),
+                        "ppt", "slide", "presentation", "deck", "幻灯片")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean detectPyviz(
+            List<Map<String, Object>> planSteps,
+            List<Map<String, Object>> foldedNodes,
+            Long sessionId) {
+        if (matchesKeyword(planSteps, "python data visualization", "pyviz", "data visualization")
+                || matchesKeyword(foldedNodes, "python data visualization", "pyviz", "data visualization")) {
+            return true;
+        }
+        if (sessionId != null) {
+            for (VerlaWorkforceTask task : workforceTaskRepository.listBySession(sessionId)) {
+                if (task != null && containsAnyIgnoreCase(
+                        task.getTaskAgent() == null ? "" : task.getTaskAgent(),
+                        "python data visualization", "pyviz", "data visualization")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean matchesKeyword(List<Map<String, Object>> items, String... keywords) {
+        if (items == null || items.isEmpty()) {
+            return false;
+        }
+        for (Map<String, Object> item : items) {
+            if (item == null) {
+                continue;
+            }
+            String combined = String.valueOf(item.getOrDefault("taskAgent", ""))
+                    + " " + String.valueOf(item.getOrDefault("taskName", ""))
+                    + " " + String.valueOf(item.getOrDefault("title", ""));
+            if (containsAnyIgnoreCase(combined, keywords)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean containsAnyIgnoreCase(String text, String... keywords) {
+        if (text == null || text.isBlank()) {
+            return false;
+        }
+        String lower = text.toLowerCase();
+        for (String kw : keywords) {
+            if (lower.contains(kw)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private Long resolveConversationId(List<VerlaEventInbox> recentEvents) {
+        if (recentEvents == null) {
+            return null;
+        }
+        for (VerlaEventInbox event : recentEvents) {
+            if (event != null && event.getConversationId() != null) {
+                return event.getConversationId();
+            }
+        }
+        return null;
+    }
+
+    private long resolveFileParsedChars(Long conversationId) {
+        if (attachmentRepository == null || conversationId == null) {
+            return 0L;
+        }
+        try {
+            List<VerlaAttachment> attachments = attachmentRepository.listByConversation(
+                    conversationId, ATTACHMENT_SCAN_LIMIT);
+            if (attachments == null || attachments.isEmpty()) {
+                return 0L;
+            }
+            long totalChars = 0L;
+            for (VerlaAttachment att : attachments) {
+                if (att == null) {
+                    continue;
+                }
+                String origin = att.getAttachmentOrigin();
+                if (origin != null && (VerlaAttachment.ORIGIN_AGENT_OUTPUT.equalsIgnoreCase(origin)
+                        || "ARTIFACT".equalsIgnoreCase(origin)
+                        || "GENERATED".equalsIgnoreCase(origin))) {
+                    continue;
+                }
+                if (att.getMarkdownContent() != null) {
+                    totalChars += att.getMarkdownContent().length();
+                }
+            }
+            return totalChars;
+        } catch (Exception ignored) {
+            return 0L;
+        }
     }
 
     private String resolveRunningLabel(List<Map<String, Object>> agentNodes) {

@@ -375,6 +375,19 @@ public class NoteVerlaCommandDispatcher {
     public NoteGenerateDispatchResult dispatchExtraGeneration(NoteConversation noteConv,
                                                               String rawFeature,
                                                               String requestId) {
+        return dispatchExtraGeneration(noteConv, rawFeature, requestId, null, false);
+    }
+
+    /**
+     * 按功能补生成（或按定制选项重新生成播客）：只生成 mindmap / podcast / quiz 中的一项；
+     * infographic 委托单图重试。
+     */
+    @Transactional
+    public NoteGenerateDispatchResult dispatchExtraGeneration(NoteConversation noteConv,
+                                                              String rawFeature,
+                                                              String requestId,
+                                                              Map<String, Object> podcastOptions,
+                                                              boolean force) {
         if (noteConv == null) {
             throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "会话不存在");
         }
@@ -389,9 +402,10 @@ public class NoteVerlaCommandDispatcher {
         if (noteConv.getNoteMd() == null || noteConv.getNoteMd().isBlank()) {
             throw new BusinessException(ApiCode.ILLEGAL_STATE.getCode(), "笔记正文为空，无法生成扩展内容");
         }
+        boolean allowRegenerate = force && "podcast".equals(feature);
         boolean alreadyGenerated = switch (feature) {
             case "mindmap" -> noteConv.getMindmapJson() != null && !noteConv.getMindmapJson().isBlank();
-            case "podcast" -> noteConv.getBlogMd() != null && !noteConv.getBlogMd().isBlank();
+            case "podcast" -> !allowRegenerate && noteConv.getBlogMd() != null && !noteConv.getBlogMd().isBlank();
             case "quiz" -> noteConv.getQuizJson() != null && !noteConv.getQuizJson().isBlank();
             default -> false;
         };
@@ -454,6 +468,9 @@ public class NoteVerlaCommandDispatcher {
         payload.put("outputLanguage", conversationService.resolveOutputLanguage(verlaConv));
         payload.put("noteConversationId", noteConv.getId());
         payload.put("requestId", retryId);
+        if ("podcast".equals(feature) && podcastOptions != null && !podcastOptions.isEmpty()) {
+            payload.put("podcastOptions", podcastOptions);
+        }
 
         VerlaCommandEnvelope envelope = VerlaCommandEnvelope.builder()
                 .schemaVersion(1)
@@ -645,6 +662,9 @@ public class NoteVerlaCommandDispatcher {
             // null 表示旧客户端未选择，Python 沿用「全部生成」；空列表表示只生成笔记正文。
             if (ctx.getFeatures() != null) {
                 payload.put("features", ctx.getFeatures());
+            }
+            if (ctx.getPodcastOptions() != null && !ctx.getPodcastOptions().isEmpty()) {
+                payload.put("podcastOptions", ctx.getPodcastOptions());
             }
             payload.put("sourceType", noteConv.getSourceType());
             payload.put("objectId", noteConv.getAttachmentObjectId());

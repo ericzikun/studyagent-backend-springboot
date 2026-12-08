@@ -314,8 +314,18 @@ public class DemoNoteController {
                 ? null : String.valueOf(body.get("feature"));
         String requestId = body == null || body.get("requestId") == null
                 ? null : String.valueOf(body.get("requestId"));
+        boolean force = body != null && Boolean.TRUE.equals(body.get("force"));
+        Map<String, Object> podcastOptions = null;
+        if (body != null && body.get("podcastOptions") instanceof Map<?, ?> rawOpts) {
+            podcastOptions = new java.util.LinkedHashMap<>();
+            for (Map.Entry<?, ?> entry : rawOpts.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    podcastOptions.put(String.valueOf(entry.getKey()), entry.getValue());
+                }
+            }
+        }
         return Result.success(NoteGenerateResponseVO.from(
-                commandDispatcher.dispatchExtraGeneration(conv, feature, requestId)));
+                commandDispatcher.dispatchExtraGeneration(conv, feature, requestId, podcastOptions, force)));
     }
 
     /**
@@ -396,6 +406,7 @@ public class DemoNoteController {
                 .referencedNotes(service.resolveReferencedNotes(clerkUserId, id, req.getReferencedNoteIds()))
                 .webSearch(Boolean.TRUE.equals(req.getWebSearch()))
                 .features(req.getFeatures())
+                .podcastOptions(req.getPodcastOptions())
                 .build();
 
         return Result.success(NoteGenerateResponseVO.from(

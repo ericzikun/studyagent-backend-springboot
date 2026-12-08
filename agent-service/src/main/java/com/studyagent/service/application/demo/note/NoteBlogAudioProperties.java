@@ -21,8 +21,8 @@ public class NoteBlogAudioProperties {
     /** 签名有效期：默认 2 小时，覆盖一篇博客的连续播放。 */
     private int signTtlSeconds = 7200;
 
-    /** 单篇博客最多合成多少段，避免异常长文打爆 TTS 网关。 */
-    private int maxSegments = 40;
+    /** 单篇博客最多合成多少段，避免异常长文打爆 TTS 网关（长版深度播客约 40-70 段）。 */
+    private int maxSegments = 120;
 
     /** 单段朗读字数上限（CosyVoice 侧建议 <= 280）。 */
     private int maxCharsPerSegment = 220;

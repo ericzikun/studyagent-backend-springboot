@@ -79,4 +79,10 @@ public class NoteGenerateRequest {
      * 首轮播客定制选项（format: deep_dive/brief/critique/debate, length: short/default/long, focus）。
      */
     private java.util.Map<String, Object> podcastOptions;
+
+    /**
+     * Exam Prep 首轮出题定制选项（difficulty: foundation/standard/advanced,
+     * questionMix: mixed/objective/short_answer, mode: exam/practice）。
+     */
+    private java.util.Map<String, Object> examOptions;
 }

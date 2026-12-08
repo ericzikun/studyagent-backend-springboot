@@ -53,4 +53,7 @@ public class NoteTurnContext {
 
     /** 首轮播客定制选项（format / length / focus），透传给 Python 播客生成器。 */
     private Map<String, Object> podcastOptions;
+
+    /** Exam Prep 首轮出题定制选项（difficulty / questionMix / mode）。 */
+    private Map<String, Object> examOptions;
 }

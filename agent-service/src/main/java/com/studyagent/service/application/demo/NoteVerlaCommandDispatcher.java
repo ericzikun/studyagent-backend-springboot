@@ -666,6 +666,9 @@ public class NoteVerlaCommandDispatcher {
             if (ctx.getPodcastOptions() != null && !ctx.getPodcastOptions().isEmpty()) {
                 payload.put("podcastOptions", ctx.getPodcastOptions());
             }
+            if (ctx.getExamOptions() != null && !ctx.getExamOptions().isEmpty()) {
+                payload.put("examOptions", ctx.getExamOptions());
+            }
             payload.put("sourceType", noteConv.getSourceType());
             payload.put("objectId", noteConv.getAttachmentObjectId());
             payload.put("inputText", noteConv.getInputText());
@@ -673,11 +676,16 @@ public class NoteVerlaCommandDispatcher {
             payload.put("filename",
                     DemoNoteService.SOURCE_TYPE_FILE.equals(noteConv.getSourceType())
                             ? noteConv.getTitle() : null);
-        } else if (noteConv.getFeatures() != null && noteConv.getFeatures().contains("exam_prep")) {
-            // Exam Prep 后续轮对话：透传模拟试卷与最新批改结果作为上下文
-            payload.put("isExamPrep", true);
-            payload.put("quizJson", noteConv.getQuizJson());
-            payload.put("quizAttemptJson", noteConv.getQuizAttemptJson());
+        } else {
+            boolean isExamPrep = (noteConv.getFeatures() != null && noteConv.getFeatures().contains("exam_prep"))
+                    || ((noteConv.getNoteMd() == null || noteConv.getNoteMd().isBlank())
+                        && noteConv.getQuizJson() != null && !noteConv.getQuizJson().isBlank());
+            if (isExamPrep) {
+                // Exam Prep 后续轮对话：透传模拟试卷与最新批改结果作为上下文
+                payload.put("isExamPrep", true);
+                payload.put("quizJson", noteConv.getQuizJson());
+                payload.put("quizAttemptJson", noteConv.getQuizAttemptJson());
+            }
         }
         return payload;
     }

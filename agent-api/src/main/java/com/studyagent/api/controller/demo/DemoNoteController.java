@@ -407,6 +407,7 @@ public class DemoNoteController {
                 .webSearch(Boolean.TRUE.equals(req.getWebSearch()))
                 .features(req.getFeatures())
                 .podcastOptions(req.getPodcastOptions())
+                .examOptions(req.getExamOptions())
                 .build();
 
         return Result.success(NoteGenerateResponseVO.from(

@@ -25,7 +25,7 @@ public class NoteBlogAudioProperties {
     private int maxSegments = 120;
 
     /** 单段朗读字数上限（CosyVoice 侧建议 <= 280）。 */
-    private int maxCharsPerSegment = 220;
+    private int maxCharsPerSegment = 260;
 
     /**
      * 播客主持人音色（女）。独立于 video-tutor 的 Theo/Nora，
@@ -43,7 +43,7 @@ public class NoteBlogAudioProperties {
     private int queueCapacity = 200;
 
     /** 全局 TTS 合成并发（所有预生成/按需请求共享）。 */
-    private int synthConcurrency = 4;
+    private int synthConcurrency = 8;
 
     /** 共享合成线程池的排队上限；超出视为服务繁忙。 */
     private int synthQueueCapacity = 256;

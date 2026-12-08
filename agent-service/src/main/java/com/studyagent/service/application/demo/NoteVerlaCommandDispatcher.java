@@ -653,6 +653,11 @@ public class NoteVerlaCommandDispatcher {
             payload.put("filename",
                     DemoNoteService.SOURCE_TYPE_FILE.equals(noteConv.getSourceType())
                             ? noteConv.getTitle() : null);
+        } else if (noteConv.getFeatures() != null && noteConv.getFeatures().contains("exam_prep")) {
+            // Exam Prep 后续轮对话：透传模拟试卷与最新批改结果作为上下文
+            payload.put("isExamPrep", true);
+            payload.put("quizJson", noteConv.getQuizJson());
+            payload.put("quizAttemptJson", noteConv.getQuizAttemptJson());
         }
         return payload;
     }

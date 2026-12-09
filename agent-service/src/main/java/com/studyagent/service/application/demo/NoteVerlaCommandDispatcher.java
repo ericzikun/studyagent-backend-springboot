@@ -563,6 +563,9 @@ public class NoteVerlaCommandDispatcher {
             if (ctx.getPodcastOptions() != null && !ctx.getPodcastOptions().isEmpty()) {
                 payload.put("podcastOptions", ctx.getPodcastOptions());
             }
+            if (ctx.getQuizOptions() != null && !ctx.getQuizOptions().isEmpty()) {
+                payload.put("quizOptions", ctx.getQuizOptions());
+            }
             payload.put("sourceType", noteConv.getSourceType());
             payload.put("objectId", noteConv.getAttachmentObjectId());
             payload.put("inputText", noteConv.getInputText());

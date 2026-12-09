@@ -50,4 +50,7 @@ public class NoteTurnContext {
 
     /** 首轮要生成的扩展功能；null = 旧行为（全部）。 */
     private List<String> features;
+
+    /** 首轮播客定制选项（format / length / focus），透传给 Python 播客生成器。 */
+    private Map<String, Object> podcastOptions;
 }

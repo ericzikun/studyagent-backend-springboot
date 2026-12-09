@@ -39,6 +39,8 @@ import com.studyagent.service.application.verla.dto.PlanConfirmResult;
 import com.studyagent.service.application.verla.dto.SendMessageCommand;
 import com.studyagent.service.application.verla.dto.SendMessageResult;
 import com.studyagent.service.application.verla.dto.VerlaConversationListSlice;
+import com.studyagent.service.domain.demo.note.NoteConversation;
+import com.studyagent.service.domain.demo.note.repo.DemoNoteRepository;
 import com.studyagent.service.domain.verla.VerlaConversation;
 import com.studyagent.service.domain.verla.VerlaMessage;
 import com.studyagent.service.domain.verla.repo.VerlaTurnRepository;
@@ -91,6 +93,9 @@ public class VerlaConversationController {
     private final VerlaTurnRepository turnRepository;
     private final ObjectMapper objectMapper;
     private final LegacyTaskAdapter legacyTaskAdapter;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private DemoNoteRepository demoNoteRepository;
 
     /** 1.0 历史作业兼容开关；关闭后所有读接口走原 V2 逻辑，1.0 数据不出现。 */
     @Value("${verla.legacy-compat.enabled:false}")
@@ -159,6 +164,7 @@ public class VerlaConversationController {
         }
 
         attachArtifactPreviewKinds(pageVO, slice.records());
+        attachExamPrepIntent(pageVO, slice.records());
 
         mergeLegacyConversations(clerkUserId, pageNo, pageSize, seg, st, slice.total(), pageVO);
 
@@ -222,6 +228,7 @@ public class VerlaConversationController {
                 slice,
                 dashboardStatusService.resolveAll(slice.records()));
         attachArtifactPreviewKinds(pageVO, slice.records());
+        attachExamPrepIntent(pageVO, slice.records());
         return Result.success(pageVO);
     }
 
@@ -544,6 +551,32 @@ public class VerlaConversationController {
     private static void rejectIfLegacy(Long cid) {
         if (LegacyConversationIdCodec.isLegacy(cid)) {
             throw new BusinessException(ApiCode.ILLEGAL_STATE, "历史 1.0 作业为只读，不可修改或继续追问");
+        }
+    }
+
+    private void attachExamPrepIntent(VerlaConversationPageVO pageVO, List<VerlaConversation> records) {
+        if (demoNoteRepository == null || pageVO == null || pageVO.getRecords() == null || records == null) {
+            return;
+        }
+        Map<String, Long> publicIds = toPublicConversationIdMap(records);
+        for (VerlaConversationVO vo : pageVO.getRecords()) {
+            if (vo == null || !"NOTE_MAKER".equalsIgnoreCase(vo.getPrimaryIntent())) {
+                continue;
+            }
+            Long internalId = publicIds.get(vo.getConversationId());
+            if (internalId == null) {
+                continue;
+            }
+            NoteConversation noteConv = demoNoteRepository.findByVerlaConversationId(internalId).orElse(null);
+            if (noteConv == null) {
+                continue;
+            }
+            boolean isExamPrep = (noteConv.getFeatures() != null && noteConv.getFeatures().contains("exam_prep"))
+                    || ((noteConv.getNoteMd() == null || noteConv.getNoteMd().isBlank())
+                        && noteConv.getQuizJson() != null && !noteConv.getQuizJson().isBlank());
+            if (isExamPrep) {
+                vo.setPrimaryIntent("EXAM_PREP");
+            }
         }
     }
 

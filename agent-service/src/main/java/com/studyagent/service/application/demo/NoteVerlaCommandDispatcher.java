@@ -555,6 +555,12 @@ public class NoteVerlaCommandDispatcher {
                 && infographicRequested
                 && !DemoNoteService.INFOGRAPHIC_STATUS_QUOTA_EXHAUSTED.equals(noteConv.getInfographicStatus()));
         payload.put("noteConversationId", noteConv.getId());
+        boolean isExamPrep = noteConv.getFeatures() != null
+                && noteConv.getFeatures().contains("exam_prep");
+        if (isExamPrep) {
+            payload.put("isExamPrep", true);
+            payload.put("mode", "exam_prep");
+        }
         if (ctx.isFirstTurn()) {
             // null 表示旧客户端未选择，Python 沿用「全部生成」；空列表表示只生成笔记正文。
             if (ctx.getFeatures() != null) {

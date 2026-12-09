@@ -126,7 +126,11 @@ public class ApiLogAspect {
                 // 正常响应
                 String responseLog = "";
                 if (logResponse && result != null) {
-                    responseLog = " | response=" + LogUtil.toJson(result, sensitiveFields, maxLength);
+                    if (isBinaryResponse(result)) {
+                        responseLog = " | response=<binary>";
+                    } else {
+                        responseLog = " | response=" + LogUtil.toJson(result, sensitiveFields, maxLength);
+                    }
                 }
                 
                 // 根据耗时决定日志级别
@@ -139,6 +143,13 @@ public class ApiLogAspect {
         }
     }
     
+    private static boolean isBinaryResponse(Object result) {
+        Object body = result instanceof org.springframework.http.ResponseEntity<?> re ? re.getBody() : result;
+        return body instanceof byte[]
+                || body instanceof org.springframework.core.io.Resource
+                || body instanceof java.io.InputStream;
+    }
+
     /**
      * 构建请求参数日志
      */

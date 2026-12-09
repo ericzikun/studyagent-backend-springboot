@@ -146,9 +146,16 @@ public class NoteBlogAudioPrefetchService {
                 return;
             }
             NoteBlogTtsService.CachedPayload cached = tts.cache(demoId, blogMd);
+            // 先上传整轨 full.wav 到 OSS；前端优先播 fullUrl，分段仅用于段落高亮/时长对齐，
+            // 无需串行上传几十个分段 WAV 到 OSS（可省下十余秒 IO）。仅当整轨未上传成功时才兜底上传分段。
+            String fullUrl = uploadFileToOss(demoId, sourceHash, cached.fullFileName());
+            if (fullUrl == null && cached.fullFileName() != null) {
+                fullUrl = tts.signedUrl(demoId, cached.fullFileName());
+            }
+            boolean uploadSegmentsToOss = (fullUrl == null);
             List<Map<String, Object>> segments = new ArrayList<>(cached.segments().size());
             for (NoteBlogTtsService.CachedSegment segment : cached.segments()) {
-                String url = uploadToOss(demoId, sourceHash, segment);
+                String url = uploadSegmentsToOss ? uploadToOss(demoId, sourceHash, segment) : null;
                 if (url == null) {
                     url = tts.signedUrl(demoId, segment.fileName());
                 }
@@ -162,10 +169,6 @@ public class NoteBlogAudioPrefetchService {
                     item.put("speaker", segment.speaker());
                 }
                 segments.add(item);
-            }
-            String fullUrl = uploadFileToOss(demoId, sourceHash, cached.fullFileName());
-            if (fullUrl == null && cached.fullFileName() != null) {
-                fullUrl = tts.signedUrl(demoId, cached.fullFileName());
             }
             Map<String, Object> manifest = new LinkedHashMap<>();
             manifest.put("status", "READY");

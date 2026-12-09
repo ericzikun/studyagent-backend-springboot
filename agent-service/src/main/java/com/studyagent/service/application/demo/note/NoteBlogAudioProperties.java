@@ -21,11 +21,11 @@ public class NoteBlogAudioProperties {
     /** 签名有效期：默认 2 小时，覆盖一篇博客的连续播放。 */
     private int signTtlSeconds = 7200;
 
-    /** 单篇博客最多合成多少段，避免异常长文打爆 TTS 网关。 */
-    private int maxSegments = 40;
+    /** 单篇博客最多合成多少段，避免异常长文打爆 TTS 网关（长版深度播客约 40-70 段）。 */
+    private int maxSegments = 120;
 
     /** 单段朗读字数上限（CosyVoice 侧建议 <= 280）。 */
-    private int maxCharsPerSegment = 220;
+    private int maxCharsPerSegment = 260;
 
     /**
      * 播客主持人音色（女）。独立于 video-tutor 的 Theo/Nora，
@@ -43,7 +43,7 @@ public class NoteBlogAudioProperties {
     private int queueCapacity = 200;
 
     /** 全局 TTS 合成并发（所有预生成/按需请求共享）。 */
-    private int synthConcurrency = 4;
+    private int synthConcurrency = 8;
 
     /** 共享合成线程池的排队上限；超出视为服务繁忙。 */
     private int synthQueueCapacity = 256;

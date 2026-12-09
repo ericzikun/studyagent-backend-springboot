@@ -74,4 +74,9 @@ public class NoteGenerateRequest {
      * <p>缺省 false —— 不给搜索工具，模型也就不会去搜。
      */
     private Boolean webSearch;
+
+    /**
+     * 首轮播客定制选项（format: deep_dive/brief/critique/debate, length: short/default/long, focus）。
+     */
+    private java.util.Map<String, Object> podcastOptions;
 }

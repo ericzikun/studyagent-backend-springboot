@@ -38,6 +38,11 @@ public class VerlaConversationService {
 
     /** workspace_json 中 Agent 输出语言偏好的 key（与 MQ payload 字段同名）。 */
     public static final String WORKSPACE_KEY_OUTPUT_LANGUAGE = "outputLanguage";
+    /**
+     * init 预测的 assignment 内部 output 语言（ASG-008）；不进前端，只用于后续 assignment 命令 envelope。
+     */
+    public static final String WORKSPACE_KEY_ASSIGNMENT_PREDICTED_OUTPUT_LANGUAGE =
+            "assignmentPredictedOutputLanguage";
 
     private final VerlaConversationRepository conversationRepository;
     private final VerlaMessageRepository messageRepository;
@@ -226,6 +231,24 @@ public class VerlaConversationService {
     }
 
     /**
+     * init 阶段预测的 assignment 内部对话语言；缺省返回 null（由 orchestrator 回退会话偏好）。
+     */
+    public String resolveAssignmentPredictedOutputLanguage(VerlaConversation conv) {
+        if (conv == null) {
+            return null;
+        }
+        Object raw = readWorkspace(conv).get(WORKSPACE_KEY_ASSIGNMENT_PREDICTED_OUTPUT_LANGUAGE);
+        if (raw == null) {
+            return null;
+        }
+        String text = String.valueOf(raw).trim();
+        if (text.isEmpty()) {
+            return null;
+        }
+        return OutputLanguage.fromRaw(text).getValue();
+    }
+
+    /**
      * 持久化 Agent 输出语言偏好到 workspace_json（merge 写回并保存）。
      * 入参允许别名 / 任意大小写，落库前归一化为规范值。
      */
@@ -234,6 +257,22 @@ public class VerlaConversationService {
         String normalized = OutputLanguage.fromRaw(raw).getValue();
         Map<String, Object> workspace = readWorkspace(conv);
         workspace.put(WORKSPACE_KEY_OUTPUT_LANGUAGE, normalized);
+        conv.setWorkspaceJson(writeWorkspace(workspace));
+        conv.setUpdatedAt(DateTimeFormats.now());
+        return conversationRepository.save(conv);
+    }
+
+    /**
+     * 持久化 init 预测的 assignment 内部 output 语言（与 Dashboard 会话语言独立）。
+     */
+    @Transactional
+    public VerlaConversation setAssignmentPredictedOutputLanguage(VerlaConversation conv, String raw) {
+        if (conv == null) {
+            return null;
+        }
+        String normalized = OutputLanguage.fromRaw(raw).getValue();
+        Map<String, Object> workspace = readWorkspace(conv);
+        workspace.put(WORKSPACE_KEY_ASSIGNMENT_PREDICTED_OUTPUT_LANGUAGE, normalized);
         conv.setWorkspaceJson(writeWorkspace(workspace));
         conv.setUpdatedAt(DateTimeFormats.now());
         return conversationRepository.save(conv);

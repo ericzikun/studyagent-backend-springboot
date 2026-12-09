@@ -1479,6 +1479,370 @@ class VerlaTurnOrchestratorTest {
     }
 
     @Test
+    void onAssignmentInitCompleted_persistsPredictedOutputLanguageForClarifyEnvelope() throws Exception {
+        FakeSessionRepository sessionRepository = new FakeSessionRepository();
+        FakeTurnRepository turnRepository = new FakeTurnRepository();
+        FakeMessageRepository messageRepository = new FakeMessageRepository();
+        FakeConversationRepository conversationRepository = new FakeConversationRepository();
+        FakeMqOutboxRepository mqOutboxRepository = new FakeMqOutboxRepository();
+        ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        MqOutboxService mqOutboxService = new MqOutboxService(mqOutboxRepository, event -> { }, objectMapper);
+        VerlaConversationService conversationService = new VerlaConversationService(
+                conversationRepository, messageRepository, new ConversationStateMachine(), objectMapper);
+        VerlaTurnOrchestrator orchestrator = new VerlaTurnOrchestrator(
+                conversationService,
+                conversationRepository,
+                turnRepository,
+                sessionRepository,
+                messageRepository,
+                new NoopAttachmentRepository(),
+                new NoopArtifactRepository(),
+                null,
+                new TurnStateMachine(),
+                new SessionStateMachine(),
+                mqOutboxService,
+                objectMapper,
+                Mockito.mock(VerlaQuotaService.class),
+                mockEntitlementService(),
+                null,
+                event -> { },
+                mockAnalyticsService());
+
+        conversationRepository.conversation = VerlaConversation.builder()
+                .id(74L)
+                .userId("free_user")
+                .workspaceJson("{\"outputLanguage\":\"japanese\"}")
+                .status(ConversationStatus.ACTIVE.getDbValue())
+                .build();
+        turnRepository.turn = VerlaTurn.builder()
+                .id(700L)
+                .conversationId(74L)
+                .resolvedIntent("ASSIGNMENT")
+                .status(TurnStatus.PLANNING.name())
+                .build();
+        sessionRepository.session = VerlaSession.builder()
+                .id(801L)
+                .conversationId(74L)
+                .turnId(700L)
+                .kind(VerlaSessionKind.ASSIGNMENT.name())
+                .status(SessionStatus.RUNNING.name())
+                .build();
+
+        orchestrator.onAssignmentInitCompleted(801L, Map.of(
+                "content", "init summary",
+                "outputLanguage", "chinese",
+                "ready", true));
+
+        assertEquals("chinese",
+                conversationService.resolveAssignmentPredictedOutputLanguage(conversationRepository.conversation));
+    }
+
+    @Test
+    void onAssignmentInitCompleted_defaultsPredictedOutputLanguageToEnglishWhenMissing() throws Exception {
+        FakeSessionRepository sessionRepository = new FakeSessionRepository();
+        FakeTurnRepository turnRepository = new FakeTurnRepository();
+        FakeMessageRepository messageRepository = new FakeMessageRepository();
+        FakeConversationRepository conversationRepository = new FakeConversationRepository();
+        VerlaConversationService conversationService = new VerlaConversationService(
+                conversationRepository, messageRepository, new ConversationStateMachine(), new ObjectMapper());
+        VerlaTurnOrchestrator orchestrator = new VerlaTurnOrchestrator(
+                conversationService,
+                conversationRepository,
+                turnRepository,
+                sessionRepository,
+                messageRepository,
+                new NoopAttachmentRepository(),
+                new NoopArtifactRepository(),
+                null,
+                new TurnStateMachine(),
+                new SessionStateMachine(),
+                null,
+                new ObjectMapper().registerModule(new JavaTimeModule()),
+                Mockito.mock(VerlaQuotaService.class),
+                mockEntitlementService(),
+                null,
+                event -> { },
+                mockAnalyticsService());
+
+        conversationRepository.conversation = VerlaConversation.builder()
+                .id(74L)
+                .userId("free_user")
+                .workspaceJson("{\"outputLanguage\":\"japanese\"}")
+                .status(ConversationStatus.ACTIVE.getDbValue())
+                .build();
+        turnRepository.turn = VerlaTurn.builder()
+                .id(700L)
+                .conversationId(74L)
+                .resolvedIntent("ASSIGNMENT")
+                .status(TurnStatus.PLANNING.name())
+                .build();
+        sessionRepository.session = VerlaSession.builder()
+                .id(801L)
+                .conversationId(74L)
+                .turnId(700L)
+                .kind(VerlaSessionKind.ASSIGNMENT.name())
+                .status(SessionStatus.RUNNING.name())
+                .build();
+
+        orchestrator.onAssignmentInitCompleted(801L, Map.of("content", "init summary", "ready", true));
+
+        assertEquals("english",
+                conversationService.resolveAssignmentPredictedOutputLanguage(conversationRepository.conversation));
+        assertEquals("japanese", conversationService.resolveOutputLanguage(conversationRepository.conversation));
+    }
+
+    @Test
+    void finalizeAssignmentClarify_passesSubmittedDeliverableLanguageToClarifyPayload() throws Exception {
+        FakeSessionRepository sessionRepository = new FakeSessionRepository();
+        FakeTurnRepository turnRepository = new FakeTurnRepository();
+        FakeMessageRepository messageRepository = new FakeMessageRepository();
+        FakeConversationRepository conversationRepository = new FakeConversationRepository();
+        FakeMqOutboxRepository mqOutboxRepository = new FakeMqOutboxRepository();
+        ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        MqOutboxService mqOutboxService = new MqOutboxService(mqOutboxRepository, event -> { }, objectMapper);
+        VerlaConversationService conversationService = new VerlaConversationService(
+                conversationRepository, messageRepository, new ConversationStateMachine(), objectMapper);
+        VerlaQuotaService quotaService = Mockito.mock(VerlaQuotaService.class);
+        EntitlementService entitlementService = Mockito.mock(EntitlementService.class);
+        Mockito.when(entitlementService.getEffectiveEntitlements("free_user"))
+                .thenReturn(new EffectiveEntitlements("free", "free", 3, 3, Set.of("writing")));
+        VerlaTurnOrchestrator orchestrator = new VerlaTurnOrchestrator(
+                conversationService,
+                conversationRepository,
+                turnRepository,
+                sessionRepository,
+                messageRepository,
+                new NoopAttachmentRepository(),
+                new NoopArtifactRepository(),
+                null,
+                new TurnStateMachine(),
+                new SessionStateMachine(),
+                mqOutboxService,
+                objectMapper,
+                quotaService,
+                entitlementService,
+                null,
+                event -> { },
+                mockAnalyticsService());
+
+        conversationRepository.conversation = VerlaConversation.builder()
+                .id(74L)
+                .userId("free_user")
+                .status(ConversationStatus.ACTIVE.getDbValue())
+                .build();
+        turnRepository.turn = VerlaTurn.builder()
+                .id(700L)
+                .conversationId(74L)
+                .userMessageId(901L)
+                .resolvedIntent("ASSIGNMENT")
+                .status(TurnStatus.PLANNING.name())
+                .build();
+        sessionRepository.session = VerlaSession.builder()
+                .id(801L)
+                .conversationId(74L)
+                .turnId(700L)
+                .kind(VerlaSessionKind.ASSIGNMENT.name())
+                .status(SessionStatus.RUNNING.name())
+                .build();
+        orchestrator.onAssignmentInitCompleted(801L, Map.of(
+                "content", "init summary",
+                "outputLanguage", "chinese",
+                "ready", true));
+
+        Map<String, Object> submittedForm = Map.of(
+                "deliverable_count", Map.of("markdown", 1, "ppt", 0, "code", 0),
+                "deliverable_language", "日本語");
+
+        orchestrator.finalizeAssignmentClarify(
+                "free_user",
+                74L,
+                null,
+                "form-writing",
+                "Writing request",
+                Map.of("topic", "AI ethics"),
+                List.of(),
+                submittedForm,
+                List.of(),
+                null);
+
+        MqOutbox clarifyCommand = mqOutboxRepository.findSavedByAction("cmd.assignment.clarify");
+        Map<String, Object> envelope = objectMapper.readValue(clarifyCommand.getPayload(), Map.class);
+        Map<String, Object> payload = (Map<String, Object>) envelope.get("payload");
+        Map<String, Object> payloadForm = (Map<String, Object>) payload.get("requirementForm");
+        assertEquals("日本語", payloadForm.get("deliverable_language"));
+        assertFalse(payloadForm.containsKey("output_language"));
+        assertEquals("chinese", payload.get("outputLanguage"));
+
+        VerlaMessage savedUserMessage = messageRepository.savedMessages.stream()
+                .filter(message -> "user".equals(message.getRole()))
+                .findFirst()
+                .orElseThrow();
+        Map<String, Object> blocks = objectMapper.readValue(savedUserMessage.getBlocksJson(), Map.class);
+        assertEquals("日本語",
+                ((Map<?, ?>) blocks.get("requirementForm")).get("deliverable_language"));
+    }
+
+    @Test
+    void startAssignmentRunFromFinalClarify_lockedDeliverableLanguageOverridesPredictedLanguage() throws Exception {
+        FakeSessionRepository sessionRepository = new FakeSessionRepository();
+        FakeTurnRepository turnRepository = new FakeTurnRepository();
+        FakeMessageRepository messageRepository = new FakeMessageRepository();
+        FakeConversationRepository conversationRepository = new FakeConversationRepository();
+        FakeMqOutboxRepository mqOutboxRepository = new FakeMqOutboxRepository();
+        ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        MqOutboxService mqOutboxService = new MqOutboxService(mqOutboxRepository, event -> { }, objectMapper);
+        VerlaConversationService conversationService = new VerlaConversationService(
+                conversationRepository, messageRepository, new ConversationStateMachine(), objectMapper);
+        VerlaQuotaService quotaService = Mockito.mock(VerlaQuotaService.class);
+        EntitlementService entitlementService = Mockito.mock(EntitlementService.class);
+        Mockito.when(entitlementService.getEffectiveEntitlements("free_user"))
+                .thenReturn(new EffectiveEntitlements("free", "free", 3, 3, Set.of("writing")));
+        VerlaTurnOrchestrator orchestrator = new VerlaTurnOrchestrator(
+                conversationService,
+                conversationRepository,
+                turnRepository,
+                sessionRepository,
+                messageRepository,
+                new NoopAttachmentRepository(),
+                new NoopArtifactRepository(),
+                null,
+                new TurnStateMachine(),
+                new SessionStateMachine(),
+                mqOutboxService,
+                objectMapper,
+                quotaService,
+                entitlementService,
+                null,
+                event -> { },
+                mockAnalyticsService());
+
+        conversationRepository.conversation = VerlaConversation.builder()
+                .id(74L)
+                .userId("free_user")
+                .workspaceJson("{\"assignmentPredictedOutputLanguage\":\"english\"}")
+                .status(ConversationStatus.ACTIVE.getDbValue())
+                .build();
+        turnRepository.turn = VerlaTurn.builder()
+                .id(700L)
+                .conversationId(74L)
+                .userMessageId(901L)
+                .resolvedIntent("ASSIGNMENT")
+                .status(TurnStatus.COMPLETED.name())
+                .build();
+        sessionRepository.sessionsByTurn = List.of(
+                VerlaSession.builder()
+                        .id(800L)
+                        .turnId(700L)
+                        .kind(VerlaSessionKind.ASSIGNMENT.name())
+                        .resultJson(objectMapper.writeValueAsString(Map.of(
+                                "isReadyForGeneration", true,
+                                "requirementForm", Map.of(
+                                        "deliverable_count", Map.of("markdown", 1, "ppt", 0, "code", 0),
+                                        "deliverable_language", "English"))))
+                        .build());
+        messageRepository.existingTurnFinalize = VerlaMessage.builder()
+                .id(902L)
+                .turnId(700L)
+                .role("user")
+                .blocksJson(objectMapper.writeValueAsString(Map.of(
+                        "phase", "assignment_clarify",
+                        "requirementForm", Map.of(
+                                "deliverable_count", Map.of("markdown", 1, "ppt", 0, "code", 0),
+                                "deliverable_language", "日本語"))))
+                .build();
+
+        orchestrator.startAssignmentRunFromFinalClarify("free_user", 74L);
+
+        MqOutbox runCommand = mqOutboxRepository.findSavedByAction("cmd.assignment.run");
+        Map<String, Object> envelope = objectMapper.readValue(runCommand.getPayload(), Map.class);
+        Map<String, Object> payload = (Map<String, Object>) envelope.get("payload");
+        Map<String, Object> requirementForm = (Map<String, Object>) payload.get("requirementForm");
+        assertEquals("日本語", requirementForm.get("deliverable_language"));
+        assertFalse(requirementForm.containsKey("deliverableLanguage"));
+        assertEquals("english", payload.get("outputLanguage"));
+        assertEquals(List.of("writing"), payload.get("allowedOutputTypes"));
+    }
+
+    @Test
+    void onAssignmentClarifyCompleted_autoRunAppliesLockedDeliverableLanguage() throws Exception {
+        FakeSessionRepository sessionRepository = new FakeSessionRepository();
+        FakeTurnRepository turnRepository = new FakeTurnRepository();
+        FakeMessageRepository messageRepository = new FakeMessageRepository();
+        FakeConversationRepository conversationRepository = new FakeConversationRepository();
+        FakeMqOutboxRepository mqOutboxRepository = new FakeMqOutboxRepository();
+        ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        MqOutboxService mqOutboxService = new MqOutboxService(mqOutboxRepository, event -> { }, objectMapper);
+        VerlaConversationService conversationService = new VerlaConversationService(
+                conversationRepository, messageRepository, new ConversationStateMachine(), objectMapper);
+        VerlaQuotaService quotaService = Mockito.mock(VerlaQuotaService.class);
+        EntitlementService entitlementService = Mockito.mock(EntitlementService.class);
+        Mockito.when(entitlementService.getEffectiveEntitlements("free_user"))
+                .thenReturn(new EffectiveEntitlements("free", "free", 3, 3, Set.of("writing")));
+        VerlaTurnOrchestrator orchestrator = new VerlaTurnOrchestrator(
+                conversationService,
+                conversationRepository,
+                turnRepository,
+                sessionRepository,
+                messageRepository,
+                new NoopAttachmentRepository(),
+                new NoopArtifactRepository(),
+                null,
+                new TurnStateMachine(),
+                new SessionStateMachine(),
+                mqOutboxService,
+                objectMapper,
+                quotaService,
+                entitlementService,
+                null,
+                event -> { },
+                mockAnalyticsService());
+
+        conversationRepository.conversation = VerlaConversation.builder()
+                .id(74L)
+                .userId("free_user")
+                .workspaceJson("{\"assignmentPredictedOutputLanguage\":\"english\"}")
+                .status(ConversationStatus.ACTIVE.getDbValue())
+                .build();
+        turnRepository.turn = VerlaTurn.builder()
+                .id(700L)
+                .conversationId(74L)
+                .userMessageId(901L)
+                .resolvedIntent("ASSIGNMENT")
+                .status(TurnStatus.RUNNING_AGENT.name())
+                .build();
+        sessionRepository.session = VerlaSession.builder()
+                .id(800L)
+                .conversationId(74L)
+                .turnId(700L)
+                .kind(VerlaSessionKind.ASSIGNMENT.name())
+                .status(SessionStatus.RUNNING.name())
+                .build();
+        messageRepository.existingTurnFinalize = VerlaMessage.builder()
+                .id(902L)
+                .turnId(700L)
+                .role("user")
+                .blocksJson(objectMapper.writeValueAsString(Map.of(
+                        "requirementForm", Map.of(
+                                "deliverable_count", Map.of("markdown", 1, "ppt", 0, "code", 0),
+                                "deliverable_language", "日本語"))))
+                .build();
+
+        orchestrator.onAssignmentClarifyCompleted(800L, Map.of(
+                "isReadyForGeneration", true,
+                "requirementForm", Map.of(
+                        "deliverable_count", Map.of("markdown", 1, "ppt", 0, "code", 0),
+                        "deliverable_language", "English")));
+
+        MqOutbox runCommand = mqOutboxRepository.findSavedByAction("cmd.assignment.run");
+        assertNotNull(runCommand);
+        Map<String, Object> envelope = objectMapper.readValue(runCommand.getPayload(), Map.class);
+        Map<String, Object> payload = (Map<String, Object>) envelope.get("payload");
+        Map<String, Object> requirementForm = (Map<String, Object>) payload.get("requirementForm");
+        assertEquals("日本語", requirementForm.get("deliverable_language"));
+        assertEquals("english", payload.get("outputLanguage"));
+    }
+
+    @Test
     void onAssignmentClarifyCompleted_marksRunFailedAndPersistsDiagnosticsWhenQuotaLedgerInheritFails() throws Exception {
         FakeSessionRepository sessionRepository = new FakeSessionRepository();
         FakeTurnRepository turnRepository = new FakeTurnRepository();

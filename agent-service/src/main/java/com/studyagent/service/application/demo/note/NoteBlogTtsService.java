@@ -275,20 +275,55 @@ public class NoteBlogTtsService {
             return new FullAudio(fileName, readDurationMs(full, sampleRate));
         }
 
-        ByteArrayOutputStream pcm = new ByteArrayOutputStream();
-        for (String name : fileNames) {
-            byte[] data = extractPcm(Files.readAllBytes(dir.resolve(name)));
-            fadeEdges(data, sampleRate);
-            pcm.write(data);
+        // 流式写入临时文件并回写 WAV 头，避免把整轨几十 MB PCM 同时驻留堆内存。
+        Path tmp = dir.resolve(fileName + ".tmp");
+        long totalPcmBytes = 0;
+        try (java.nio.channels.FileChannel out = java.nio.channels.FileChannel.open(
+                tmp,
+                java.nio.file.StandardOpenOption.CREATE,
+                java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+                java.nio.file.StandardOpenOption.WRITE)) {
+            out.write(ByteBuffer.wrap(new byte[44]));
+            for (String name : fileNames) {
+                byte[] data = extractPcm(Files.readAllBytes(dir.resolve(name)));
+                fadeEdges(data, sampleRate);
+                ByteBuffer buf = ByteBuffer.wrap(data);
+                while (buf.hasRemaining()) {
+                    out.write(buf);
+                }
+                totalPcmBytes += data.length;
+            }
+            if (totalPcmBytes == 0) {
+                throw new IOException("empty concatenated audio");
+            }
+            out.position(0);
+            out.write(ByteBuffer.wrap(wavHeader((int) totalPcmBytes, sampleRate)));
+        } catch (IOException e) {
+            Files.deleteIfExists(tmp);
+            throw e;
         }
-        byte[] all = pcm.toByteArray();
-        if (all.length == 0) {
-            throw new IOException("empty concatenated audio");
-        }
-        Files.write(full, wav(all, sampleRate));
-        log.info("[note/blog-tts] full track built file={} durationMs={}",
-                fileName, durationMs(all.length, sampleRate));
-        return new FullAudio(fileName, durationMs(all.length, sampleRate));
+        Files.move(tmp, full, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        long durMs = durationMs((int) totalPcmBytes, sampleRate);
+        log.info("[note/blog-tts] full track built file={} durationMs={}", fileName, durMs);
+        return new FullAudio(fileName, durMs);
+    }
+
+    private static byte[] wavHeader(int pcmLength, int sampleRate) {
+        int byteRate = sampleRate * 2;
+        ByteBuffer buf = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
+        buf.put("RIFF".getBytes(StandardCharsets.US_ASCII));
+        buf.putInt(36 + pcmLength);
+        buf.put("WAVEfmt ".getBytes(StandardCharsets.US_ASCII));
+        buf.putInt(16);
+        buf.putShort((short) 1);
+        buf.putShort((short) 1);
+        buf.putInt(sampleRate);
+        buf.putInt(byteRate);
+        buf.putShort((short) 2);
+        buf.putShort((short) 16);
+        buf.put("data".getBytes(StandardCharsets.US_ASCII));
+        buf.putInt(pcmLength);
+        return buf.array();
     }
 
     private static byte[] extractPcm(byte[] wavBytes) throws IOException {

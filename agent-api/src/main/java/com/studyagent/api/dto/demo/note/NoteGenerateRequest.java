@@ -76,7 +76,12 @@ public class NoteGenerateRequest {
     private Boolean webSearch;
 
     /**
-     * 首轮播客定制选项（format: deep_dive/brief/critique/debate, length: short/default/long, focus）。
+     * 首轮播客定制选项（format: deep_dive/brief/critique/debate, length: short/default/long, focusPrompt）。
      */
     private java.util.Map<String, Object> podcastOptions;
+
+    /**
+     * 首轮测验定制选项（count: few/standard/many, difficulty: easy/medium/hard, types: [...]）。
+     */
+    private java.util.Map<String, Object> quizOptions;
 }

@@ -116,6 +116,10 @@ public class VerlaTurnOrchestrator {
     private static final String PLAN_CONFIRM_NO_TEXT = "No, let’s keep chatting.";
     private static final String ASSIGNMENT_START_YES_TEXT = "Yes, let's complete the assignment.";
     private static final String ASSIGNMENT_START_NO_TEXT = "No，let’s keep chatting.";
+    /** 交付语言锁定字段（snake_case 为 Java→Python 协议口径，camelCase 仅用于读取旧/混合客户端）。 */
+    private static final String DELIVERABLE_LANGUAGE_KEY = "deliverable_language";
+    private static final List<String> DELIVERABLE_LANGUAGE_KEYS =
+            List.of(DELIVERABLE_LANGUAGE_KEY, "deliverableLanguage");
     /**
      * 命令 exchange，与 RabbitMQConfig.COMMAND_EXCHANGE / VerlaRabbitConfig.COMMAND_EXCHANGE 保持一致。
      */
@@ -1354,6 +1358,8 @@ public class VerlaTurnOrchestrator {
             throw new BusinessException(ApiCode.ILLEGAL_STATE,
                     "assignment clarify is not finalized");
         }
+        // 交付语言锁定值优先：用户 finalize 提交的值覆盖 DU/clarify 预测值，再随运行命令下发。
+        finalClarifyResult = applyLockedDeliverableLanguage(turn, finalClarifyResult);
 
         analyticsService.capture(userId, AnalyticsEvents.ASSIGNMENT_GENERATION_STARTED, Map.of(
                 "conversation_id", conversationId,
@@ -1783,7 +1789,8 @@ public class VerlaTurnOrchestrator {
                     "conversation_id", turn.getConversationId(),
                     "task_type", "assignment"));
             try {
-                spawnAssignmentRunSession(conv, turn, intent, result);
+                // 自动开跑与手动开跑同一口径：交付语言锁定值覆盖 clarify 结果里的预测值。
+                spawnAssignmentRunSession(conv, turn, intent, applyLockedDeliverableLanguage(turn, result));
             } catch (RuntimeException ex) {
                 handleAssignmentAutoRunSetupFailure(conv, turn, result, ex);
             }
@@ -1826,8 +1833,37 @@ public class VerlaTurnOrchestrator {
             messageRepository.save(assistant);
         }
 
+        persistAssignmentPredictedOutputLanguage(turn, result);
         conversationRepository.incrementVersion(turn.getConversationId());
 
+    }
+
+    private void persistAssignmentPredictedOutputLanguage(VerlaTurn turn, Map<String, Object> result) {
+        if (turn == null || turn.getConversationId() == null || result == null || result.isEmpty()) {
+            return;
+        }
+        String raw = null;
+        Object camel = result.get("outputLanguage");
+        if (camel instanceof String s && !s.isBlank()) {
+            raw = s;
+        } else {
+            Object snake = result.get("output_language");
+            if (snake instanceof String s && !s.isBlank()) {
+                raw = s;
+            }
+        }
+        if (raw == null) {
+            // init 缺 <output_language> 时 Python 已回退 english；这里同样落库 english，
+            // 后续 clarify/run 一律以 init 的输出为准，绝不回退 Dashboard/会话语言。
+            raw = "english";
+        }
+        VerlaConversation conv = conversationRepository.findById(turn.getConversationId());
+        if (conv == null) {
+            return;
+        }
+        log.info("[Verla] assignment init predicted output_language={} conversationId={}",
+                raw, turn.getConversationId());
+        conversationService.setAssignmentPredictedOutputLanguage(conv, raw);
     }
 
     // req:MIG-001 本方法与 main 的调用点一并缺席 —— release 在 continueAssignmentClarify 里用它做
@@ -2783,7 +2819,7 @@ public class VerlaTurnOrchestrator {
             payload.put("requirementForm", requirementForm);
         }
         payload.put("allowedOutputTypes", allowedOutputTypes == null ? List.of() : List.copyOf(allowedOutputTypes));
-        payload.put("outputLanguage", resolveOutputLanguage(conv));
+        payload.put("outputLanguage", resolveAssignmentCommandOutputLanguage(conv));
         payload.put("contextRef", buildContextRef(
                 "/v1/internal/verla/sessions/" + session.getId() + "/context",
                 conv == null ? null : conv.getVersion()));
@@ -2897,7 +2933,7 @@ public class VerlaTurnOrchestrator {
         payload.put("requirementUnderstanding",
                 finalClarifyResult.getOrDefault("requirementUnderstanding", ""));
         payload.put("allowedOutputTypes", allowedOutputTypes == null ? List.of() : List.copyOf(allowedOutputTypes));
-        payload.put("outputLanguage", resolveOutputLanguage(conv));
+        payload.put("outputLanguage", resolveAssignmentCommandOutputLanguage(conv));
         payload.put("contextRef", buildContextRef(
                 "/v1/internal/verla/sessions/" + session.getId() + "/context",
                 conv == null ? null : conv.getVersion()));
@@ -2927,6 +2963,15 @@ public class VerlaTurnOrchestrator {
             return OutputLanguage.ENGLISH.getValue();
         }
         return conversationService.resolveOutputLanguage(conv);
+    }
+
+    /** assignment 后续命令：优先 init 预测值，缺失时回退会话 outputLanguage。 */
+    private String resolveAssignmentCommandOutputLanguage(VerlaConversation conv) {
+        String predicted = conversationService.resolveAssignmentPredictedOutputLanguage(conv);
+        if (predicted != null && !predicted.isBlank()) {
+            return predicted;
+        }
+        return resolveOutputLanguage(conv);
     }
 
     private VerlaCommandEnvelope.VerlaCommandEnvelopeBuilder baseEnvelope(
@@ -3056,6 +3101,49 @@ public class VerlaTurnOrchestrator {
             }
         }
         return Map.of();
+    }
+
+    /**
+     * 锁定值优先：finalize 用户提交的 {@code deliverable_language} 覆盖 DU/clarify 预测值。
+     *
+     * <p>DU 预测的交付语言随 clarify 结果进 {@code requirementForm}；用户提交后锁定值留在
+     * finalize 用户消息的 blocks_json 里。Python 的 clarify 通常会把提交值合并回结果，但 Java
+     * 不依赖这层回显：老版本 Python 只回显预测值时，锁定值仍必须随最终 assignment command 下发。
+     * 旧客户端/旧 payload 不带该字段时原样返回，保持既有 {@code output_language} 行为。
+     */
+    private Map<String, Object> applyLockedDeliverableLanguage(VerlaTurn turn,
+                                                               Map<String, Object> finalClarifyResult) {
+        String lockedLanguage = findLockedDeliverableLanguage(turn);
+        if (lockedLanguage == null) {
+            return finalClarifyResult;
+        }
+        Map<String, Object> lockedResult = new LinkedHashMap<>(finalClarifyResult);
+        Map<String, Object> requirementForm =
+                new LinkedHashMap<>(castMap(finalClarifyResult.get("requirementForm")));
+        requirementForm.remove("deliverableLanguage");
+        requirementForm.put(DELIVERABLE_LANGUAGE_KEY, lockedLanguage);
+        lockedResult.put("requirementForm", requirementForm);
+        return lockedResult;
+    }
+
+    /**
+     * 从本 turn 的 finalize 用户消息里取用户锁定的交付语言；没有提交或字段缺失时返回 null。
+     */
+    private String findLockedDeliverableLanguage(VerlaTurn turn) {
+        VerlaMessage submission = messageRepository.findUserFinalizeByTurnForUpdate(turn.getId());
+        if (submission == null || submission.getBlocksJson() == null
+                || submission.getBlocksJson().isBlank()) {
+            return null;
+        }
+        Map<String, Object> submittedForm =
+                castMap(parseSlotsJson(submission.getBlocksJson()).get("requirementForm"));
+        for (String key : DELIVERABLE_LANGUAGE_KEYS) {
+            Object value = submittedForm.get(key);
+            if (value instanceof String text && !text.isBlank()) {
+                return text.trim();
+            }
+        }
+        return null;
     }
 
     /**
@@ -3269,6 +3357,12 @@ public class VerlaTurnOrchestrator {
         putDeliverableCountFloor(deliverableCount, "ppt", 0);
         putDeliverableCountFloor(deliverableCount, "code", 0);
         normalized.put("deliverable_count", deliverableCount);
+        if (!normalized.containsKey(DELIVERABLE_LANGUAGE_KEY)
+                && normalized.get("deliverableLanguage") instanceof String text
+                && !text.isBlank()) {
+            normalized.put(DELIVERABLE_LANGUAGE_KEY, text.trim());
+        }
+        normalized.remove("deliverableLanguage");
         return normalized;
     }
 

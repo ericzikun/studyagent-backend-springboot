@@ -25,6 +25,8 @@ class VerlaFrontendPayloadSanitizerTest {
                         "academicLevel", "Undergraduate",
                         "citation_style", "APA",
                         "pageLength", "6 pages",
+                        "output_language", "日本語",
+                        "deliverable_language", "English",
                         "rubric", "Not specified",
                         "input_relationship_analysis", "The user provided clear instructions."),
                 "appendAsk", appendAsk);
@@ -37,7 +39,9 @@ class VerlaFrontendPayloadSanitizerTest {
                 "subject", "Chemistry",
                 "academic_level", "Undergraduate",
                 "citation_style", "APA",
-                "estimated_length", "6 pages"), sanitized.get("requirementForm"));
+                "estimated_length", "6 pages",
+                "deliverable_language", "English"), sanitized.get("requirementForm"));
+        assertFalse(((Map<?, ?>) sanitized.get("requirementForm")).containsKey("output_language"));
         assertFalse(((Map<?, ?>) sanitized.get("requirementForm")).containsKey("task_title"));
         assertFalse(((Map<?, ?>) sanitized.get("requirementForm")).containsKey("rubric"));
     }
@@ -52,6 +56,8 @@ class VerlaFrontendPayloadSanitizerTest {
                         "academic_level", "Undergraduate",
                         "citationStyle", "APA",
                         "estimatedLength", "6 pages",
+                        "output_language", "日本語",
+                        "deliverable_language", "English",
                         "rubric", "Not specified"),
                 "appendAsk", Map.of("questions", List.of()));
 
@@ -62,10 +68,45 @@ class VerlaFrontendPayloadSanitizerTest {
                 "subject", "Chemistry",
                 "academic_level", "Undergraduate",
                 "citation_style", "APA",
-                "estimated_length", "6 pages"), sanitized.get("requirementForm"));
+                "estimated_length", "6 pages",
+                "deliverable_language", "English"), sanitized.get("requirementForm"));
         assertEquals(Map.of("questions", List.of()), sanitized.get("appendAsk"));
+        assertFalse(((Map<?, ?>) sanitized.get("requirementForm")).containsKey("output_language"));
         assertFalse(((Map<?, ?>) sanitized.get("requirementForm")).containsKey("task_title"));
         assertFalse(((Map<?, ?>) sanitized.get("requirementForm")).containsKey("rubric"));
+    }
+
+    @Test
+    void sanitize_keepsLegacyCamelCaseDeliverableLanguageAsCanonicalKey() {
+        Map<String, Object> payload = Map.of(
+                "requirementForm", Map.of(
+                        "subject", "Chemistry",
+                        "output_language", "日本語",
+                        "deliverable_language", "日本語",
+                        "deliverableLanguage", "English"));
+
+        Map<String, Object> sanitized = VerlaFrontendPayloadSanitizer.sanitize(
+                VerlaAgentEventType.ASSIGNMENT_DEEP_UNDERSTANDING_COMPLETED.name(), payload);
+
+        Map<?, ?> form = (Map<?, ?>) sanitized.get("requirementForm");
+        assertEquals("日本語", form.get("deliverable_language"));
+        assertFalse(form.containsKey("deliverableLanguage"));
+        assertFalse(form.containsKey("output_language"));
+    }
+
+    @Test
+    void sanitize_deepUnderstandingWithoutDeliverableLanguageDoesNotInventIt() {
+        Map<String, Object> payload = Map.of(
+                "requirementForm", Map.of(
+                        "subject", "Chemistry",
+                        "output_language", "日本語"));
+
+        Map<String, Object> sanitized = VerlaFrontendPayloadSanitizer.sanitize(
+                VerlaAgentEventType.ASSIGNMENT_DEEP_UNDERSTANDING_COMPLETED.name(), payload);
+
+        Map<?, ?> form = (Map<?, ?>) sanitized.get("requirementForm");
+        assertFalse(form.containsKey("output_language"));
+        assertFalse(form.containsKey("deliverable_language"));
     }
 
     @Test
@@ -95,8 +136,10 @@ class VerlaFrontendPayloadSanitizerTest {
     void sanitize_keepsFieldsDefinitionArrayWithVisibleValues() {
         List<Map<String, Object>> fields = List.of(
                 Map.of("backendKey", "subject", "label", "科目", "type", "text", "order", 1),
+                Map.of("backendKey", "output_language", "label", "Output language", "type", "single_choice",
+                        "options", List.of("chinese", "japanese"), "order", 2),
                 Map.of("backendKey", "deliverable_count", "label", "成果物の種類", "type", "multiple_choice",
-                        "options", List.of("writing", "ppt", "coding"), "order", 2));
+                        "options", List.of("writing", "ppt", "coding"), "order", 3));
         Map<String, Object> payload = Map.of(
                 "requirementForm", Map.of(
                         "fields", fields,
@@ -104,6 +147,7 @@ class VerlaFrontendPayloadSanitizerTest {
                         "academic_level", "Not specified",
                         "citation_style", "Not specified",
                         "estimated_length", "1000字",
+                        "output_language", "繁體中文",
                         "task_title", "Hidden title",
                         "rubric", "Not specified"),
                 "appendAsk", Map.of("questions", List.of()));
@@ -112,12 +156,12 @@ class VerlaFrontendPayloadSanitizerTest {
                 VerlaAgentEventType.ASSIGNMENT_CLARIFY_FORM_READY.name(), payload);
 
         Map<?, ?> form = (Map<?, ?>) sanitized.get("requirementForm");
-        // 白名单字段值仍保留
         assertEquals("历史", form.get("subject"));
         assertEquals("1000字", form.get("estimated_length"));
-        // fields 定义数组（含本地化 label）保留，供前端渲染
-        assertEquals(fields, form.get("fields"));
-        // 白名单外字段仍被过滤
+        assertFalse(form.containsKey("output_language"));
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> visibleFields = (List<Map<String, Object>>) form.get("fields");
+        assertEquals(List.of(fields.get(0), fields.get(2)), visibleFields);
         assertFalse(form.containsKey("task_title"));
         assertFalse(form.containsKey("rubric"));
     }

@@ -90,6 +90,11 @@ public class VideoTutorTtsService {
         return Math.max(1, props.getMaxConcurrency());
     }
 
+    /** 当前剩余可用槽位；用于监控和排队判断。 */
+    public int availableSlots() {
+        return slots.availablePermits();
+    }
+
     /**
      * 打开一条流。只有拿到第一块音频才返回；任何失败抛 {@link TtsUnavailableException}。
      * 调用方负责在响应结束时 {@link Stream#close()}。

@@ -45,8 +45,21 @@ public class NoteBlogAudioProperties {
     /** 全局 TTS 合成并发（所有预生成/按需请求共享）。 */
     private int synthConcurrency = 8;
 
-    /** 共享合成线程池的排队上限；超出视为服务繁忙。 */
-    private int synthQueueCapacity = 256;
+    /** 共享合成线程池的排队上限；分段按窗口提交后不需要过深的队列。 */
+    private int synthQueueCapacity = 64;
+
+    /** 单次提交窗口 = synth 并发 × 该倍数；避免一篇播客把队列塞满。 */
+    private int submitWindowMultiplier = 2;
+
+    /** 单段合成最大尝试次数（含首次）。 */
+    private int segmentMaxAttempts = 3;
+
+    /** 单段重试的线性退避基数（毫秒）。 */
+    private long segmentRetryBackoffMs = 800L;
+
+    /** synth 队列满时，submit 的重试次数与退避基数。 */
+    private int submitMaxAttempts = 3;
+    private long submitRetryBackoffMs = 200L;
 
     /** cache 编排线程数；预取/按需共享，实际取 max(本值, workerCount)，避免预取 worker 等编排线程。 */
     private int cacheWorkerCount = 2;

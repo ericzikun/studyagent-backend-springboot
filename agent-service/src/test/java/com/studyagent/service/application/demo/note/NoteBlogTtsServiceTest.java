@@ -1,10 +1,16 @@
 package com.studyagent.service.application.demo.note;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class NoteBlogTtsServiceTest {
 
@@ -40,6 +46,39 @@ class NoteBlogTtsServiceTest {
         assertThat(NoteBlogTtsService.resolveSynthConcurrency(4, 8)).isEqualTo(4);
         assertThat(NoteBlogTtsService.resolveSynthConcurrency(8, 8)).isEqualTo(8);
         assertThat(NoteBlogTtsService.resolveSynthConcurrency(0, 0)).isEqualTo(1);
+    }
+
+    @Test
+    void awaitTimesOutWithoutCancellingTheBackgroundFlow() {
+        CompletableFuture<NoteBlogTtsService.CachedPayload> pending = new CompletableFuture<>();
+        assertThatThrownBy(() -> NoteBlogTtsService.await(pending, 1))
+                .isInstanceOf(NoteBlogTtsService.TtsUnavailable.class)
+                .hasMessageContaining("正在进行");
+        // 超时只让 HTTP 请求快速返回；后台合成不能被取消，后续请求还要复用结果。
+        assertThat(pending.isDone()).isFalse();
+    }
+
+    @Test
+    void isValidWavFileRejectsMissingPartialAndNonWavFiles(@TempDir Path dir) throws IOException {
+        assertThat(NoteBlogTtsService.isValidWavFile(dir.resolve("missing.wav"))).isFalse();
+
+        Path tiny = Files.write(dir.resolve("tiny.wav"), new byte[10]);
+        assertThat(NoteBlogTtsService.isValidWavFile(tiny)).isFalse();
+
+        Path noHeader = Files.write(dir.resolve("no-header.wav"), new byte[64]);
+        assertThat(NoteBlogTtsService.isValidWavFile(noHeader)).isFalse();
+
+        byte[] wav = new byte[64];
+        wav[0] = 'R';
+        wav[1] = 'I';
+        wav[2] = 'F';
+        wav[3] = 'F';
+        wav[8] = 'W';
+        wav[9] = 'A';
+        wav[10] = 'V';
+        wav[11] = 'E';
+        Path valid = Files.write(dir.resolve("valid.wav"), wav);
+        assertThat(NoteBlogTtsService.isValidWavFile(valid)).isTrue();
     }
 
     @Test

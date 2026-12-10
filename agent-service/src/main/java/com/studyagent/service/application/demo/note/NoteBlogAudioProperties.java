@@ -48,6 +48,15 @@ public class NoteBlogAudioProperties {
     /** 共享合成线程池的排队上限；超出视为服务繁忙。 */
     private int synthQueueCapacity = 256;
 
+    /** cache 编排线程数；预取/按需共享，实际取 max(本值, workerCount)，避免预取 worker 等编排线程。 */
+    private int cacheWorkerCount = 2;
+
+    /** cache 编排队列上限；满了按需接口快速失败，预取任务标记失败。 */
+    private int cacheQueueCapacity = 16;
+
+    /** 按需 TTS 接口最长等待秒数；超时返回“合成中”，合成继续在后台跑。 */
+    private int onDemandWaitSeconds = 30;
+
     /** PROCESSING 超过多少分钟视为任务已丢失，回收为 FAILED。 */
     private int staleProcessingMinutes = 120;
 

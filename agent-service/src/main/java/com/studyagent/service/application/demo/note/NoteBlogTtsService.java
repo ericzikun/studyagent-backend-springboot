@@ -9,12 +9,15 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -26,9 +29,16 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -62,6 +72,14 @@ public class NoteBlogTtsService {
      * 两个预生成任务叠加就是 8 路 CosyVoice 并发，且多副本还会翻倍。
      */
     private final ThreadPoolExecutor synthExecutor;
+    /**
+     * cache 编排线程：同一篇播客的分段提交/等待从调用线程（尤其是 on-demand HTTP 线程）
+     * 挪到这里，HTTP 线程只做有界等待，不被几分钟的合成拖住。
+     */
+    private final ThreadPoolExecutor cacheExecutor;
+    /** 同一会话 + 同一文稿只允许一个合成流程；预取/按需共享同一个结果。 */
+    private final ConcurrentHashMap<String, CompletableFuture<CachedPayload>> cacheInFlight =
+            new ConcurrentHashMap<>();
 
     public NoteBlogTtsService(VideoTutorTtsService tts, NoteBlogAudioProperties props) {
         this.tts = tts;
@@ -90,6 +108,20 @@ public class NoteBlogTtsService {
         log.info("[note/blog-tts] synth executor concurrency={} (configured={} ttsGateway={}) "
                         + "queueCapacity={}",
                 concurrency, configuredConcurrency, ttsConcurrency, queueCapacity);
+
+        int cacheWorkers = Math.max(1, Math.max(props.getCacheWorkerCount(), props.getWorkerCount()));
+        int cacheQueueCapacity = Math.max(1, props.getCacheQueueCapacity());
+        this.cacheExecutor = new ThreadPoolExecutor(
+                cacheWorkers, cacheWorkers, 60L, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(cacheQueueCapacity),
+                runnable -> {
+                    Thread thread = new Thread(runnable, "note-blog-cache");
+                    thread.setDaemon(true);
+                    return thread;
+                },
+                new ThreadPoolExecutor.AbortPolicy());
+        log.info("[note/blog-tts] cache executor workers={} queueCapacity={} onDemandWait={}s",
+                cacheWorkers, cacheQueueCapacity, Math.max(1, props.getOnDemandWaitSeconds()));
     }
 
     /** 合成线程不能超过 TTS 网关槽位；多出来的线程只会排队并触发 tts busy。 */
@@ -100,6 +132,7 @@ public class NoteBlogTtsService {
     @PreDestroy
     public void shutdown() {
         synthExecutor.shutdownNow();
+        cacheExecutor.shutdownNow();
     }
 
     public boolean isReady() {
@@ -129,7 +162,10 @@ public class NoteBlogTtsService {
     }
 
     public Payload synthesize(long conversationId, String blogMd) {
-        CachedPayload cached = cache(conversationId, blogMd);
+        // 按需接口只做有界等待：合成流程在 cacheExecutor 里继续，HTTP 线程不被拖几分钟。
+        CachedPayload cached = await(
+                cacheFlow(conversationId, blogMd),
+                Math.max(1, props.getOnDemandWaitSeconds()));
         List<Segment> segments = new ArrayList<>(cached.segments().size());
         for (CachedSegment segment : cached.segments()) {
             segments.add(new Segment(
@@ -149,6 +185,70 @@ public class NoteBlogTtsService {
      * <p>预生成任务在后台线程调用它，再把 WAV 上传 OSS。
      */
     public CachedPayload cache(long conversationId, String blogMd) {
+        return await(cacheFlow(conversationId, blogMd), 0);
+    }
+
+    /**
+     * 会话 + 文稿级的 single-flight：预取和按需同时请求同一篇播客时只跑一份合成，
+     * 避免重复占用 TTS 槽位，也避免两个线程同时写同一批 WAV。
+     */
+    private CompletableFuture<CachedPayload> cacheFlow(long conversationId, String blogMd) {
+        String key = conversationId + ":" + sha256(blogMd);
+        CompletableFuture<CachedPayload> existing = cacheInFlight.get(key);
+        if (existing != null) {
+            return existing;
+        }
+
+        CompletableFuture<CachedPayload> created = new CompletableFuture<>();
+        existing = cacheInFlight.putIfAbsent(key, created);
+        if (existing != null) {
+            return existing;
+        }
+
+        try {
+            cacheExecutor.execute(() -> {
+                try {
+                    created.complete(cacheInternal(conversationId, blogMd));
+                } catch (Throwable error) {
+                    created.completeExceptionally(error);
+                } finally {
+                    cacheInFlight.remove(key, created);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            cacheInFlight.remove(key, created);
+            created.completeExceptionally(new TtsUnavailable("语音合成队列繁忙，请稍后重试"));
+        }
+        return created;
+    }
+
+    static CachedPayload await(CompletableFuture<CachedPayload> future,
+                               long timeoutSeconds) {
+        try {
+            return timeoutSeconds > 0
+                    ? future.get(timeoutSeconds, TimeUnit.SECONDS)
+                    : future.join();
+        } catch (TimeoutException e) {
+            // 合成过程仍在后台继续；下轮请求会命中同一 future 或已完成的分段缓存。
+            throw new TtsUnavailable("语音合成正在进行，请稍后重试");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new TtsUnavailable("语音合成被中断");
+        } catch (CancellationException e) {
+            throw new TtsUnavailable("语音合成已取消，请稍后重试");
+        } catch (ExecutionException | CompletionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof TtsUnavailable) {
+                throw (TtsUnavailable) cause;
+            }
+            if (cause instanceof RuntimeException) {
+                throw (RuntimeException) cause;
+            }
+            throw new TtsUnavailable("语音合成暂不可用，请稍后重试");
+        }
+    }
+
+    private CachedPayload cacheInternal(long conversationId, String blogMd) {
         if (!isReady()) {
             throw new TtsUnavailable("语音服务暂不可用，请稍后重试");
         }
@@ -218,7 +318,7 @@ public class NoteBlogTtsService {
         List<Integer> missing = new ArrayList<>();
         for (int i = 0; i < chunkTexts.size(); i += 1) {
             Path file = dir.resolve(fileNames.get(i));
-            if (Files.isRegularFile(file) && Files.isReadable(file)) {
+            if (isValidWavFile(file)) {
                 durations[i] = readDurationMs(file, sampleRate);
             } else {
                 missing.add(i);
@@ -281,38 +381,45 @@ public class NoteBlogTtsService {
         String fileName = sha256("full|" + String.join("|", fileNames)
                 + "|" + sampleRate) + ".wav";
         Path full = dir.resolve(fileName);
-        if (Files.isRegularFile(full) && Files.isReadable(full)) {
+        if (isValidWavFile(full)) {
             return new FullAudio(fileName, readDurationMs(full, sampleRate));
         }
 
-        // 流式写入临时文件并回写 WAV 头，避免把整轨几十 MB PCM 同时驻留堆内存。
-        Path tmp = dir.resolve(fileName + ".tmp");
+        // 流式写入唯一临时文件并回写 WAV 头，避免把整轨几十 MB PCM 同时驻留堆内存；
+        // 唯一文件名 + 原子替换同时避免并发 cache 流程互相覆盖同一个 .tmp。
+        Path tmp = Files.createTempFile(dir, fileName + ".", ".tmp");
         long totalPcmBytes = 0;
-        try (java.nio.channels.FileChannel out = java.nio.channels.FileChannel.open(
-                tmp,
-                java.nio.file.StandardOpenOption.CREATE,
-                java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
-                java.nio.file.StandardOpenOption.WRITE)) {
-            out.write(ByteBuffer.wrap(new byte[44]));
-            for (String name : fileNames) {
-                byte[] data = extractPcm(Files.readAllBytes(dir.resolve(name)));
-                fadeEdges(data, sampleRate);
-                ByteBuffer buf = ByteBuffer.wrap(data);
-                while (buf.hasRemaining()) {
-                    out.write(buf);
+        try {
+            try (java.nio.channels.FileChannel out = java.nio.channels.FileChannel.open(
+                    tmp,
+                    java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+                    java.nio.file.StandardOpenOption.WRITE)) {
+                out.write(ByteBuffer.wrap(new byte[44]));
+                for (String name : fileNames) {
+                    byte[] data = extractPcm(Files.readAllBytes(dir.resolve(name)));
+                    fadeEdges(data, sampleRate);
+                    ByteBuffer buf = ByteBuffer.wrap(data);
+                    while (buf.hasRemaining()) {
+                        out.write(buf);
+                    }
+                    totalPcmBytes += data.length;
                 }
-                totalPcmBytes += data.length;
+                if (totalPcmBytes == 0) {
+                    throw new IOException("empty concatenated audio");
+                }
+                out.position(0);
+                out.write(ByteBuffer.wrap(wavHeader((int) totalPcmBytes, sampleRate)));
             }
-            if (totalPcmBytes == 0) {
-                throw new IOException("empty concatenated audio");
-            }
-            out.position(0);
-            out.write(ByteBuffer.wrap(wavHeader((int) totalPcmBytes, sampleRate)));
+            moveAtomic(tmp, full);
         } catch (IOException e) {
-            Files.deleteIfExists(tmp);
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+                // 临时文件清理失败不影响主错误
+            }
             throw e;
         }
-        Files.move(tmp, full, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         long durMs = durationMs((int) totalPcmBytes, sampleRate);
         log.info("[note/blog-tts] full track built file={} durationMs={}", fileName, durMs);
         return new FullAudio(fileName, durMs);
@@ -432,13 +539,56 @@ public class NoteBlogTtsService {
         if (raw.length == 0) {
             throw new TtsUnavailable("语音合成返回空音频");
         }
+        Path tmp = null;
         try {
-            Files.write(file, wav(raw, sampleRate));
-            Files.writeString(file.resolveSibling(file.getFileName() + ".txt"), text);
+            // 先写唯一临时文件再原子替换：并发/中断都不会留下半截 WAV 被当成缓存。
+            tmp = Files.createTempFile(file.getParent(), file.getFileName() + ".", ".tmp");
+            Files.write(tmp, wav(raw, sampleRate));
+            moveAtomic(tmp, file);
+            tmp = null;
+            try {
+                Files.writeString(file.resolveSibling(file.getFileName() + ".txt"), text);
+            } catch (IOException e) {
+                log.debug("[note/blog-tts] sidecar write failed: {}", e.getMessage());
+            }
         } catch (IOException e) {
             throw new TtsUnavailable("语音缓存写入失败");
+        } finally {
+            if (tmp != null) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                    // 临时文件清理失败不影响合成结果
+                }
+            }
         }
         return durationMs(raw.length, sampleRate);
+    }
+
+    private static void moveAtomic(Path source, Path target) throws IOException {
+        try {
+            Files.move(source, target,
+                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    /** 只有完整 RIFF/WAVE 文件才算缓存命中；避免把中断写入的半截文件当成可播放音频。 */
+    static boolean isValidWavFile(Path file) {
+        try {
+            if (!Files.isRegularFile(file) || !Files.isReadable(file) || Files.size(file) <= 44) {
+                return false;
+            }
+            try (InputStream in = Files.newInputStream(file)) {
+                byte[] header = in.readNBytes(12);
+                return header.length == 12
+                        && header[0] == 'R' && header[1] == 'I' && header[2] == 'F' && header[3] == 'F'
+                        && header[8] == 'W' && header[9] == 'A' && header[10] == 'V' && header[11] == 'E';
+            }
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     private long readDurationMs(Path file, int sampleRate) {

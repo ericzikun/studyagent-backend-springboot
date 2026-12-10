@@ -194,6 +194,12 @@ public class NoteBlogTtsService {
         return props.isEnabled() && tts.isReady();
     }
 
+    /** 该会话是否有合成流程在跑；本地清理必须避开正在读写的目录。 */
+    public boolean isConversationInFlight(long conversationId) {
+        String prefix = conversationId + ":";
+        return cacheInFlight.keySet().stream().anyMatch(key -> key.startsWith(prefix));
+    }
+
     public record Segment(int index, int paragraphIndex, String text, String url, long durationMs,
                           String speaker) {
     }
@@ -876,7 +882,7 @@ public class NoteBlogTtsService {
         return text.replaceAll("\\s*\\n\\s*", "\n").trim();
     }
 
-    private Path storageDir() {
+    public Path storageDir() {
         Path base = Paths.get(props.getDir());
         if (!base.isAbsolute()) {
             base = Paths.get(System.getProperty("user.dir")).resolve(base);

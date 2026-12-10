@@ -73,6 +73,19 @@ public class NoteBlogAudioProperties {
     /** PROCESSING 超过多少分钟视为任务已丢失，回收为 FAILED。 */
     private int staleProcessingMinutes = 120;
 
+    /** 本地音频缓存保留天数；默认只保留最近 1 天（播放走 OSS，本地仅作上传源/兜底）。 */
+    private int localRetentionDays = 1;
+
+    /** 本地音频清理开关。关掉后不再删除旧文件，只保留代码逻辑。 */
+    private boolean localCleanupEnabled = true;
+
+    /** 临时文件保留分钟数；超时未移动的 .tmp 直接清理。 */
+    private int tempFileRetentionMinutes = 60;
+
+    /** 清理任务首次/周期执行间隔（毫秒）。 */
+    private long cleanupInitialDelayMs = 300_000L;
+    private long cleanupIntervalMs = 3_600_000L;
+
     /** 回收器首次/周期执行间隔（毫秒）。 */
     private long reaperInitialDelayMs = 60_000L;
     private long reaperIntervalMs = 600_000L;

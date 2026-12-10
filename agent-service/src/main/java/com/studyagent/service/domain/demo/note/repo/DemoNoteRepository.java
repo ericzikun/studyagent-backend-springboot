@@ -34,6 +34,9 @@ public interface DemoNoteRepository {
     /** 把 updated_at 早于 cutoff 且仍为 PROCESSING 的音频状态批量置 FAILED，返回影响行数。 */
     int failStaleBlogAudio(java.time.LocalDateTime cutoff);
 
+    /** 当前 manifest 仍引用本地 /v1/ 音频地址的会话；这些会话的本地缓存不能被清理。 */
+    List<Long> findConversationIdsWithLocalBlogAudio();
+
     /** 取用户最近一个尚未提交素材的会话，用于「进入页面即分配会话」的草稿复用。 */
     Optional<NoteConversation> findLatestDraft(String clerkUserId);
 

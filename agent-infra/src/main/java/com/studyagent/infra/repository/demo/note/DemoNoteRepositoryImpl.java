@@ -119,6 +119,16 @@ public class DemoNoteRepositoryImpl implements DemoNoteRepository {
     }
 
     @Override
+    public List<Long> findConversationIdsWithLocalBlogAudio() {
+        return convMapper.selectList(new LambdaQueryWrapper<DemoNoteConversationEntity>()
+                        .select(DemoNoteConversationEntity::getId)
+                        .like(DemoNoteConversationEntity::getBlogAudioJson, "/v1/"))
+                .stream()
+                .map(DemoNoteConversationEntity::getId)
+                .collect(Collectors.toList());
+    }
+
+    @Override
     public Optional<NoteConversation> findLatestDraft(String clerkUserId) {
         DemoNoteConversationEntity e = convMapper.selectOne(new LambdaQueryWrapper<DemoNoteConversationEntity>()
                 .eq(DemoNoteConversationEntity::getClerkUserId, clerkUserId)

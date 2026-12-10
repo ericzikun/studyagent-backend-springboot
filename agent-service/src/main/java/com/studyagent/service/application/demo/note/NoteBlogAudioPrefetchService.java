@@ -4,6 +4,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studyagent.service.application.demo.DemoNoteService;
 import com.studyagent.service.domain.demo.note.NoteConversation;
 import com.studyagent.service.domain.file.OssStorageService;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -44,13 +47,15 @@ public class NoteBlogAudioPrefetchService {
     private final ThreadPoolExecutor executor;
     /** 同一会话同一 blog 内容只允许一个任务并发跑。 */
     private final Set<String> inFlight = ConcurrentHashMap.newKeySet();
+    private final Counter prefetchRejected;
 
     public NoteBlogAudioPrefetchService(
             NoteBlogTtsService tts,
             OssStorageService oss,
             DemoNoteService demoNoteService,
             ObjectMapper objectMapper,
-            NoteBlogAudioProperties props) {
+            NoteBlogAudioProperties props,
+            MeterRegistry meterRegistry) {
         this.tts = tts;
         this.oss = oss;
         this.demoNoteService = demoNoteService;
@@ -69,6 +74,26 @@ public class NoteBlogAudioPrefetchService {
                 new ThreadPoolExecutor.AbortPolicy());
         log.info("[note/blog-audio] prefetch executor workers={} queueCapacity={}",
                 workers, queueCapacity);
+
+        this.prefetchRejected = Counter.builder("verla.note.blog.prefetch.rejected")
+                .description("预取队列拒绝新任务的次数")
+                .register(meterRegistry);
+        Gauge.builder("verla.note.blog.prefetch.active", executor,
+                        pool -> pool.getActiveCount())
+                .description("预取线程正在执行的任务数")
+                .register(meterRegistry);
+        Gauge.builder("verla.note.blog.prefetch.queue.size", executor,
+                        pool -> pool.getQueue().size())
+                .description("预取队列长度")
+                .register(meterRegistry);
+        Gauge.builder("verla.note.blog.prefetch.queue.remaining", executor,
+                        pool -> pool.getQueue().remainingCapacity())
+                .description("预取队列剩余容量")
+                .register(meterRegistry);
+        Gauge.builder("verla.note.blog.prefetch.inflight", inFlight,
+                        set -> set.size())
+                .description("进行中的预取任务数")
+                .register(meterRegistry);
     }
 
     @PreDestroy
@@ -128,6 +153,7 @@ public class NoteBlogAudioPrefetchService {
             executor.execute(task);
         } catch (RejectedExecutionException e) {
             inFlight.remove(key);
+            prefetchRejected.increment();
             log.warn("[note/blog-audio] prefetch queue full demoId={} queueSize={}; "
                             + "falling back to on-demand TTS",
                     demoId, executor.getQueue().size());

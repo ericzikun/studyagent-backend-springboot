@@ -72,7 +72,11 @@ public class NoteBlogTtsService {
         if (props.isEnabled() && (props.getSecret() == null || props.getSecret().isBlank())) {
             log.warn("[note/blog-tts] secret is empty; using an ephemeral one (URLs invalid after restart)");
         }
-        int concurrency = Math.max(1, props.getSynthConcurrency());
+        int configuredConcurrency = Math.max(1, props.getSynthConcurrency());
+        int ttsConcurrency = tts.maxConcurrency();
+        // 线程数超过 CosyVoice 槽位只会让多出来的任务在 tryAcquire 里空等；
+        // 长段合成的耗时常超过槽位等待上限，最终会误报 "tts busy" 并取消整篇播客。
+        int concurrency = resolveSynthConcurrency(configuredConcurrency, ttsConcurrency);
         int queueCapacity = Math.max(1, props.getSynthQueueCapacity());
         this.synthExecutor = new ThreadPoolExecutor(
                 concurrency, concurrency, 60L, TimeUnit.SECONDS,
@@ -83,8 +87,14 @@ public class NoteBlogTtsService {
                     return thread;
                 },
                 new ThreadPoolExecutor.AbortPolicy());
-        log.info("[note/blog-tts] synth executor concurrency={} queueCapacity={}",
-                concurrency, queueCapacity);
+        log.info("[note/blog-tts] synth executor concurrency={} (configured={} ttsGateway={}) "
+                        + "queueCapacity={}",
+                concurrency, configuredConcurrency, ttsConcurrency, queueCapacity);
+    }
+
+    /** 合成线程不能超过 TTS 网关槽位；多出来的线程只会排队并触发 tts busy。 */
+    static int resolveSynthConcurrency(int configured, int ttsGatewayConcurrency) {
+        return Math.max(1, Math.min(configured, ttsGatewayConcurrency));
     }
 
     @PreDestroy

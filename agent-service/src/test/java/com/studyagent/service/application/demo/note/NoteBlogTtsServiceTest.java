@@ -33,6 +33,16 @@ class NoteBlogTtsServiceTest {
     }
 
     @Test
+    void resolveSynthConcurrencyNeverExceedsTtsGatewaySlots() {
+        // Podcast speed-up set synthConcurrency=8 but CosyVoice still has 4 slots;
+        // the extra 4 threads only waited in tryAcquire and failed with "tts busy".
+        assertThat(NoteBlogTtsService.resolveSynthConcurrency(8, 4)).isEqualTo(4);
+        assertThat(NoteBlogTtsService.resolveSynthConcurrency(4, 8)).isEqualTo(4);
+        assertThat(NoteBlogTtsService.resolveSynthConcurrency(8, 8)).isEqualTo(8);
+        assertThat(NoteBlogTtsService.resolveSynthConcurrency(0, 0)).isEqualTo(1);
+    }
+
+    @Test
     void speakerRoleMapsHostAndGuestLabelsInChineseAndEnglish() {
         assertThat(NoteBlogTtsService.speakerRole("主持人")).isEqualTo("host");
         assertThat(NoteBlogTtsService.speakerRole("Host")).isEqualTo("host");

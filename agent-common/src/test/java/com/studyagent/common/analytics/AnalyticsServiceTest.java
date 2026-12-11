@@ -1,6 +1,7 @@
 package com.studyagent.common.analytics;
 
 import com.posthog.server.PostHogCaptureOptions;
+import com.posthog.server.PostHogFeatureFlagOptions;
 import com.posthog.server.PostHogInterface;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -9,10 +10,13 @@ import org.springframework.test.util.ReflectionTestUtils;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class AnalyticsServiceTest {
 
@@ -41,6 +45,25 @@ class AnalyticsServiceTest {
                 .containsEntry("event_version", "v2")
                 .containsEntry("environment", "staging")
                 .containsEntry("app_version", "v2");
+    }
+
+    @Test
+    void evaluateFlag_passes_distinct_id_before_flag_key() {
+        AnalyticsService analyticsService = new AnalyticsService();
+        PostHogInterface postHog = mock(PostHogInterface.class);
+        ReflectionTestUtils.setField(analyticsService, "enabled", true);
+        ReflectionTestUtils.setField(analyticsService, "postHog", postHog);
+        Map<String, Object> personProperties = Map.of(
+                "registered_at", "2026-12-11T04:25:29Z", "rollout_phase", "initial");
+        when(postHog.getFeatureFlag(eq("user_qa"), eq("qa-pro-trial"), any(PostHogFeatureFlagOptions.class)))
+                .thenReturn("test");
+
+        assertThat(analyticsService.evaluateFlag("qa-pro-trial", "user_qa", personProperties))
+                .isEqualTo("test");
+
+        var options = ArgumentCaptor.forClass(PostHogFeatureFlagOptions.class);
+        verify(postHog).getFeatureFlag(eq("user_qa"), eq("qa-pro-trial"), options.capture());
+        assertThat(options.getValue().getPersonProperties()).isEqualTo(personProperties);
     }
 
     @Test

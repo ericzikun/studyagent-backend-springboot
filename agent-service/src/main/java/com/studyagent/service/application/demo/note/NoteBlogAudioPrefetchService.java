@@ -130,7 +130,7 @@ public class NoteBlogAudioPrefetchService {
         }
         Runnable task = () -> {
             try {
-                prefetch(demoId, sourceHash, blogMd);
+                prefetch(demoId, sourceHash, blogMd, conversation.getClerkUserId());
             } finally {
                 inFlight.remove(key);
             }
@@ -165,13 +165,13 @@ public class NoteBlogAudioPrefetchService {
         }
     }
 
-    private void prefetch(long demoId, String sourceHash, String blogMd) {
+    private void prefetch(long demoId, String sourceHash, String blogMd, String userId) {
         try {
             if (!tts.isReady()) {
                 demoNoteService.markBlogAudioFailed(demoId, sourceHash, "tts unavailable");
                 return;
             }
-            NoteBlogTtsService.CachedPayload cached = tts.cache(demoId, blogMd);
+NoteBlogTtsService.CachedPayload cached = tts.cache(demoId, blogMd, userId);
             // 先上传整轨 full.wav 到 OSS；前端优先播 fullUrl，分段仅用于段落高亮/时长对齐，
             // 无需串行上传几十个分段 WAV 到 OSS（可省下十余秒 IO）。仅当整轨未上传成功时才兜底上传分段。
             String fullUrl = uploadFileToOss(demoId, sourceHash, cached.fullFileName());

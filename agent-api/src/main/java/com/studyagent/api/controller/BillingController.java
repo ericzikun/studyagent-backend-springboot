@@ -41,6 +41,10 @@ public class BillingController {
         data.put("regionalPricingEnabled", catalog.isRegionalPricingEnabled());
         data.put("stripePublishableKey", paymentConfig.getStripePublishableKey());
         data.put("plans", catalog.getPlans());
+        if (catalog.getExperimentKey() != null) {
+            data.put("experimentKey", catalog.getExperimentKey());
+            data.put("experimentVariant", catalog.getExperimentVariant());
+        }
         data.put("addons", catalog.getAddons());
         // null 表示通行证未启用（Stripe Price 未就绪），前端据此不展示售卖入口。
         data.put("studyPass", catalog.getStudyPass());

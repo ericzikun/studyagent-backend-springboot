@@ -105,7 +105,7 @@ public class NoteBlogAudioPrefetchService {
         }
         Runnable task = () -> {
             try {
-                prefetch(demoId, sourceHash, blogMd);
+                prefetch(demoId, sourceHash, blogMd, conversation.getClerkUserId());
             } finally {
                 inFlight.remove(key);
             }
@@ -139,13 +139,13 @@ public class NoteBlogAudioPrefetchService {
         }
     }
 
-    private void prefetch(long demoId, String sourceHash, String blogMd) {
+    private void prefetch(long demoId, String sourceHash, String blogMd, String userId) {
         try {
             if (!tts.isReady()) {
                 demoNoteService.markBlogAudioFailed(demoId, sourceHash, "tts unavailable");
                 return;
             }
-            NoteBlogTtsService.CachedPayload cached = tts.cache(demoId, blogMd);
+            NoteBlogTtsService.CachedPayload cached = tts.cache(demoId, blogMd, userId);
             List<Map<String, Object>> segments = new ArrayList<>(cached.segments().size());
             for (NoteBlogTtsService.CachedSegment segment : cached.segments()) {
                 String url = uploadToOss(demoId, sourceHash, segment);

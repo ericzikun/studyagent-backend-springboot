@@ -72,7 +72,7 @@ public class DemoNoteController {
                     com.studyagent.common.api.ApiCode.PARAM_ERROR.getCode(), "博客尚未生成");
         }
         try {
-            NoteBlogTtsService.Payload payload = blogTtsService.synthesize(id, blogMd);
+            NoteBlogTtsService.Payload payload = blogTtsService.synthesize(id, blogMd, clerkUserId);
             return Result.success(NoteBlogTtsVO.builder()
                     .segments(payload.segments().stream()
                             .map(segment -> NoteBlogTtsVO.Segment.builder()

@@ -56,6 +56,12 @@ public class NoteBlogTtsService {
 
     private final VideoTutorTtsService tts;
     private final NoteBlogAudioProperties props;
+    private com.studyagent.common.analytics.AnalyticsService analytics;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setAnalytics(com.studyagent.common.analytics.AnalyticsService analytics) {
+        this.analytics = analytics;
+    }
     private final String secret;
     /**
      * 所有预生成/按需请求共享的合成池：以前每次 cache() 新建 4 线程，
@@ -119,7 +125,11 @@ public class NoteBlogTtsService {
     }
 
     public Payload synthesize(long conversationId, String blogMd) {
-        CachedPayload cached = cache(conversationId, blogMd);
+        return synthesize(conversationId, blogMd, null);
+    }
+
+    public Payload synthesize(long conversationId, String blogMd, String userId) {
+        CachedPayload cached = cache(conversationId, blogMd, userId);
         List<Segment> segments = new ArrayList<>(cached.segments().size());
         for (CachedSegment segment : cached.segments()) {
             segments.add(new Segment(
@@ -139,6 +149,10 @@ public class NoteBlogTtsService {
      * <p>预生成任务在后台线程调用它，再把 WAV 上传 OSS。
      */
     public CachedPayload cache(long conversationId, String blogMd) {
+        return cache(conversationId, blogMd, null);
+    }
+
+    public CachedPayload cache(long conversationId, String blogMd, String userId) {
         if (!isReady()) {
             throw new TtsUnavailable("语音服务暂不可用，请稍后重试");
         }
@@ -215,6 +229,8 @@ public class NoteBlogTtsService {
             }
         }
         if (!missing.isEmpty()) {
+            var started = new java.util.concurrent.atomic.AtomicBoolean();
+            String audioVersion = sha256(String.join("|", fileNames));
             List<Future<Long>> futures = new ArrayList<>();
             try {
                 for (int index : missing) {
@@ -222,7 +238,18 @@ public class NoteBlogTtsService {
                     String chunk = chunkTexts.get(index);
                     String voice = chunkVoices.get(index);
                     futures.add(synthExecutor.submit(
-                            () -> synthesizeToFile(chunk, file, sampleRate, voice)));
+                            () -> {
+                                if (userId != null && analytics != null && started.compareAndSet(false, true)) {
+                                    analytics.capture(userId, "note:podcast:synthesis_started", Map.of(
+                                            "user_id", userId,
+                                            "note_conversation_id", conversationId,
+                                            "audio_version", audioVersion,
+                                            "subfeature", "podcast",
+                                            "occurred_at", Instant.now().toString(),
+                                            "$insert_id", "note-podcast:" + conversationId + ":" + audioVersion));
+                                }
+                                return synthesizeToFile(chunk, file, sampleRate, voice);
+                            }));
                 }
                 for (int i = 0; i < futures.size(); i += 1) {
                     durations[missing.get(i)] = futures.get(i).get();

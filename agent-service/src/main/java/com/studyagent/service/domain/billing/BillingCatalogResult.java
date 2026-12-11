@@ -8,6 +8,8 @@ import java.util.List;
 @Data
 @Builder
 public class BillingCatalogResult {
+    private String experimentKey;
+    private String experimentVariant;
     private boolean regionalPricingEnabled;
     private List<BillingPlan> plans;
     private List<BillingAddon> addons;

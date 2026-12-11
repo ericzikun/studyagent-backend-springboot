@@ -5,6 +5,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import com.posthog.server.PostHog;
 import com.posthog.server.PostHogCaptureOptions;
+import com.posthog.server.PostHogFeatureFlagOptions;
 import com.posthog.server.PostHogConfig;
 import com.posthog.server.PostHogInterface;
 
@@ -110,6 +111,15 @@ public class AnalyticsService {
         } catch (Exception e) {
             log.error("[Analytics] 发送事件失败: {} - {}", event, e.getMessage());
         }
+    }
+
+    public Object evaluateFlag(String flagKey, String distinctId, Map<String, Object> personProperties) {
+        if (!enabled || postHog == null) {
+            return null;
+        }
+        return postHog.getFeatureFlag(distinctId, flagKey, PostHogFeatureFlagOptions.builder()
+                .personProperties(personProperties)
+                .build());
     }
 
     /**

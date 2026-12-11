@@ -50,6 +50,7 @@ public class UserRepositoryImpl implements UserRepository {
             );
             if (existingEntity != null) {
                 entity.setId(existingEntity.getId());
+                entity.setCreatedAt(existingEntity.getCreatedAt());
                 entity.setUpdatedAt(LocalDateTime.now());
                 userMapper.updateById(entity);
             }

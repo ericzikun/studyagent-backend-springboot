@@ -85,6 +85,16 @@ public class VideoTutorTtsService {
         return props.getSampleRate();
     }
 
+    /** 同时合成的流上限；调用方应据此配置自己的工作池，避免排队超过槽位。 */
+    public int maxConcurrency() {
+        return Math.max(1, props.getMaxConcurrency());
+    }
+
+    /** 当前剩余可用槽位；用于监控和排队判断。 */
+    public int availableSlots() {
+        return slots.availablePermits();
+    }
+
     /**
      * 打开一条流。只有拿到第一块音频才返回；任何失败抛 {@link TtsUnavailableException}。
      * 调用方负责在响应结束时 {@link Stream#close()}。

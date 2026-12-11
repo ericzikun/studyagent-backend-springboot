@@ -1,18 +1,23 @@
 package com.studyagent.service.application.demo.note;
 
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
-import java.nio.file.Files;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.HexFormat;
-import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+
 import com.studyagent.common.analytics.AnalyticsService;
 import com.studyagent.service.application.verla.tts.VideoTutorTtsService;
-import org.junit.jupiter.api.io.TempDir;
+
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -33,7 +38,8 @@ class NoteBlogTtsServiceTest {
         var properties = new NoteBlogAudioProperties();
         properties.setDir(folder.toString());
         properties.setSecret("test");
-        var service = new NoteBlogTtsService(tts, properties);
+        properties.setSegmentMaxAttempts(1);
+        var service = new NoteBlogTtsService(tts, properties, new SimpleMeterRegistry());
         service.setAnalytics(analytics);
         try {
             assertThatThrownBy(() -> service.cache(3L, "Test paragraph.", "user_test"))
@@ -82,6 +88,49 @@ class NoteBlogTtsServiceTest {
         assertThat(turns.get(1).text()).isEqualTo("今天我们聊注意力。");
         assertThat(turns.get(2).speaker()).isEqualTo("讲解人");
         assertThat(turns.get(3).paragraphIndex()).isEqualTo(3);
+    }
+
+    @Test
+    void resolveSynthConcurrencyNeverExceedsTtsGatewaySlots() {
+        // Podcast speed-up set synthConcurrency=8 but CosyVoice still has 4 slots;
+        // the extra 4 threads only waited in tryAcquire and failed with "tts busy".
+        assertThat(NoteBlogTtsService.resolveSynthConcurrency(8, 4)).isEqualTo(4);
+        assertThat(NoteBlogTtsService.resolveSynthConcurrency(4, 8)).isEqualTo(4);
+        assertThat(NoteBlogTtsService.resolveSynthConcurrency(8, 8)).isEqualTo(8);
+        assertThat(NoteBlogTtsService.resolveSynthConcurrency(0, 0)).isEqualTo(1);
+    }
+
+    @Test
+    void awaitTimesOutWithoutCancellingTheBackgroundFlow() {
+        CompletableFuture<NoteBlogTtsService.CachedPayload> pending = new CompletableFuture<>();
+        assertThatThrownBy(() -> NoteBlogTtsService.await(pending, 1))
+                .isInstanceOf(NoteBlogTtsService.TtsUnavailable.class)
+                .hasMessageContaining("正在进行");
+        // 超时只让 HTTP 请求快速返回；后台合成不能被取消，后续请求还要复用结果。
+        assertThat(pending.isDone()).isFalse();
+    }
+
+    @Test
+    void isValidWavFileRejectsMissingPartialAndNonWavFiles(@TempDir Path dir) throws IOException {
+        assertThat(NoteBlogTtsService.isValidWavFile(dir.resolve("missing.wav"))).isFalse();
+
+        Path tiny = Files.write(dir.resolve("tiny.wav"), new byte[10]);
+        assertThat(NoteBlogTtsService.isValidWavFile(tiny)).isFalse();
+
+        Path noHeader = Files.write(dir.resolve("no-header.wav"), new byte[64]);
+        assertThat(NoteBlogTtsService.isValidWavFile(noHeader)).isFalse();
+
+        byte[] wav = new byte[64];
+        wav[0] = 'R';
+        wav[1] = 'I';
+        wav[2] = 'F';
+        wav[3] = 'F';
+        wav[8] = 'W';
+        wav[9] = 'A';
+        wav[10] = 'V';
+        wav[11] = 'E';
+        Path valid = Files.write(dir.resolve("valid.wav"), wav);
+        assertThat(NoteBlogTtsService.isValidWavFile(valid)).isTrue();
     }
 
     @Test

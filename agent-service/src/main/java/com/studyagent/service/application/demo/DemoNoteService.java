@@ -271,7 +271,7 @@ public class DemoNoteService {
             c.setTitle(truncate(filename == null || filename.isBlank() ? DRAFT_TITLE : filename.trim(),
                     TITLE_MAX_LENGTH));
         } else if (SOURCE_TYPE_YOUTUBE.equals(normalizedType)) {
-            String url = text.trim();
+            String url = normalizeYoutubeUrl(text);
             ensureTextFitsCommandPayload(url, "YouTube 链接");
             c.setSourceType(SOURCE_TYPE_YOUTUBE);
             c.setAttachmentObjectId(null);
@@ -642,6 +642,11 @@ public class DemoNoteService {
             out.add(lines[i]);
         }
         out.add(sectionBody(lines[start], proposed));
+        // 新章节与下一个标题之间必须留空行：前端 TipTap 的 ordered-list tokenizer
+        // 会把紧跟在列表项后的 `## 标题` 吞进列表项，渲染成普通文本。
+        if (end < lines.length) {
+            out.add("");
+        }
         for (int i = end; i < lines.length; i += 1) {
             out.add(lines[i]);
         }
@@ -910,6 +915,49 @@ public class DemoNoteService {
         return c;
     }
 
+    /** 轻量代理 YouTube 免费 oEmbed，返回视频标题/作者/缩略图供前端表单即时预览。 */
+    public Map<String, Object> fetchYoutubePreview(String rawUrl) {
+        requireYoutubeUrl(rawUrl);
+        String normalized = normalizeYoutubeUrl(rawUrl);
+        java.util.regex.Matcher matcher = YOUTUBE_URL_PATTERN.matcher(normalized);
+        String videoId = matcher.matches() ? matcher.group(1) : "";
+        String watchUrl = "https://www.youtube.com/watch?v=" + videoId;
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("videoId", videoId);
+        result.put("url", watchUrl);
+        result.put("thumbnailUrl", "https://i.ytimg.com/vi/" + videoId + "/hqdefault.jpg");
+        try {
+            String encoded = java.net.URLEncoder.encode(watchUrl, StandardCharsets.UTF_8);
+            java.net.http.HttpClient client = java.net.http.HttpClient.newBuilder()
+                    .connectTimeout(java.time.Duration.ofSeconds(5))
+                    .build();
+            java.net.http.HttpRequest req = java.net.http.HttpRequest.newBuilder()
+                    .uri(java.net.URI.create("https://www.youtube.com/oembed?format=json&url=" + encoded))
+                    .timeout(java.time.Duration.ofSeconds(6))
+                    .GET()
+                    .build();
+            java.net.http.HttpResponse<String> resp = client.send(
+                    req, java.net.http.HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (resp.statusCode() >= 200 && resp.statusCode() < 300 && resp.body() != null && !resp.body().isBlank()) {
+                Map<String, Object> body = readJson(resp.body());
+                if (body != null) {
+                    if (body.get("title") != null) {
+                        result.put("title", String.valueOf(body.get("title")).trim());
+                    }
+                    if (body.get("author_name") != null) {
+                        result.put("authorName", String.valueOf(body.get("author_name")).trim());
+                    }
+                    if (body.get("thumbnail_url") != null) {
+                        result.put("thumbnailUrl", String.valueOf(body.get("thumbnail_url")).trim());
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            log.info("[Notes] YouTube oEmbed preview fallback videoId={}: {}", videoId, ex.getMessage());
+        }
+        return result;
+    }
+
     /** 只读：事件处理器按主线 id 反查笔记会话（知识图状态/退款判断用）。 */
     public NoteConversation findByVerlaConversationId(Long verlaConversationId) {
         return repo.findByVerlaConversationId(verlaConversationId).orElse(null);
@@ -1122,11 +1170,26 @@ public class DemoNoteService {
         }
     }
 
+    private static String normalizeYoutubeUrl(String text) {
+        if (text == null) {
+            return "";
+        }
+        String trimmed = text.trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        if (!trimmed.regionMatches(true, 0, "http://", 0, 7)
+                && !trimmed.regionMatches(true, 0, "https://", 0, 8)) {
+            return "https://" + trimmed;
+        }
+        return trimmed;
+    }
+
     private static void requireYoutubeUrl(String text) {
         if (text == null || text.isBlank()) {
             throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "必须提供 YouTube 链接");
         }
-        if (!YOUTUBE_URL_PATTERN.matcher(text.trim()).matches()) {
+        if (!YOUTUBE_URL_PATTERN.matcher(normalizeYoutubeUrl(text)).matches()) {
             throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "YouTube 链接无效");
         }
     }

@@ -95,7 +95,7 @@ public class DemoNoteController {
 
     /** 签名音频流：audio 标签无法带 Clerk 头，鉴权由 exp + HMAC 签名承担。 */
     @GetMapping("/blog-audio/{conversationId}/{fileName}")
-    public ResponseEntity<byte[]> blogAudio(
+    public ResponseEntity<org.springframework.core.io.Resource> blogAudio(
             @PathVariable Long conversationId,
             @PathVariable String fileName,
             @RequestParam(required = false) Long exp,
@@ -109,34 +109,78 @@ public class DemoNoteController {
             return ResponseEntity.notFound().build();
         }
         try {
-            byte[] data = Files.readAllBytes(file);
-            // 单轨 WAV 有几 MB：支持 Range，浏览器拖动进度时不用整文件重下
-            if (range != null && range.startsWith("bytes=")) {
+            long total = Files.size(file);
+            if (total <= 0) {
+                return ResponseEntity.notFound().build();
+            }
+            boolean isRange = range != null && range.startsWith("bytes=");
+            long start = 0;
+            long end = total - 1;
+            if (isRange) {
                 String[] parts = range.substring("bytes=".length()).split("-", 2);
-                int total = data.length;
-                int start = parts.length > 0 && !parts[0].isBlank()
-                        ? Integer.parseInt(parts[0].trim()) : 0;
-                int end = parts.length > 1 && !parts[1].isBlank()
-                        ? Integer.parseInt(parts[1].trim()) : total - 1;
+                if (parts.length > 0 && !parts[0].isBlank()) {
+                    start = Long.parseLong(parts[0].trim());
+                }
+                if (parts.length > 1 && !parts[1].isBlank()) {
+                    end = Long.parseLong(parts[1].trim());
+                }
                 start = Math.max(0, Math.min(start, total - 1));
                 end = Math.max(start, Math.min(end, total - 1));
-                int length = end - start + 1;
-                byte[] slice = java.util.Arrays.copyOfRange(data, start, end + 1);
-                return ResponseEntity.status(206)
-                        .header(HttpHeaders.ACCEPT_RANGES, "bytes")
-                        .header(HttpHeaders.CONTENT_RANGE,
-                                "bytes " + start + "-" + end + "/" + total)
-                        .header(HttpHeaders.CACHE_CONTROL, "private, max-age=3600")
-                        .contentType(MediaType.parseMediaType("audio/wav"))
-                        .contentLength(length)
-                        .body(slice);
             }
-            return ResponseEntity.ok()
+            long length = end - start + 1;
+            java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(
+                    file, java.nio.file.StandardOpenOption.READ);
+            channel.position(start);
+            java.io.InputStream rawStream = java.nio.channels.Channels.newInputStream(channel);
+            java.io.InputStream bounded = new java.io.FilterInputStream(rawStream) {
+                private long remaining = length;
+
+                @Override
+                public int read() throws java.io.IOException {
+                    if (remaining <= 0) {
+                        return -1;
+                    }
+                    int b = super.read();
+                    if (b >= 0) {
+                        remaining--;
+                    }
+                    return b;
+                }
+
+                @Override
+                public int read(byte[] b, int off, int len) throws java.io.IOException {
+                    if (remaining <= 0) {
+                        return -1;
+                    }
+                    int toRead = (int) Math.min(len, remaining);
+                    int n = super.read(b, off, toRead);
+                    if (n > 0) {
+                        remaining -= n;
+                    }
+                    return n;
+                }
+
+                @Override
+                public void close() throws java.io.IOException {
+                    try {
+                        super.close();
+                    } finally {
+                        channel.close();
+                    }
+                }
+            };
+            org.springframework.core.io.InputStreamResource resource =
+                    new org.springframework.core.io.InputStreamResource(bounded);
+            ResponseEntity.BodyBuilder builder = isRange
+                    ? ResponseEntity.status(206)
+                            .header(HttpHeaders.CONTENT_RANGE, "bytes " + start + "-" + end + "/" + total)
+                    : ResponseEntity.ok();
+            return builder
                     .header(HttpHeaders.ACCEPT_RANGES, "bytes")
                     .header(HttpHeaders.CACHE_CONTROL, "private, max-age=3600")
                     .contentType(MediaType.parseMediaType("audio/wav"))
-                    .contentLength(data.length)
-                    .body(data);
+                    .contentLength(length)
+                    .body(resource);
         } catch (java.io.IOException e) {
             return ResponseEntity.internalServerError().build();
         }
@@ -312,8 +356,27 @@ public class DemoNoteController {
                 ? null : String.valueOf(body.get("feature"));
         String requestId = body == null || body.get("requestId") == null
                 ? null : String.valueOf(body.get("requestId"));
+        boolean force = body != null && Boolean.TRUE.equals(body.get("force"));
+        Map<String, Object> podcastOptions = null;
+        if (body != null && body.get("podcastOptions") instanceof Map<?, ?> rawOpts) {
+            podcastOptions = new java.util.LinkedHashMap<>();
+            for (Map.Entry<?, ?> entry : rawOpts.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    podcastOptions.put(String.valueOf(entry.getKey()), entry.getValue());
+                }
+            }
+        }
         return Result.success(NoteGenerateResponseVO.from(
-                commandDispatcher.dispatchExtraGeneration(conv, feature, requestId)));
+                commandDispatcher.dispatchExtraGeneration(conv, feature, requestId, podcastOptions, force)));
+    }
+
+    /** 预览 YouTube 视频元信息（标题/作者/缩略图），供上传表单即时校验与展示。 */
+    @GetMapping("/youtube/preview")
+    public Result<Map<String, Object>> previewYoutube(
+            @RequestAttribute("clerkUserId") String clerkUserId,
+            @RequestParam("url") String url) {
+        noteAccessService.assertCanUseNotes(clerkUserId);
+        return Result.success(service.fetchYoutubePreview(url));
     }
 
     /**
@@ -353,6 +416,8 @@ public class DemoNoteController {
                 .referencedNotes(service.resolveReferencedNotes(clerkUserId, id, req.getReferencedNoteIds()))
                 .webSearch(Boolean.TRUE.equals(req.getWebSearch()))
                 .features(req.getFeatures())
+                .podcastOptions(req.getPodcastOptions())
+                .quizOptions(req.getQuizOptions())
                 .build();
 
         return Result.success(NoteGenerateResponseVO.from(

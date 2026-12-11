@@ -1,6 +1,9 @@
 package com.studyagent.service.application.demo.note;
 
 import com.studyagent.service.application.verla.tts.VideoTutorTtsService;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -9,12 +12,15 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -26,9 +32,17 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -62,17 +76,39 @@ public class NoteBlogTtsService {
      * 两个预生成任务叠加就是 8 路 CosyVoice 并发，且多副本还会翻倍。
      */
     private final ThreadPoolExecutor synthExecutor;
+    /**
+     * cache 编排线程：同一篇播客的分段提交/等待从调用线程（尤其是 on-demand HTTP 线程）
+     * 挪到这里，HTTP 线程只做有界等待，不被几分钟的合成拖住。
+     */
+    private final ThreadPoolExecutor cacheExecutor;
+    /** 同一会话 + 同一文稿只允许一个合成流程；预取/按需共享同一个结果。 */
+    private final ConcurrentHashMap<String, CompletableFuture<CachedPayload>> cacheInFlight =
+            new ConcurrentHashMap<>();
+    /** 生效的合成并发；窗口大小按它计算。 */
+    private final int synthConcurrency;
+    private final MeterRegistry meterRegistry;
+    private final Counter segmentRetries;
+    private final Counter segmentFailures;
+    private final Counter synthRejected;
+    private final Counter cacheRejected;
 
-    public NoteBlogTtsService(VideoTutorTtsService tts, NoteBlogAudioProperties props) {
+    public NoteBlogTtsService(VideoTutorTtsService tts, NoteBlogAudioProperties props,
+                              MeterRegistry meterRegistry) {
         this.tts = tts;
         this.props = props;
+        this.meterRegistry = meterRegistry;
         this.secret = props.getSecret() == null || props.getSecret().isBlank()
                 ? UUID.randomUUID().toString().replace("-", "")
                 : props.getSecret().trim();
         if (props.isEnabled() && (props.getSecret() == null || props.getSecret().isBlank())) {
             log.warn("[note/blog-tts] secret is empty; using an ephemeral one (URLs invalid after restart)");
         }
-        int concurrency = Math.max(1, props.getSynthConcurrency());
+        int configuredConcurrency = Math.max(1, props.getSynthConcurrency());
+        int ttsConcurrency = tts.maxConcurrency();
+        // 线程数超过 CosyVoice 槽位只会让多出来的任务在 tryAcquire 里空等；
+        // 长段合成的耗时常超过槽位等待上限，最终会误报 "tts busy" 并取消整篇播客。
+        int concurrency = resolveSynthConcurrency(configuredConcurrency, ttsConcurrency);
+        this.synthConcurrency = concurrency;
         int queueCapacity = Math.max(1, props.getSynthQueueCapacity());
         this.synthExecutor = new ThreadPoolExecutor(
                 concurrency, concurrency, 60L, TimeUnit.SECONDS,
@@ -83,17 +119,85 @@ public class NoteBlogTtsService {
                     return thread;
                 },
                 new ThreadPoolExecutor.AbortPolicy());
-        log.info("[note/blog-tts] synth executor concurrency={} queueCapacity={}",
-                concurrency, queueCapacity);
+        log.info("[note/blog-tts] synth executor concurrency={} (configured={} ttsGateway={}) "
+                        + "queueCapacity={}",
+                concurrency, configuredConcurrency, ttsConcurrency, queueCapacity);
+
+        int cacheWorkers = Math.max(1, Math.max(props.getCacheWorkerCount(), props.getWorkerCount()));
+        int cacheQueueCapacity = Math.max(1, props.getCacheQueueCapacity());
+        this.cacheExecutor = new ThreadPoolExecutor(
+                cacheWorkers, cacheWorkers, 60L, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(cacheQueueCapacity),
+                runnable -> {
+                    Thread thread = new Thread(runnable, "note-blog-cache");
+                    thread.setDaemon(true);
+                    return thread;
+                },
+                new ThreadPoolExecutor.AbortPolicy());
+        log.info("[note/blog-tts] cache executor workers={} queueCapacity={} onDemandWait={}s",
+                cacheWorkers, cacheQueueCapacity, Math.max(1, props.getOnDemandWaitSeconds()));
+
+        this.segmentRetries = Counter.builder("verla.note.blog.tts.segment.retries")
+                .description("单段合成进入重试的次数")
+                .register(meterRegistry);
+        this.segmentFailures = Counter.builder("verla.note.blog.tts.segment.failures")
+                .description("单段合成最终失败的次数")
+                .register(meterRegistry);
+        this.synthRejected = Counter.builder("verla.note.blog.tts.synth.rejected")
+                .description("合成队列拒绝 submit 的次数")
+                .register(meterRegistry);
+        this.cacheRejected = Counter.builder("verla.note.blog.tts.cache.rejected")
+                .description("cache 编排队列拒绝新流程的次数")
+                .register(meterRegistry);
+        Gauge.builder("verla.note.blog.tts.synth.active", synthExecutor,
+                        executor -> executor.getActiveCount())
+                .description("合成线程池正在执行的任务数")
+                .register(meterRegistry);
+        Gauge.builder("verla.note.blog.tts.synth.queue.size", synthExecutor,
+                        executor -> executor.getQueue().size())
+                .description("合成线程池排队任务数")
+                .register(meterRegistry);
+        Gauge.builder("verla.note.blog.tts.synth.queue.remaining", synthExecutor,
+                        executor -> executor.getQueue().remainingCapacity())
+                .description("合成线程池剩余排队容量")
+                .register(meterRegistry);
+        Gauge.builder("verla.note.blog.tts.cache.active", cacheExecutor,
+                        executor -> executor.getActiveCount())
+                .description("cache 编排线程正在执行的任务数")
+                .register(meterRegistry);
+        Gauge.builder("verla.note.blog.tts.cache.queue.size", cacheExecutor,
+                        executor -> executor.getQueue().size())
+                .description("cache 编排队列长度")
+                .register(meterRegistry);
+        Gauge.builder("verla.note.blog.tts.cache.inflight", cacheInFlight,
+                        map -> map.size())
+                .description("进行中的播客合成流程数")
+                .register(meterRegistry);
+        Gauge.builder("verla.note.blog.tts.slots.available", tts,
+                        VideoTutorTtsService::availableSlots)
+                .description("CosyVoice 剩余并发槽位")
+                .register(meterRegistry);
+    }
+
+    /** 合成线程不能超过 TTS 网关槽位；多出来的线程只会排队并触发 tts busy。 */
+    static int resolveSynthConcurrency(int configured, int ttsGatewayConcurrency) {
+        return Math.max(1, Math.min(configured, ttsGatewayConcurrency));
     }
 
     @PreDestroy
     public void shutdown() {
         synthExecutor.shutdownNow();
+        cacheExecutor.shutdownNow();
     }
 
     public boolean isReady() {
         return props.isEnabled() && tts.isReady();
+    }
+
+    /** 该会话是否有合成流程在跑；本地清理必须避开正在读写的目录。 */
+    public boolean isConversationInFlight(long conversationId) {
+        String prefix = conversationId + ":";
+        return cacheInFlight.keySet().stream().anyMatch(key -> key.startsWith(prefix));
     }
 
     public record Segment(int index, int paragraphIndex, String text, String url, long durationMs,
@@ -119,7 +223,10 @@ public class NoteBlogTtsService {
     }
 
     public Payload synthesize(long conversationId, String blogMd) {
-        CachedPayload cached = cache(conversationId, blogMd);
+        // 按需接口只做有界等待：合成流程在 cacheExecutor 里继续，HTTP 线程不被拖几分钟。
+        CachedPayload cached = await(
+                cacheFlow(conversationId, blogMd),
+                Math.max(1, props.getOnDemandWaitSeconds()));
         List<Segment> segments = new ArrayList<>(cached.segments().size());
         for (CachedSegment segment : cached.segments()) {
             segments.add(new Segment(
@@ -139,6 +246,71 @@ public class NoteBlogTtsService {
      * <p>预生成任务在后台线程调用它，再把 WAV 上传 OSS。
      */
     public CachedPayload cache(long conversationId, String blogMd) {
+        return await(cacheFlow(conversationId, blogMd), 0);
+    }
+
+    /**
+     * 会话 + 文稿级的 single-flight：预取和按需同时请求同一篇播客时只跑一份合成，
+     * 避免重复占用 TTS 槽位，也避免两个线程同时写同一批 WAV。
+     */
+    private CompletableFuture<CachedPayload> cacheFlow(long conversationId, String blogMd) {
+        String key = conversationId + ":" + sha256(blogMd);
+        CompletableFuture<CachedPayload> existing = cacheInFlight.get(key);
+        if (existing != null) {
+            return existing;
+        }
+
+        CompletableFuture<CachedPayload> created = new CompletableFuture<>();
+        existing = cacheInFlight.putIfAbsent(key, created);
+        if (existing != null) {
+            return existing;
+        }
+
+        try {
+            cacheExecutor.execute(() -> {
+                try {
+                    created.complete(cacheInternal(conversationId, blogMd));
+                } catch (Throwable error) {
+                    created.completeExceptionally(error);
+                } finally {
+                    cacheInFlight.remove(key, created);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            cacheRejected.increment();
+            cacheInFlight.remove(key, created);
+            created.completeExceptionally(new TtsUnavailable("语音合成队列繁忙，请稍后重试"));
+        }
+        return created;
+    }
+
+    static CachedPayload await(CompletableFuture<CachedPayload> future,
+                               long timeoutSeconds) {
+        try {
+            return timeoutSeconds > 0
+                    ? future.get(timeoutSeconds, TimeUnit.SECONDS)
+                    : future.join();
+        } catch (TimeoutException e) {
+            // 合成过程仍在后台继续；下轮请求会命中同一 future 或已完成的分段缓存。
+            throw new TtsUnavailable("语音合成正在进行，请稍后重试");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new TtsUnavailable("语音合成被中断");
+        } catch (CancellationException e) {
+            throw new TtsUnavailable("语音合成已取消，请稍后重试");
+        } catch (ExecutionException | CompletionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof TtsUnavailable) {
+                throw (TtsUnavailable) cause;
+            }
+            if (cause instanceof RuntimeException) {
+                throw (RuntimeException) cause;
+            }
+            throw new TtsUnavailable("语音合成暂不可用，请稍后重试");
+        }
+    }
+
+    private CachedPayload cacheInternal(long conversationId, String blogMd) {
         if (!isReady()) {
             throw new TtsUnavailable("语音服务暂不可用，请稍后重试");
         }
@@ -208,32 +380,15 @@ public class NoteBlogTtsService {
         List<Integer> missing = new ArrayList<>();
         for (int i = 0; i < chunkTexts.size(); i += 1) {
             Path file = dir.resolve(fileNames.get(i));
-            if (Files.isRegularFile(file) && Files.isReadable(file)) {
+            if (isValidWavFile(file)) {
                 durations[i] = readDurationMs(file, sampleRate);
             } else {
                 missing.add(i);
             }
         }
         if (!missing.isEmpty()) {
-            List<Future<Long>> futures = new ArrayList<>();
-            try {
-                for (int index : missing) {
-                    Path file = dir.resolve(fileNames.get(index));
-                    String chunk = chunkTexts.get(index);
-                    String voice = chunkVoices.get(index);
-                    futures.add(synthExecutor.submit(
-                            () -> synthesizeToFile(chunk, file, sampleRate, voice)));
-                }
-                for (int i = 0; i < futures.size(); i += 1) {
-                    durations[missing.get(i)] = futures.get(i).get();
-                }
-            } catch (Exception e) {
-                for (Future<Long> future : futures) {
-                    future.cancel(true);
-                }
-                log.warn("[note/blog-tts] synth failed convId={}: {}", conversationId, e.getMessage());
-                throw new TtsUnavailable("语音合成暂不可用，请稍后重试");
-            }
+            synthesizeMissing(dir, fileNames, chunkTexts, chunkVoices, missing, durations,
+                    sampleRate, conversationId);
         }
 
         List<CachedSegment> segments = new ArrayList<>();
@@ -258,6 +413,120 @@ public class NoteBlogTtsService {
         return new CachedPayload(segments, full.durationMs(), voiceLabel, full.fileName());
     }
 
+    /**
+     * 按窗口提交分段：一篇播客不要一次性把所有段塞进 synth 队列。
+     * 单段失败时先等本窗口已提交的任务结束（成功分段已落盘），再整体失败，
+     * 重试时可以直接复用这些缓存，而不是全部取消重来。
+     */
+    private void synthesizeMissing(Path dir, List<String> fileNames, List<String> chunkTexts,
+                                   List<String> chunkVoices, List<Integer> missing,
+                                   long[] durations, int sampleRate, long conversationId) {
+        int windowSize = Math.max(1,
+                synthConcurrency * Math.max(1, props.getSubmitWindowMultiplier()));
+        for (int start = 0; start < missing.size(); start += windowSize) {
+            int end = Math.min(missing.size(), start + windowSize);
+            List<Future<Long>> futures = new ArrayList<>(end - start);
+            List<Integer> indexes = new ArrayList<>(end - start);
+            TtsUnavailable failure = null;
+            try {
+                for (int position = start; position < end; position += 1) {
+                    int index = missing.get(position);
+                    Path file = dir.resolve(fileNames.get(index));
+                    String chunk = chunkTexts.get(index);
+                    String voice = chunkVoices.get(index);
+                    futures.add(submitSegment(
+                            () -> synthesizeWithRetry(chunk, file, sampleRate, voice)));
+                    indexes.add(index);
+                }
+            } catch (TtsUnavailable e) {
+                failure = e;
+            }
+
+            for (int position = 0; position < futures.size(); position += 1) {
+                try {
+                    durations[indexes.get(position)] = futures.get(position).get();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new TtsUnavailable("语音合成被中断");
+                } catch (ExecutionException e) {
+                    Throwable cause = e.getCause();
+                    TtsUnavailable segmentFailure = cause instanceof TtsUnavailable
+                            ? (TtsUnavailable) cause
+                            : new TtsUnavailable("语音合成失败，请稍后重试");
+                    if (failure == null) {
+                        failure = segmentFailure;
+                    }
+                    log.warn("[note/blog-tts] segment failed convId={} index={}: {}",
+                            conversationId, indexes.get(position), segmentFailure.getMessage());
+                }
+            }
+
+            if (failure != null) {
+                log.warn("[note/blog-tts] synth stopped convId={} window={}-{}: {}",
+                        conversationId, start, end - 1, failure.getMessage());
+                throw failure;
+            }
+        }
+    }
+
+    /** 队列满时短暂退避再 submit；连续失败才把整篇播客判为繁忙。 */
+    private Future<Long> submitSegment(Callable<Long> task) {
+        int attempts = Math.max(1, props.getSubmitMaxAttempts());
+        long backoff = Math.max(0L, props.getSubmitRetryBackoffMs());
+        for (int attempt = 1; ; attempt += 1) {
+            try {
+                return synthExecutor.submit(task);
+            } catch (RejectedExecutionException e) {
+                synthRejected.increment();
+                if (attempt >= attempts) {
+                    throw new TtsUnavailable("语音合成队列繁忙，请稍后重试");
+                }
+                sleepOrInterrupt(backoff * attempt);
+            }
+        }
+    }
+
+    /** 单段合成按配置重试；文件写失败等不可重试错误直接抛出。 */
+    private long synthesizeWithRetry(String text, Path file, int sampleRate, String voice) {
+        int attempts = Math.max(1, props.getSegmentMaxAttempts());
+        long backoff = Math.max(0L, props.getSegmentRetryBackoffMs());
+        TtsUnavailable last = null;
+        for (int attempt = 1; attempt <= attempts; attempt += 1) {
+            try {
+                return synthesizeToFile(text, file, sampleRate, voice);
+            } catch (TtsUnavailable e) {
+                last = e;
+                if (!isRetryableSegmentFailure(e) || attempt >= attempts) {
+                    break;
+                }
+                segmentRetries.increment();
+                log.warn("[note/blog-tts] segment retry {}/{}: {}",
+                        attempt + 1, attempts, e.getMessage());
+                sleepOrInterrupt(backoff * attempt);
+            }
+        }
+        segmentFailures.increment();
+        throw last == null ? new TtsUnavailable("语音合成失败，请稍后重试") : last;
+    }
+
+    private static boolean isRetryableSegmentFailure(TtsUnavailable error) {
+        String message = error.getMessage() == null ? "" : error.getMessage();
+        // 本地缓存目录/文件写入失败重试通常无意义；TTS 传输、空音频、tts busy 可重试。
+        return !message.contains("缓存写入失败");
+    }
+
+    private static void sleepOrInterrupt(long millis) {
+        if (millis <= 0) {
+            return;
+        }
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new TtsUnavailable("语音合成被中断");
+        }
+    }
+
     private record FullAudio(String fileName, long durationMs) {
     }
 
@@ -271,24 +540,66 @@ public class NoteBlogTtsService {
         String fileName = sha256("full|" + String.join("|", fileNames)
                 + "|" + sampleRate) + ".wav";
         Path full = dir.resolve(fileName);
-        if (Files.isRegularFile(full) && Files.isReadable(full)) {
+        if (isValidWavFile(full)) {
             return new FullAudio(fileName, readDurationMs(full, sampleRate));
         }
 
-        ByteArrayOutputStream pcm = new ByteArrayOutputStream();
-        for (String name : fileNames) {
-            byte[] data = extractPcm(Files.readAllBytes(dir.resolve(name)));
-            fadeEdges(data, sampleRate);
-            pcm.write(data);
+        // 流式写入唯一临时文件并回写 WAV 头，避免把整轨几十 MB PCM 同时驻留堆内存；
+        // 唯一文件名 + 原子替换同时避免并发 cache 流程互相覆盖同一个 .tmp。
+        Path tmp = Files.createTempFile(dir, fileName + ".", ".tmp");
+        long totalPcmBytes = 0;
+        try {
+            try (java.nio.channels.FileChannel out = java.nio.channels.FileChannel.open(
+                    tmp,
+                    java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+                    java.nio.file.StandardOpenOption.WRITE)) {
+                out.write(ByteBuffer.wrap(new byte[44]));
+                for (String name : fileNames) {
+                    byte[] data = extractPcm(Files.readAllBytes(dir.resolve(name)));
+                    fadeEdges(data, sampleRate);
+                    ByteBuffer buf = ByteBuffer.wrap(data);
+                    while (buf.hasRemaining()) {
+                        out.write(buf);
+                    }
+                    totalPcmBytes += data.length;
+                }
+                if (totalPcmBytes == 0) {
+                    throw new IOException("empty concatenated audio");
+                }
+                out.position(0);
+                out.write(ByteBuffer.wrap(wavHeader((int) totalPcmBytes, sampleRate)));
+            }
+            moveAtomic(tmp, full);
+        } catch (IOException e) {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+                // 临时文件清理失败不影响主错误
+            }
+            throw e;
         }
-        byte[] all = pcm.toByteArray();
-        if (all.length == 0) {
-            throw new IOException("empty concatenated audio");
-        }
-        Files.write(full, wav(all, sampleRate));
-        log.info("[note/blog-tts] full track built file={} durationMs={}",
-                fileName, durationMs(all.length, sampleRate));
-        return new FullAudio(fileName, durationMs(all.length, sampleRate));
+        long durMs = durationMs((int) totalPcmBytes, sampleRate);
+        log.info("[note/blog-tts] full track built file={} durationMs={}", fileName, durMs);
+        return new FullAudio(fileName, durMs);
+    }
+
+    private static byte[] wavHeader(int pcmLength, int sampleRate) {
+        int byteRate = sampleRate * 2;
+        ByteBuffer buf = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
+        buf.put("RIFF".getBytes(StandardCharsets.US_ASCII));
+        buf.putInt(36 + pcmLength);
+        buf.put("WAVEfmt ".getBytes(StandardCharsets.US_ASCII));
+        buf.putInt(16);
+        buf.putShort((short) 1);
+        buf.putShort((short) 1);
+        buf.putInt(sampleRate);
+        buf.putInt(byteRate);
+        buf.putShort((short) 2);
+        buf.putShort((short) 16);
+        buf.put("data".getBytes(StandardCharsets.US_ASCII));
+        buf.putInt(pcmLength);
+        return buf.array();
     }
 
     private static byte[] extractPcm(byte[] wavBytes) throws IOException {
@@ -387,13 +698,56 @@ public class NoteBlogTtsService {
         if (raw.length == 0) {
             throw new TtsUnavailable("语音合成返回空音频");
         }
+        Path tmp = null;
         try {
-            Files.write(file, wav(raw, sampleRate));
-            Files.writeString(file.resolveSibling(file.getFileName() + ".txt"), text);
+            // 先写唯一临时文件再原子替换：并发/中断都不会留下半截 WAV 被当成缓存。
+            tmp = Files.createTempFile(file.getParent(), file.getFileName() + ".", ".tmp");
+            Files.write(tmp, wav(raw, sampleRate));
+            moveAtomic(tmp, file);
+            tmp = null;
+            try {
+                Files.writeString(file.resolveSibling(file.getFileName() + ".txt"), text);
+            } catch (IOException e) {
+                log.debug("[note/blog-tts] sidecar write failed: {}", e.getMessage());
+            }
         } catch (IOException e) {
             throw new TtsUnavailable("语音缓存写入失败");
+        } finally {
+            if (tmp != null) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                    // 临时文件清理失败不影响合成结果
+                }
+            }
         }
         return durationMs(raw.length, sampleRate);
+    }
+
+    private static void moveAtomic(Path source, Path target) throws IOException {
+        try {
+            Files.move(source, target,
+                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    /** 只有完整 RIFF/WAVE 文件才算缓存命中；避免把中断写入的半截文件当成可播放音频。 */
+    static boolean isValidWavFile(Path file) {
+        try {
+            if (!Files.isRegularFile(file) || !Files.isReadable(file) || Files.size(file) <= 44) {
+                return false;
+            }
+            try (InputStream in = Files.newInputStream(file)) {
+                byte[] header = in.readNBytes(12);
+                return header.length == 12
+                        && header[0] == 'R' && header[1] == 'I' && header[2] == 'F' && header[3] == 'F'
+                        && header[8] == 'W' && header[9] == 'A' && header[10] == 'V' && header[11] == 'E';
+            }
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     private long readDurationMs(Path file, int sampleRate) {
@@ -528,7 +882,7 @@ public class NoteBlogTtsService {
         return text.replaceAll("\\s*\\n\\s*", "\n").trim();
     }
 
-    private Path storageDir() {
+    public Path storageDir() {
         Path base = Paths.get(props.getDir());
         if (!base.isAbsolute()) {
             base = Paths.get(System.getProperty("user.dir")).resolve(base);

@@ -696,6 +696,9 @@ class DemoNoteServiceTest {
 
         assertTrue(result.getNoteMd().contains("- 新A"));
         assertTrue(result.getNoteMd().contains("- 旧B"));
+        // 章节重放后必须在下一个标题前留空行，否则前端列表 tokenizer 会把
+        // `## B` 吞进列表项，渲染成普通文本（vc_jjBWA）。
+        assertTrue(result.getNoteMd().contains("- 新A\n\n## B"));
         assertEquals(2L, result.getNoteVersion());
     }
 

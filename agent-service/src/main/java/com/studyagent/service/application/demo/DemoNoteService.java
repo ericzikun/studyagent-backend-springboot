@@ -642,6 +642,11 @@ public class DemoNoteService {
             out.add(lines[i]);
         }
         out.add(sectionBody(lines[start], proposed));
+        // 新章节与下一个标题之间必须留空行：前端 TipTap 的 ordered-list tokenizer
+        // 会把紧跟在列表项后的 `## 标题` 吞进列表项，渲染成普通文本。
+        if (end < lines.length) {
+            out.add("");
+        }
         for (int i = end; i < lines.length; i += 1) {
             out.add(lines[i]);
         }

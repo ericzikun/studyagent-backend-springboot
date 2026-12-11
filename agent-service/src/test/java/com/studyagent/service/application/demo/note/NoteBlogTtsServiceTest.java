@@ -1,18 +1,73 @@
 package com.studyagent.service.application.demo.note;
 
+import com.studyagent.common.analytics.AnalyticsService;
+import com.studyagent.service.application.verla.tts.VideoTutorTtsService;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
 
 class NoteBlogTtsServiceTest {
+
+    @Test
+    void emitsOneStartForActualSynthesisAndNoneForCachedAudio(@TempDir Path folder) throws Exception {
+        var tts = mock(VideoTutorTtsService.class);
+        var analytics = mock(AnalyticsService.class);
+        when(tts.isReady()).thenReturn(true);
+        when(tts.sampleRate()).thenReturn(16000);
+        when(tts.openWithVoice(anyString(), eq(1.0), anyString()))
+                .thenThrow(new VideoTutorTtsService.TtsUnavailableException("synthetic test failure"));
+
+        var properties = new NoteBlogAudioProperties();
+        properties.setDir(folder.toString());
+        properties.setSecret("test");
+        properties.setSegmentMaxAttempts(1);
+        var service = new NoteBlogTtsService(tts, properties, new SimpleMeterRegistry());
+        service.setAnalytics(analytics);
+        try {
+            assertThatThrownBy(() -> service.cache(3L, "Test paragraph.", "user_test"))
+                    .isInstanceOf(NoteBlogTtsService.TtsUnavailable.class);
+            var cacheDir = folder.resolve("3");
+            String input = "Test paragraph.|" + properties.getHostVoice() + "|16000";
+            String name = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(input.getBytes(StandardCharsets.UTF_8))) + ".wav";
+            var wav = ByteBuffer.allocate(1644).order(ByteOrder.LITTLE_ENDIAN);
+            wav.put("RIFF".getBytes(StandardCharsets.US_ASCII)).putInt(1636)
+                    .put("WAVEfmt ".getBytes(StandardCharsets.US_ASCII)).putInt(16)
+                    .putShort((short) 1).putShort((short) 1).putInt(16000).putInt(32000)
+                    .putShort((short) 2).putShort((short) 16)
+                    .put("data".getBytes(StandardCharsets.US_ASCII)).putInt(1600);
+            Files.write(cacheDir.resolve(name), wav.array());
+            service.synthesize(3L, "Test paragraph.", "user_test");
+            verify(analytics).capture(eq("user_test"), eq("note:podcast:synthesis_started"),
+                    argThat(props -> "podcast".equals(props.get("subfeature")) &&
+                            Long.valueOf(3L).equals(props.get("note_conversation_id"))));
+            verify(tts).openWithVoice(anyString(), eq(1.0), anyString());
+            verifyNoMoreInteractions(analytics);
+        } finally {
+            service.shutdown();
+        }
+    }
 
     @Test
     void splitTurnsParsesTwoSpeakersAndAlignsParagraphIndexes() {

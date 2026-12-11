@@ -43,6 +43,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -70,6 +71,12 @@ public class NoteBlogTtsService {
 
     private final VideoTutorTtsService tts;
     private final NoteBlogAudioProperties props;
+    private com.studyagent.common.analytics.AnalyticsService analytics;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setAnalytics(com.studyagent.common.analytics.AnalyticsService analytics) {
+        this.analytics = analytics;
+    }
     private final String secret;
     /**
      * 所有预生成/按需请求共享的合成池：以前每次 cache() 新建 4 线程，
@@ -223,9 +230,13 @@ public class NoteBlogTtsService {
     }
 
     public Payload synthesize(long conversationId, String blogMd) {
+        return synthesize(conversationId, blogMd, null);
+    }
+
+    public Payload synthesize(long conversationId, String blogMd, String userId) {
         // 按需接口只做有界等待：合成流程在 cacheExecutor 里继续，HTTP 线程不被拖几分钟。
         CachedPayload cached = await(
-                cacheFlow(conversationId, blogMd),
+                cacheFlow(conversationId, blogMd, userId),
                 Math.max(1, props.getOnDemandWaitSeconds()));
         List<Segment> segments = new ArrayList<>(cached.segments().size());
         for (CachedSegment segment : cached.segments()) {
@@ -246,14 +257,18 @@ public class NoteBlogTtsService {
      * <p>预生成任务在后台线程调用它，再把 WAV 上传 OSS。
      */
     public CachedPayload cache(long conversationId, String blogMd) {
-        return await(cacheFlow(conversationId, blogMd), 0);
+        return cache(conversationId, blogMd, null);
+    }
+
+    public CachedPayload cache(long conversationId, String blogMd, String userId) {
+        return await(cacheFlow(conversationId, blogMd, userId), 0);
     }
 
     /**
      * 会话 + 文稿级的 single-flight：预取和按需同时请求同一篇播客时只跑一份合成，
      * 避免重复占用 TTS 槽位，也避免两个线程同时写同一批 WAV。
      */
-    private CompletableFuture<CachedPayload> cacheFlow(long conversationId, String blogMd) {
+    private CompletableFuture<CachedPayload> cacheFlow(long conversationId, String blogMd, String userId) {
         String key = conversationId + ":" + sha256(blogMd);
         CompletableFuture<CachedPayload> existing = cacheInFlight.get(key);
         if (existing != null) {
@@ -269,7 +284,7 @@ public class NoteBlogTtsService {
         try {
             cacheExecutor.execute(() -> {
                 try {
-                    created.complete(cacheInternal(conversationId, blogMd));
+                    created.complete(cacheInternal(conversationId, blogMd, userId));
                 } catch (Throwable error) {
                     created.completeExceptionally(error);
                 } finally {
@@ -310,7 +325,7 @@ public class NoteBlogTtsService {
         }
     }
 
-    private CachedPayload cacheInternal(long conversationId, String blogMd) {
+    private CachedPayload cacheInternal(long conversationId, String blogMd, String userId) {
         if (!isReady()) {
             throw new TtsUnavailable("语音服务暂不可用，请稍后重试");
         }
@@ -388,7 +403,7 @@ public class NoteBlogTtsService {
         }
         if (!missing.isEmpty()) {
             synthesizeMissing(dir, fileNames, chunkTexts, chunkVoices, missing, durations,
-                    sampleRate, conversationId);
+                    sampleRate, conversationId, userId);
         }
 
         List<CachedSegment> segments = new ArrayList<>();
@@ -420,7 +435,9 @@ public class NoteBlogTtsService {
      */
     private void synthesizeMissing(Path dir, List<String> fileNames, List<String> chunkTexts,
                                    List<String> chunkVoices, List<Integer> missing,
-                                   long[] durations, int sampleRate, long conversationId) {
+                                   long[] durations, int sampleRate, long conversationId, String userId) {
+        AtomicBoolean started = new AtomicBoolean();
+        String audioVersion = sha256(String.join("|", fileNames));
         int windowSize = Math.max(1,
                 synthConcurrency * Math.max(1, props.getSubmitWindowMultiplier()));
         for (int start = 0; start < missing.size(); start += windowSize) {
@@ -434,8 +451,18 @@ public class NoteBlogTtsService {
                     Path file = dir.resolve(fileNames.get(index));
                     String chunk = chunkTexts.get(index);
                     String voice = chunkVoices.get(index);
-                    futures.add(submitSegment(
-                            () -> synthesizeWithRetry(chunk, file, sampleRate, voice)));
+                    futures.add(submitSegment(() -> {
+                        if (userId != null && analytics != null && started.compareAndSet(false, true)) {
+                            analytics.capture(userId, "note:podcast:synthesis_started", Map.of(
+                                    "user_id", userId,
+                                    "note_conversation_id", conversationId,
+                                    "audio_version", audioVersion,
+                                    "subfeature", "podcast",
+                                    "occurred_at", Instant.now().toString(),
+                                    "$insert_id", "note-podcast:" + conversationId + ":" + audioVersion));
+                        }
+                        return synthesizeWithRetry(chunk, file, sampleRate, voice);
+                    }));
                     indexes.add(index);
                 }
             } catch (TtsUnavailable e) {

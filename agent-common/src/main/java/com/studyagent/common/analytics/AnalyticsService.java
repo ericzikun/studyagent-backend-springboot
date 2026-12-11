@@ -117,7 +117,7 @@ public class AnalyticsService {
         if (!enabled || postHog == null) {
             return null;
         }
-        return postHog.getFeatureFlag(flagKey, distinctId, PostHogFeatureFlagOptions.builder()
+        return postHog.getFeatureFlag(distinctId, flagKey, PostHogFeatureFlagOptions.builder()
                 .personProperties(personProperties)
                 .build());
     }

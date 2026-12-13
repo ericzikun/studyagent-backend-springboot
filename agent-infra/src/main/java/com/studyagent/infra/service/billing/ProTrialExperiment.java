@@ -46,9 +46,10 @@ public class ProTrialExperiment {
         if (!configured() || user.getCreatedAt() == null) {
             return null;
         }
-        Instant start = Instant.parse(startsAt);
         Instant registeredAt = user.getCreatedAt().atZone(ZoneId.systemDefault()).toInstant();
-        if (registeredAt.isBefore(start)) {
+        boolean hasStartsAt = startsAt != null && !startsAt.isBlank();
+        Instant start = hasStartsAt ? Instant.parse(startsAt.trim()) : null;
+        if (start != null && registeredAt.isBefore(start)) {
             return null;
         }
         String userId = user.getClerkUserId();
@@ -56,11 +57,14 @@ public class ProTrialExperiment {
         if (existing != null) {
             return existing;
         }
-        Instant full = fullRolloutAt.isBlank() ? null : Instant.parse(fullRolloutAt);
-        if (full != null && full.isBefore(start.plus(24, ChronoUnit.HOURS))) {
-            throw new IllegalStateException("Full Pro Trial rollout must follow the first 24 hours");
+        String phase = "initial";
+        if (start != null) {
+            Instant full = (fullRolloutAt == null || fullRolloutAt.isBlank()) ? null : Instant.parse(fullRolloutAt.trim());
+            if (full != null && full.isBefore(start.plus(24, ChronoUnit.HOURS))) {
+                throw new IllegalStateException("Full Pro Trial rollout must follow the first 24 hours");
+            }
+            phase = full != null && !registeredAt.isBefore(full) ? "full" : "initial";
         }
-        String phase = full != null && !registeredAt.isBefore(full) ? "full" : "initial";
         Object evaluation;
         try {
             evaluation = analytics.evaluateFlag(flagKey, userId, Map.of(
@@ -91,7 +95,7 @@ public class ProTrialExperiment {
     }
 
     private boolean configured() {
-        return flagKey != null && !flagKey.isBlank() && startsAt != null && !startsAt.isBlank();
+        return flagKey != null && !flagKey.isBlank();
     }
 
     private Assignment find(String userId) {

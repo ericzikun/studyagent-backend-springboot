@@ -1,6 +1,7 @@
 package com.studyagent.common.analytics;
 
 import com.posthog.server.PostHogCaptureOptions;
+import com.posthog.server.PostHogConfig;
 import com.posthog.server.PostHogFeatureFlagOptions;
 import com.posthog.server.PostHogInterface;
 import org.junit.jupiter.api.Test;
@@ -89,5 +90,37 @@ class AnalyticsServiceTest {
         var ordered = inOrder(postHog);
         ordered.verify(postHog).flush();
         ordered.verify(postHog).close();
+    }
+
+    @Test
+    void buildConfig_enables_local_evaluation_when_personal_api_key_present() {
+        AnalyticsService analyticsService = new AnalyticsService();
+        ReflectionTestUtils.setField(analyticsService, "apiKey", "phc_test_key");
+        ReflectionTestUtils.setField(analyticsService, "personalApiKey", " phx_personal_key ");
+        ReflectionTestUtils.setField(analyticsService, "host", "https://us.i.posthog.com");
+        ReflectionTestUtils.setField(analyticsService, "flushAt", 20);
+        ReflectionTestUtils.setField(analyticsService, "flushIntervalSeconds", 5);
+
+        PostHogConfig config = analyticsService.buildConfig();
+
+        assertThat(config.getLocalEvaluation()).isTrue();
+        assertThat(config.getPreloadFeatureFlags()).isTrue();
+        assertThat(config.getPersonalApiKey()).isEqualTo("phx_personal_key");
+    }
+
+    @Test
+    void buildConfig_disables_local_evaluation_when_personal_api_key_blank() {
+        AnalyticsService analyticsService = new AnalyticsService();
+        ReflectionTestUtils.setField(analyticsService, "apiKey", "phc_test_key");
+        ReflectionTestUtils.setField(analyticsService, "personalApiKey", "   ");
+        ReflectionTestUtils.setField(analyticsService, "host", "https://us.i.posthog.com");
+        ReflectionTestUtils.setField(analyticsService, "flushAt", 20);
+        ReflectionTestUtils.setField(analyticsService, "flushIntervalSeconds", 5);
+
+        PostHogConfig config = analyticsService.buildConfig();
+
+        assertThat(config.getLocalEvaluation()).isFalse();
+        assertThat(config.getPreloadFeatureFlags()).isFalse();
+        assertThat(config.getPersonalApiKey()).isNull();
     }
 }

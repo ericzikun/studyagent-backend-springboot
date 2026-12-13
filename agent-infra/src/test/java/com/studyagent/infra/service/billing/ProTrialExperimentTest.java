@@ -70,4 +70,42 @@ class ProTrialExperimentTest {
                 "test".equals(props.get("variant")) && "full".equals(props.get("rollout_phase")) &&
                         "2026-12-02T00:00:00Z".equals(props.get("assigned_at"))));
     }
+
+    @Test
+    void evaluatesFlagWhenStartsAtIsBlankAndDefaultsToInitialPhase() {
+        ReflectionTestUtils.setField(experiment, "flagKey", "pro-trial");
+        when(analytics.evaluateFlag("pro-trial", "user_test", Map.of(
+                "registered_at", "2026-12-10T12:00:00Z", "rollout_phase", "initial"))).thenReturn(false);
+
+        assertThat(experiment.assign(user("2026-12-10T12:00:00Z"))).isNull();
+
+        verify(analytics).evaluateFlag("pro-trial", "user_test", Map.of(
+                "registered_at", "2026-12-10T12:00:00Z", "rollout_phase", "initial"));
+        verifyNoMoreInteractions(analytics);
+        verify(jdbc, never()).update(anyString(), any(), any(), any(), any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void assignsAndReusesPersistedVariantWhenStartsAtIsBlank() {
+        ReflectionTestUtils.setField(experiment, "flagKey", "pro-trial");
+        var saved = new ProTrialExperiment.Assignment("pro-trial", "control", "initial", Instant.parse("2026-12-13T07:00:00Z"));
+        when(jdbc.query(anyString(), any(RowMapper.class), eq("pro-trial"), eq("user_test")))
+                .thenReturn(List.of(), List.of(saved), List.of(saved));
+        when(jdbc.update(anyString(), eq("pro-trial"), eq("user_test"), eq("control"), eq("initial"))).thenReturn(1);
+        when(analytics.evaluateFlag("pro-trial", "user_test", Map.of(
+                "registered_at", "2026-12-13T07:00:00Z", "rollout_phase", "initial"))).thenReturn("control");
+
+        User user = user("2026-12-13T07:00:00Z");
+        ProTrialExperiment.Assignment first = experiment.assign(user);
+        ProTrialExperiment.Assignment second = experiment.assign(user);
+
+        assertThat(first).isEqualTo(saved);
+        assertThat(first.hideTrial()).isFalse();
+        assertThat(second).isEqualTo(saved);
+        verify(analytics, times(1)).evaluateFlag(eq("pro-trial"), eq("user_test"), anyMap());
+        verify(analytics).capture(eq("user_test"), eq("pro_trial:experiment:assigned"), argThat(props ->
+                "control".equals(props.get("variant")) && "initial".equals(props.get("rollout_phase")) &&
+                        "2026-12-13T07:00:00Z".equals(props.get("assigned_at"))));
+    }
 }

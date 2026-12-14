@@ -9,6 +9,7 @@ import com.studyagent.api.dto.demo.note.NoteDraftRequest;
 import com.studyagent.api.dto.demo.note.NoteGenerateRequest;
 import com.studyagent.api.dto.demo.note.NoteGenerateResponseVO;
 import com.studyagent.api.dto.demo.note.NoteProposalCommitRequest;
+import com.studyagent.api.dto.demo.note.NoteQuizSubmitRequest;
 import com.studyagent.service.application.demo.DemoNoteService;
 import com.studyagent.service.application.demo.NoteAccessService;
 import com.studyagent.service.application.demo.note.NoteBlogTtsService;
@@ -23,6 +24,7 @@ import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -380,8 +382,43 @@ public class DemoNoteController {
     }
 
     /**
+     * 提交模拟试卷作答并触发批改：客观题即时判分，含简答题时置 GRADING 并通过 MQ 主线异步批改。
+     */
+    @PostMapping("/conversations/{id}/quiz/submit")
+    public Result<NoteConversationVO> submitQuiz(
+            @RequestAttribute("clerkUserId") String clerkUserId,
+            @PathVariable String id,
+            @RequestBody(required = false) NoteQuizSubmitRequest req) {
+        Long resolvedId = service.resolveConversationId(clerkUserId, id);
+        DemoNoteService.QuizSubmissionResult submitted = service.submitQuizAttempt(
+                clerkUserId,
+                resolvedId,
+                req == null ? null : req.getAnswers(),
+                req == null ? null : req.getDurationSec());
+        if (submitted.needsAiGrading()) {
+            commandDispatcher.dispatchQuizGrading(submitted.conversation(), submitted.attemptId());
+        }
+        NoteConversation conv = submitted.conversation();
+        return Result.success(NoteConversationVO.from(
+                conv, service.listMessages(conv.getId()), service.parsePendingProposal(conv)));
+    }
+
+    /**
+     * 清空持久化的模拟试卷作答与批改记录（用于整卷重做）。
+     */
+    @DeleteMapping("/conversations/{id}/quiz/attempt")
+    public Result<NoteConversationVO> clearQuizAttempt(
+            @RequestAttribute("clerkUserId") String clerkUserId,
+            @PathVariable String id) {
+        Long resolvedId = service.resolveConversationId(clerkUserId, id);
+        NoteConversation conv = service.clearQuizAttempt(clerkUserId, resolvedId);
+        return Result.success(NoteConversationVO.from(
+                conv, service.listMessages(conv.getId()), service.parsePendingProposal(conv)));
+    }
+
+    /**
      * 派发一轮笔记回合。
-     * <p>首轮（带 {@code objectId}/{@code text}）：落素材 + 把 query 落成第 1 条用户消息 →
+     * <p>首轮（带 {@code objectId}/{@code text}/{@code youtubeUrl}）：落素材 + 把 query 落成第 1 条用户消息 →
      * 解析 → 归纳 → 写整篇笔记。<br>
      * 后续轮（只有 {@code message}）：落用户消息 + 带上编辑器基线（{@code documentContentMd} /
      * {@code documentBaseVersion}）与会话历史，agent 自行判断要不要改文档。
@@ -396,12 +433,19 @@ public class DemoNoteController {
                     com.studyagent.common.api.ApiCode.PARAM_ERROR.getCode(), "request body is required");
         }
         noteAccessService.assertCanUseNotes(clerkUserId);
-        boolean firstTurn = DemoNoteService.isFirstTurnInput(req.getSourceType(), req.getObjectId(), req.getText());
+        boolean firstTurn = DemoNoteService.isFirstTurnInput(
+                req.getSourceType(), req.getObjectId(), req.getText(), req.getYoutubeUrl());
 
+        boolean hasExtendedFirstTurnFields = req.getYoutubeUrl() != null || req.getExamReferences() != null;
         NoteTurnPreparation prepared = firstTurn
-                ? service.prepareFirstTurn(clerkUserId, id, req.getSourceType(), req.getObjectId(), req.getText(),
-                        req.getFilename(), req.getCourseName(), req.getLearningGoal(),
-                        req.getOutputLanguage(), req.getMessage(), req.getInfographicStyle(), req.getFeatures())
+                ? (hasExtendedFirstTurnFields
+                        ? service.prepareFirstTurn(clerkUserId, id, req.getSourceType(), req.getObjectId(), req.getText(),
+                                req.getFilename(), req.getCourseName(), req.getLearningGoal(),
+                                req.getOutputLanguage(), req.getMessage(), req.getInfographicStyle(), req.getFeatures(),
+                                req.getYoutubeUrl(), req.getExamReferences())
+                        : service.prepareFirstTurn(clerkUserId, id, req.getSourceType(), req.getObjectId(), req.getText(),
+                                req.getFilename(), req.getCourseName(), req.getLearningGoal(),
+                                req.getOutputLanguage(), req.getMessage(), req.getInfographicStyle(), req.getFeatures()))
                 : service.prepareFollowUpTurn(clerkUserId, id, req.getMessage());
 
         NoteTurnContext turn = NoteTurnContext.builder()
@@ -418,6 +462,7 @@ public class DemoNoteController {
                 .features(req.getFeatures())
                 .podcastOptions(req.getPodcastOptions())
                 .quizOptions(req.getQuizOptions())
+                .examReferences(firstTurn ? service.parseExamReferences(prepared.getConversation()) : null)
                 .build();
 
         return Result.success(NoteGenerateResponseVO.from(

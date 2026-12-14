@@ -225,6 +225,36 @@ class NoteEventHandlerTest {
         verify(demoNoteService).applyArtifactCommit(VERLA_CONVERSATION_ID, "x", 7L);
     }
 
+    @Test
+    void quiz_grade_events_do_not_mutate_conversation_status_or_refund_quota() {
+        when(sessionRepository.findById(SESSION_ID)).thenReturn(dispatchingSession());
+
+        handler.handle(
+                row(VerlaAgentEventType.NOTE_EXTRAS_COMMIT),
+                env(VerlaAgentEventType.NOTE_EXTRAS_COMMIT,
+                        Map.of("quizAttemptJson", "{\"attemptId\":\"att_1\",\"status\":\"GRADED\"}",
+                                "attemptId", "att_1", "mode", "quiz_grade")));
+        verify(demoNoteService).applyQuizAttemptResult(
+                VERLA_CONVERSATION_ID, "{\"attemptId\":\"att_1\",\"status\":\"GRADED\"}", "att_1");
+        verify(demoNoteService, never()).applyExtras(any(), any(), any(), any(), any());
+
+        handler.handle(
+                row(VerlaAgentEventType.NOTE_TURN_COMPLETED),
+                env(VerlaAgentEventType.NOTE_TURN_COMPLETED,
+                        Map.of("assistantText", "", "versionNo", 0, "mode", "quiz_grade", "attemptId", "att_1")));
+        verify(demoNoteService, never()).completeTurn(any(), any());
+        verify(quotaService, never()).refundBySessionId(any(), any());
+
+        when(sessionRepository.findById(SESSION_ID)).thenReturn(dispatchingSession());
+        handler.handle(
+                row(VerlaAgentEventType.NOTE_FAILED),
+                env(VerlaAgentEventType.NOTE_FAILED,
+                        Map.of("mode", "quiz_grade", "attemptId", "att_1", "errorMessage", "llm error")));
+        verify(demoNoteService).markQuizAttemptFailed(VERLA_CONVERSATION_ID, "att_1", "llm error");
+        verify(demoNoteService, never()).markFailed(any(), any());
+        verify(quotaService, never()).refundBySessionId(any(), any());
+    }
+
     private static VerlaEventInbox row(VerlaAgentEventType type) {
         return VerlaEventInbox.builder()
                 .conversationId(VERLA_CONVERSATION_ID)

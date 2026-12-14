@@ -56,4 +56,7 @@ public class NoteTurnContext {
 
     /** 首轮测验定制选项（count / difficulty / types），透传给 Python 测验生成器。 */
     private Map<String, Object> quizOptions;
+
+    /** 备考四类专项参考（sample / syllabus / weakness / rubric），解析后透传给 Python。 */
+    private Map<String, Object> examReferences;
 }

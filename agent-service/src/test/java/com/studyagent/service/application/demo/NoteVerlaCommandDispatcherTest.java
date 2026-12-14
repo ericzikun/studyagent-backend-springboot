@@ -339,6 +339,62 @@ class NoteVerlaCommandDispatcherTest {
         verifyNoInteractions(mqOutboxService);
     }
 
+    @Test
+    void dispatch_quiz_grading_uses_mq_mainline_without_touching_quota() {
+        when(conversationRepository.findById(VERLA_CONVERSATION_ID)).thenReturn(verlaConversation());
+        when(conversationService.resolveOutputLanguage(any())).thenReturn("english");
+        NoteConversation conversation = fileConversation();
+        conversation.setFeatures("quiz,exam_prep");
+        conversation.setQuizJson("{\"questions\":[{\"id\":\"q1\",\"type\":\"short_answer\"}]}");
+        conversation.setQuizAttemptJson("{\"attemptId\":\"att_1\",\"status\":\"GRADING\"}");
+        conversation.setExamReferencesJson("{\"rubric\":{\"text\":\"Check units\"}}");
+
+        dispatcher.dispatchQuizGrading(conversation, "att_1");
+
+        verify(verlaQuotaService, never()).reserveForNoteInfographic(any(VerlaQuotaContext.class));
+        ArgumentCaptor<VerlaCommandEnvelope> envelopeCaptor = ArgumentCaptor.forClass(VerlaCommandEnvelope.class);
+        verify(mqOutboxService).createVerlaCommand(envelopeCaptor.capture(), eq(COMMAND_EXCHANGE),
+                eq(VerlaCommandAction.CMD_NOTE_GENERATE.getCode()));
+        Map<String, Object> payload = envelopeCaptor.getValue().getPayload();
+        assertEquals("quiz_grade", payload.get("mode"));
+        assertEquals(true, payload.get("isExamPrep"));
+        assertEquals("att_1", payload.get("attemptId"));
+        assertEquals(conversation.getQuizAttemptJson(), payload.get("quizAttemptJson"));
+        assertTrue(payload.get("examReferences") instanceof Map);
+    }
+
+    @Test
+    void dispatch_first_turn_forwards_file_youtube_and_exam_references() {
+        when(conversationRepository.findById(VERLA_CONVERSATION_ID)).thenReturn(verlaConversation());
+        when(conversationService.setOutputLanguage(any(), any())).thenAnswer(inv -> inv.getArgument(0));
+        when(conversationService.resolveOutputLanguage(any())).thenReturn("en");
+        NoteConversation conversation = fileConversation();
+        conversation.setSourceType("file_youtube");
+        conversation.setAttachmentFilename("slides.pdf");
+        conversation.setYoutubeUrl("https://youtu.be/dQw4w9WgXcQ");
+
+        NoteTurnContext ctx = NoteTurnContext.builder()
+                .firstTurn(true)
+                .message("")
+                .documentContentMd("")
+                .documentBaseVersion(0L)
+                .history(List.of())
+                .outputLanguage("en")
+                .examReferences(Map.of("syllabus", Map.of("text", "Chapter 1-4")))
+                .build();
+
+        dispatcher.dispatch(conversation, ctx);
+
+        ArgumentCaptor<VerlaCommandEnvelope> envelopeCaptor = ArgumentCaptor.forClass(VerlaCommandEnvelope.class);
+        verify(mqOutboxService).createVerlaCommand(envelopeCaptor.capture(), any(), any());
+        Map<String, Object> payload = envelopeCaptor.getValue().getPayload();
+        assertEquals("file_youtube", payload.get("sourceType"));
+        assertEquals("obj_123", payload.get("objectId"));
+        assertEquals("slides.pdf", payload.get("filename"));
+        assertEquals("https://youtu.be/dQw4w9WgXcQ", payload.get("youtubeUrl"));
+        assertEquals(Map.of("syllabus", Map.of("text", "Chapter 1-4")), payload.get("examReferences"));
+    }
+
     private static NoteTurnContext firstTurn(String outputLanguage) {
         return NoteTurnContext.builder()
                 .firstTurn(true)

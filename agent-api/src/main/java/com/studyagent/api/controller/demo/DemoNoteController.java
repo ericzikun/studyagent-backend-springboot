@@ -338,8 +338,12 @@ public class DemoNoteController {
                 clerkUserId, service.resolveConversationId(clerkUserId, id));
         Object rawRequestId = body == null ? null : body.get("requestId");
         String requestId = rawRequestId == null ? null : String.valueOf(rawRequestId);
+        String infographicStyle = body == null || body.get("infographicStyle") == null
+                ? null : String.valueOf(body.get("infographicStyle"));
+        String query = body == null || body.get("query") == null
+                ? null : String.valueOf(body.get("query"));
         return Result.success(NoteGenerateResponseVO.from(
-                commandDispatcher.dispatchInfographicRetry(conv, requestId)));
+                commandDispatcher.dispatchInfographicRetry(conv, requestId, infographicStyle, query)));
     }
 
     /**
@@ -359,17 +363,28 @@ public class DemoNoteController {
         String requestId = body == null || body.get("requestId") == null
                 ? null : String.valueOf(body.get("requestId"));
         boolean force = body != null && Boolean.TRUE.equals(body.get("force"));
-        Map<String, Object> podcastOptions = null;
-        if (body != null && body.get("podcastOptions") instanceof Map<?, ?> rawOpts) {
-            podcastOptions = new java.util.LinkedHashMap<>();
-            for (Map.Entry<?, ?> entry : rawOpts.entrySet()) {
-                if (entry.getKey() != null && entry.getValue() != null) {
-                    podcastOptions.put(String.valueOf(entry.getKey()), entry.getValue());
-                }
+        String infographicStyle = body == null || body.get("infographicStyle") == null
+                ? null : String.valueOf(body.get("infographicStyle"));
+        String query = body == null || body.get("query") == null
+                ? null : String.valueOf(body.get("query"));
+        Map<String, Object> podcastOptions = toStringObjectMap(body == null ? null : body.get("podcastOptions"));
+        Map<String, Object> quizOptions = toStringObjectMap(body == null ? null : body.get("quizOptions"));
+        return Result.success(NoteGenerateResponseVO.from(
+                commandDispatcher.dispatchExtraGeneration(
+                        conv, feature, requestId, podcastOptions, quizOptions, infographicStyle, query, force)));
+    }
+
+    private static Map<String, Object> toStringObjectMap(Object raw) {
+        if (!(raw instanceof Map<?, ?> rawMap)) {
+            return null;
+        }
+        Map<String, Object> out = new java.util.LinkedHashMap<>();
+        for (Map.Entry<?, ?> entry : rawMap.entrySet()) {
+            if (entry.getKey() != null && entry.getValue() != null) {
+                out.put(String.valueOf(entry.getKey()), entry.getValue());
             }
         }
-        return Result.success(NoteGenerateResponseVO.from(
-                commandDispatcher.dispatchExtraGeneration(conv, feature, requestId, podcastOptions, force)));
+        return out.isEmpty() ? null : out;
     }
 
     /** 预览 YouTube 视频元信息（标题/作者/缩略图），供上传表单即时校验与展示。 */

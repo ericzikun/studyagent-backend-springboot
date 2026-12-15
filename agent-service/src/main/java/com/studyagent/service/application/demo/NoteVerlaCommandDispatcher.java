@@ -233,6 +233,14 @@ public class NoteVerlaCommandDispatcher {
      */
     @Transactional
     public NoteGenerateDispatchResult dispatchInfographicRetry(NoteConversation noteConv, String requestId) {
+        return dispatchInfographicRetry(noteConv, requestId, null, null);
+    }
+
+    @Transactional
+    public NoteGenerateDispatchResult dispatchInfographicRetry(NoteConversation noteConv,
+                                                               String requestId,
+                                                               String infographicStyle,
+                                                               String query) {
         if (noteConv == null) {
             throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "会话不存在");
         }
@@ -318,9 +326,14 @@ public class NoteVerlaCommandDispatcher {
         payload.put("noteMd", noteConv.getNoteMd());
         payload.put("title", noteConv.getTitle());
         payload.put("outputLanguage", conversationService.resolveOutputLanguage(verlaConv));
-        payload.put("infographicStyle",
-                noteConv.getInfographicStyle() == null || noteConv.getInfographicStyle().isBlank()
+        String resolvedStyle = (infographicStyle != null && !infographicStyle.isBlank())
+                ? infographicStyle.trim()
+                : (noteConv.getInfographicStyle() == null || noteConv.getInfographicStyle().isBlank()
                         ? DemoNoteService.INFOGRAPHIC_STYLE_CLASSIC : noteConv.getInfographicStyle());
+        payload.put("infographicStyle", resolvedStyle);
+        if (query != null && !query.isBlank()) {
+            payload.put("query", query.trim());
+        }
         payload.put("noteConversationId", noteConv.getId());
         payload.put("requestId", retryId);
         Map<String, Object> examRefs = parseExamReferences(noteConv.getExamReferencesJson());
@@ -399,12 +412,24 @@ public class NoteVerlaCommandDispatcher {
                                                               String requestId,
                                                               Map<String, Object> podcastOptions,
                                                               boolean force) {
+        return dispatchExtraGeneration(noteConv, rawFeature, requestId, podcastOptions, null, null, null, force);
+    }
+
+    @Transactional
+    public NoteGenerateDispatchResult dispatchExtraGeneration(NoteConversation noteConv,
+                                                              String rawFeature,
+                                                              String requestId,
+                                                              Map<String, Object> podcastOptions,
+                                                              Map<String, Object> quizOptions,
+                                                              String infographicStyle,
+                                                              String query,
+                                                              boolean force) {
         if (noteConv == null) {
             throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "会话不存在");
         }
         String feature = rawFeature == null ? "" : rawFeature.trim().toLowerCase(java.util.Locale.ROOT);
         if ("infographic".equals(feature)) {
-            return dispatchInfographicRetry(noteConv, requestId);
+            return dispatchInfographicRetry(noteConv, requestId, infographicStyle, query);
         }
         if (!List.of("mindmap", "podcast", "quiz").contains(feature)) {
             throw new BusinessException(ApiCode.PARAM_ERROR.getCode(),
@@ -427,6 +452,12 @@ public class NoteVerlaCommandDispatcher {
         Map<String, Object> extraFields = new LinkedHashMap<>();
         if ("podcast".equals(feature) && podcastOptions != null && !podcastOptions.isEmpty()) {
             extraFields.put("podcastOptions", podcastOptions);
+        }
+        if ("quiz".equals(feature) && quizOptions != null && !quizOptions.isEmpty()) {
+            extraFields.put("quizOptions", quizOptions);
+        }
+        if (query != null && !query.isBlank()) {
+            extraFields.put("query", query.trim());
         }
         return dispatchExtrasPayload(noteConv, feature, requestId, extraFields);
     }

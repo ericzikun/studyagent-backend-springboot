@@ -108,9 +108,9 @@ public class DemoNoteService {
             INFOGRAPHIC_STATUS_FAILED, INFOGRAPHIC_STATUS_QUOTA_EXHAUSTED);
     private static final Set<String> INFOGRAPHIC_STYLES = Set.of(
             INFOGRAPHIC_STYLE_CLASSIC, "game_hud", "hand_comic", "mii_3d");
-    /** 首轮可勾选的扩展功能；顺序即落库顺序。 */
+    /** 首轮可勾选的扩展功能（含 Exam Prep 独立入口标记）；顺序即落库顺序。 */
     private static final List<String> NOTE_FEATURES =
-            List.of("mindmap", "podcast", "quiz", "infographic");
+            List.of("mindmap", "podcast", "quiz", "infographic", "exam_prep");
 
     /**
      * 文本类输入的 UTF-8 字节上限（粘贴素材与单轮用户消息共用）。

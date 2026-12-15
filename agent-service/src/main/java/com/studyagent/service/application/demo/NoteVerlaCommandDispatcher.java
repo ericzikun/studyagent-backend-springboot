@@ -308,6 +308,9 @@ public class NoteVerlaCommandDispatcher {
 
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("mode", "infographic_only");
+        if (noteConv.getFeatures() != null && noteConv.getFeatures().contains("exam_prep")) {
+            payload.put("isExamPrep", true);
+        }
         payload.put("noteMd", noteConv.getNoteMd());
         payload.put("title", noteConv.getTitle());
         payload.put("outputLanguage", conversationService.resolveOutputLanguage(verlaConv));
@@ -462,6 +465,9 @@ public class NoteVerlaCommandDispatcher {
                 ? UUID.randomUUID().toString() : requestId.trim();
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("mode", "extras_only");
+        if (noteConv.getFeatures() != null && noteConv.getFeatures().contains("exam_prep")) {
+            payload.put("isExamPrep", true);
+        }
         payload.put("feature", feature);
         payload.put("noteMd", noteConv.getNoteMd());
         payload.put("title", noteConv.getTitle());
@@ -555,6 +561,14 @@ public class NoteVerlaCommandDispatcher {
                 && infographicRequested
                 && !DemoNoteService.INFOGRAPHIC_STATUS_QUOTA_EXHAUSTED.equals(noteConv.getInfographicStatus()));
         payload.put("noteConversationId", noteConv.getId());
+        // Exam Prep 的会话行用 features=exam_prep 标记；每一轮都要下发 mode，
+        // 否则后续轮会被 Python 当作普通 AI Note 回合处理。
+        boolean isExamPrep = noteConv.getFeatures() != null
+                && noteConv.getFeatures().contains("exam_prep");
+        if (isExamPrep) {
+            payload.put("mode", "exam_prep");
+            payload.put("isExamPrep", true);
+        }
         if (ctx.isFirstTurn()) {
             // null 表示旧客户端未选择，Python 沿用「全部生成」；空列表表示只生成笔记正文。
             if (ctx.getFeatures() != null) {

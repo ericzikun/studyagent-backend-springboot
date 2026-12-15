@@ -839,6 +839,50 @@ class BillingDomainServiceImplTest {
     }
 
     @Test
+    void testVariantHidesTrialAndBlocksQuoteAndCheckoutWhileControlRetainsIt() throws Exception {
+        final String trialCode = IntroTrialPlans.PRO_TRIAL_PLAN_CODE_MONTHLY;
+        var trial = plan(trialCode, "pro", "month", 299);
+        trial.setStripePriceId("price_trial_fixture");
+        trial.setIsActive(true);
+        trial.setCurrency("usd");
+        trial.setOfferKind(IntroTrialPlans.OFFER_KIND_PRO_PAID_TRIAL);
+        trial.setTrialDays(7);
+        trial.setConvertsToPlanCode(IntroTrialPlans.PRO_CONVERSION_PLAN_CODE_MONTHLY);
+        var formal = plan("pro_monthly", "pro", "month", 1999);
+        when(subscriptionPlanMapper.selectList(any(Wrapper.class))).thenReturn(List.of(trial, formal));
+        when(addonPackageDefMapper.selectList(any(Wrapper.class))).thenReturn(List.of());
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(trial);
+
+        var billing = service();
+        setStripeSecretKey(billing, "sk_test_fixture");
+        setBillingCheckoutMockEnabled(billing, true);
+        var experiment = org.mockito.Mockito.mock(ProTrialExperiment.class);
+        var timestamp = java.time.Instant.parse("2026-12-10T00:00:00Z");
+        when(experiment.assignmentFor("user_a"))
+                .thenReturn(new ProTrialExperiment.Assignment("pro-trial", "control", "initial", timestamp));
+        when(experiment.assignmentFor("user_b"))
+                .thenReturn(new ProTrialExperiment.Assignment("pro-trial", "test", "initial", timestamp));
+        billing.setProTrialExperiment(experiment);
+
+        try (var scope = com.studyagent.service.domain.billing.BillingPricingContext.open(null)) {
+            com.studyagent.service.domain.billing.BillingPricingContext.identify("user_a");
+            var control = billing.getCatalog();
+            assertEquals("control", control.getExperimentVariant());
+            assertTrue(control.getPlans().stream().anyMatch(offer -> trialCode.equals(offer.getPlanCode())));
+
+            com.studyagent.service.domain.billing.BillingPricingContext.identify("user_b");
+            var test = billing.getCatalog();
+            assertEquals("test", test.getExperimentVariant());
+            assertEquals(List.of("pro_monthly"), test.getPlans().stream().map(offer -> offer.getPlanCode()).toList());
+            assertEquals("INVALID_PLAN", assertThrows(BillingDomainException.class,
+                    () -> billing.getPurchaseQuote("user_b", "subscription", trialCode)).getCode());
+            assertEquals("INVALID_PLAN", assertThrows(BillingDomainException.class,
+                    () -> billing.createSubscriptionCheckout("user_b", null, trialCode, null, null, null)).getCode());
+        }
+        verify(rechargeOrderMapper, never()).insert(any(RechargeOrderEntity.class));
+    }
+
+    @Test
     void isPaidMemberOnlyAcceptsEffectivePaidStatuses() {
         UserSubscriptionEntity active = new UserSubscriptionEntity();
         active.setStripeSubscriptionId("sub_123");

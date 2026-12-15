@@ -515,7 +515,7 @@ public class DemoNoteService {
         Set<String> seen = new LinkedHashSet<>();
         int budget = REFERENCED_VIEWS_TOTAL_CHARS;
         for (String raw : rawViews) {
-            if (views.size() >= 4 || budget <= 0) {
+            if (views.size() >= 5 || budget <= 0) {
                 break;
             }
             String key = raw == null ? "" : raw.trim().toLowerCase(java.util.Locale.ROOT);
@@ -528,6 +528,10 @@ public class DemoNoteService {
                 case "note" -> {
                     label = "Study Note";
                     rawContent = blankToNull(latestNoteMd) != null ? latestNoteMd : conv.getNoteMd();
+                }
+                case "guide" -> {
+                    label = "Exam Study Guide";
+                    rawContent = conv.getStudyGuideMd();
                 }
                 case "quiz" -> {
                     label = "Mock Quiz & Latest Attempt";
@@ -1084,6 +1088,20 @@ public class DemoNoteService {
     }
 
     /**
+     * 右侧编辑器保存复习大纲（手动/防抖自动保存共用）。
+     */
+    @Transactional
+    public NoteConversation saveUserStudyGuide(String clerkUserId, Long conversationId, String contentMd) {
+        NoteConversation c = getOwned(clerkUserId, conversationId);
+        if (contentMd == null || contentMd.isBlank()) {
+            throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "contentMd 不能为空");
+        }
+        c.setStudyGuideMd(contentMd);
+        c.setUpdatedAt(LocalDateTime.now());
+        return repo.saveConversation(c);
+    }
+
+    /**
      * AI 写入文档（{@code NOTE_ARTIFACT_COMMIT}）：落最新 md 并推进版本。
      * <p><b>版本以库中最新基线为准</b>：Python 回显的 {@code versionNo} 只用于对账日志 ——
      * 用户可能在 AI 回合中途 PATCH 过，若按 Python 的号覆盖会把用户编辑的版本抹掉。
@@ -1123,12 +1141,22 @@ public class DemoNoteService {
     @Transactional
     public NoteConversation applyExtras(Long verlaConversationId, String mindmapJson, String blogMd,
                                         String quizJson, String infographicUrl) {
+        return applyExtras(verlaConversationId, mindmapJson, blogMd, quizJson, infographicUrl, null);
+    }
+
+    @Transactional
+    public NoteConversation applyExtras(Long verlaConversationId, String mindmapJson, String blogMd,
+                                        String quizJson, String infographicUrl, String studyGuideMd) {
         NoteConversation c = repo.findByVerlaConversationId(verlaConversationId).orElse(null);
         if (c == null) {
             log.warn("[Notes] extras dropped: no note conversation for verlaConvId={}", verlaConversationId);
             return null;
         }
         boolean changed = false;
+        if (studyGuideMd != null && !studyGuideMd.isBlank()) {
+            c.setStudyGuideMd(studyGuideMd);
+            changed = true;
+        }
         if (mindmapJson != null && !mindmapJson.isBlank()) {
             c.setMindmapJson(mindmapJson);
             changed = true;

@@ -71,6 +71,8 @@ public class NoteConversationVO {
     private String mindmapJson;
     /** 博客 Markdown；旧会话为 null。 */
     private String blogMd;
+    /** 备考复习大纲 Markdown；旧会话为 null。 */
+    private String studyGuideMd;
     /** 四选一测验 JSON；旧会话为 null。 */
     private String quizJson;
     /** 模拟试卷最新作答与批改 JSON；未作答或已重做为 null。 */
@@ -127,6 +129,7 @@ public class NoteConversationVO {
                 .pendingProposal(pendingProposal)
                 .mindmapJson(c.getMindmapJson())
                 .blogMd(c.getBlogMd())
+                .studyGuideMd(c.getStudyGuideMd())
                 .quizJson(c.getQuizJson())
                 .quizAttemptJson(c.getQuizAttemptJson())
                 .infographicUrl(c.getInfographicUrl())

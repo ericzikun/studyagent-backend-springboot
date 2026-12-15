@@ -174,6 +174,7 @@ public class NoteEventHandler implements VerlaEventHandler {
     private void saveExtras(VerlaEventInbox row, Map<String, Object> payload) {
         String mindmapJson = asString(payload.get("mindmapJson"));
         String blogMd = asString(payload.get("blogMd"));
+        String studyGuideMd = asString(payload.get("studyGuideMd"));
         String quizJson = asString(payload.get("quizJson"));
         String infographicUrl = asString(payload.get("infographicUrl"));
         String quizAttemptJson = asString(payload.get("quizAttemptJson"));
@@ -186,16 +187,25 @@ public class NoteEventHandler implements VerlaEventHandler {
             demoNoteService.appendQuizQuestions(row.getConversationId(), quizJson);
             quizJson = null;
         }
-        boolean hasNoteExtras = hasText(mindmapJson) || hasText(blogMd) || hasText(quizJson) || hasText(infographicUrl);
+        boolean hasNoteExtras = hasText(mindmapJson) || hasText(blogMd) || hasText(studyGuideMd)
+                || hasText(quizJson) || hasText(infographicUrl);
         if (!hasNoteExtras) {
             return;
         }
-        NoteConversation saved = demoNoteService.applyExtras(
-                row.getConversationId(),
-                mindmapJson,
-                blogMd,
-                quizJson,
-                infographicUrl);
+        NoteConversation saved = hasText(studyGuideMd)
+                ? demoNoteService.applyExtras(
+                        row.getConversationId(),
+                        mindmapJson,
+                        blogMd,
+                        quizJson,
+                        infographicUrl,
+                        studyGuideMd)
+                : demoNoteService.applyExtras(
+                        row.getConversationId(),
+                        mindmapJson,
+                        blogMd,
+                        quizJson,
+                        infographicUrl);
         // 事务提交后再异步合成播客语音；失败只置 FAILED，前端回退按需合成
         if (saved != null && blogMd != null && !blogMd.isBlank()
                 && DemoNoteService.BLOG_AUDIO_PROCESSING.equals(saved.getBlogAudioStatus())) {

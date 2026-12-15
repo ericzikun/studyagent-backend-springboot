@@ -58,6 +58,8 @@ public class NoteConversation {
     private String mindmapJson;
     /** 博客 Markdown，与笔记同轮生成；旧会话为 null。 */
     private String blogMd;
+    /** 备考复习大纲 Markdown，与首轮笔记同轮生成；旧会话为 null。 */
+    private String studyGuideMd;
     /** 四选一测验 JSON（questions/options/answerIndex/explanation）；旧会话为 null。 */
     private String quizJson;
     /** 模拟试卷最新作答与批改 JSON；未作答或已重做为 null。 */

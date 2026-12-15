@@ -42,6 +42,11 @@ public class NoteTurnContext {
      */
     private List<Map<String, Object>> referencedNotes;
 
+    /**
+     * 用户显式引用的当前会话右侧功能上下文：{@code [{view, label, content}]}。
+     */
+    private List<Map<String, Object>> referencedViews;
+
     /** 本轮是否允许联网搜索（用户显式打开）；false 时 Python 完全不挂搜索工具。 */
     private boolean webSearch;
 

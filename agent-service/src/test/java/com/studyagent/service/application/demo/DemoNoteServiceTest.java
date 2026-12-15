@@ -982,6 +982,32 @@ class DemoNoteServiceTest {
         assertEquals("q3", ((Map<?, ?>) questions.get(2)).get("id"));
     }
 
+    @Test
+    void resolve_referenced_views_extracts_quiz_attempt_and_mindmap_outline() {
+        NoteConversation conv = draft();
+        conv.setNoteMd("# Old Note");
+        conv.setQuizJson("{\"questions\":[{\"id\":\"q1\",\"type\":\"single_choice\",\"question\":\"What is 2+2?\",\"options\":[\"3\",\"4\",\"5\",\"6\"],\"answerIndex\":1}]}");
+        conv.setQuizAttemptJson("{\"status\":\"GRADED\",\"earnedScore\":0,\"totalScore\":10,\"correctCount\":0,\"totalQuestions\":1,\"summary\":\"Review addition.\",\"answers\":{\"q1\":0},\"results\":{\"q1\":{\"correct\":false}}}");
+        conv.setMindmapJson("{\"label\":\"Root Topic\",\"children\":[{\"label\":\"Sub A\"}]}");
+        conv.setBlogMd("Host: Welcome!");
+
+        List<Map<String, Object>> views = service.resolveReferencedViews(
+                conv,
+                List.of("note", "quiz", "mindmap", "podcast", "quiz"),
+                "# Latest Note");
+
+        assertEquals(4, views.size());
+        assertEquals("# Latest Note", views.get(0).get("content"));
+        String quizText = String.valueOf(views.get(1).get("content"));
+        assertTrue(quizText.contains("Score: 0/10"));
+        assertTrue(quizText.contains("[WRONG]"));
+        assertTrue(quizText.contains("Review addition."));
+        String mindmapText = String.valueOf(views.get(2).get("content"));
+        assertTrue(mindmapText.contains("- Root Topic"));
+        assertTrue(mindmapText.contains("  - Sub A"));
+        assertEquals("Host: Welcome!", views.get(3).get("content"));
+    }
+
     private static NoteMessage message(String role, String content) {
         NoteMessage m = new NoteMessage();
         m.setRole(role);

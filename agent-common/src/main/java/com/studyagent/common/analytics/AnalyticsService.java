@@ -5,6 +5,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import com.posthog.server.PostHog;
 import com.posthog.server.PostHogCaptureOptions;
+import com.posthog.server.PostHogFeatureFlagOptions;
 import com.posthog.server.PostHogConfig;
 import com.posthog.server.PostHogInterface;
 
@@ -23,6 +24,9 @@ public class AnalyticsService {
 
     @Value("${posthog.api-key:}")
     private String apiKey;
+
+    @Value("${posthog.personal-api-key:}")
+    private String personalApiKey;
 
     @Value("${posthog.host:https://app.posthog.com}")
     private String host;
@@ -51,22 +55,32 @@ public class AnalyticsService {
     public void init() {
         if (enabled && apiKey != null && !apiKey.isBlank()) {
             try {
-                PostHogConfig config = PostHogConfig.builder(apiKey)
-                        .host(host)
-                        .debug(debug)
-                        .preloadFeatureFlags(false)
-                        .flushAt(flushAt)
-                        .flushIntervalSeconds(flushIntervalSeconds)
-                        .build();
+                PostHogConfig config = buildConfig();
                 postHog = PostHog.with(config);
-                log.info("PostHog 初始化成功, host={}, flushAt={}, flushIntervalSeconds={}, debug={}",
-                        host, flushAt, flushIntervalSeconds, debug);
+                log.info("PostHog 初始化成功, host={}, localEvaluation={}, flushAt={}, flushIntervalSeconds={}, debug={}",
+                        host, config.getLocalEvaluation(), flushAt, flushIntervalSeconds, debug);
             } catch (Exception e) {
                 log.error("PostHog 初始化失败: {}", e.getMessage());
             }
         } else {
             log.info("PostHog 未启用或未配置 API Key");
         }
+    }
+
+    PostHogConfig buildConfig() {
+        String trimmedPersonalApiKey = personalApiKey != null ? personalApiKey.trim() : "";
+        boolean localEvaluationEnabled = !trimmedPersonalApiKey.isEmpty();
+        PostHogConfig.Builder builder = PostHogConfig.builder(apiKey)
+                .host(host)
+                .debug(debug)
+                .preloadFeatureFlags(localEvaluationEnabled)
+                .localEvaluation(localEvaluationEnabled)
+                .flushAt(flushAt)
+                .flushIntervalSeconds(flushIntervalSeconds);
+        if (localEvaluationEnabled) {
+            builder.personalApiKey(trimmedPersonalApiKey);
+        }
+        return builder.build();
     }
 
     @PreDestroy
@@ -110,6 +124,15 @@ public class AnalyticsService {
         } catch (Exception e) {
             log.error("[Analytics] 发送事件失败: {} - {}", event, e.getMessage());
         }
+    }
+
+    public Object evaluateFlag(String flagKey, String distinctId, Map<String, Object> personProperties) {
+        if (!enabled || postHog == null) {
+            return null;
+        }
+        return postHog.getFeatureFlag(distinctId, flagKey, PostHogFeatureFlagOptions.builder()
+                .personProperties(personProperties)
+                .build());
     }
 
     /**

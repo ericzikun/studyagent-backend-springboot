@@ -135,6 +135,25 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     private final ZonePricingSelectionService zonePricing;
     private final SubscriptionPriceRolloutService rolloutService;
     private final ClerkClient clerkClient;
+    private ProTrialExperiment proTrialExperiment;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setProTrialExperiment(ProTrialExperiment experiment) {
+        this.proTrialExperiment = experiment;
+    }
+
+    private ProTrialExperiment.Assignment proTrialAssignment(String userId) {
+        return proTrialExperiment == null ? null : proTrialExperiment.assignmentFor(userId);
+    }
+
+    private void assertProTrialAvailable(String userId, SubscriptionPlanEntity plan) {
+        if (isIntroTrialPlan(plan)) {
+            ProTrialExperiment.Assignment assignment = proTrialAssignment(userId);
+            if (assignment != null && assignment.hideTrial()) {
+                throw new BillingDomainException("INVALID_PLAN", "This trial offer is unavailable");
+            }
+        }
+    }
 
     @org.springframework.beans.factory.annotation.Autowired
     private com.studyagent.service.domain.billing.PaymentRecoveryAccessService paymentRecoveryAccessService;
@@ -191,6 +210,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     @Override
     public BillingCatalogResult getCatalog() {
         String userId = BillingPricingContext.userId();
+        ProTrialExperiment.Assignment experiment = proTrialAssignment(userId);
         String currency = currencyForMember(userId);
         // 会员目录按合同区/币种展示（展示价=账单价）；匿名/无合同按可信国家走区价。
         UserSubscriptionEntity current = hasText(userId) ? findByUser(userId) : null;
@@ -205,7 +225,8 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                                 .orderByAsc(SubscriptionPlanEntity::getDisplayOrder))
                 .stream()
                 .filter(plan -> !isIntroTrialPlan(plan)
-                        || IntroTrialPlans.isSellableIntroTrialPlanCode(plan.getPlanCode()))
+                        || (IntroTrialPlans.isSellableIntroTrialPlanCode(plan.getPlanCode())
+                        && (experiment == null || !experiment.hideTrial())))
                 .map(plan -> catalogPlan(plan, currency, contractContext))
                 .filter(java.util.Objects::nonNull)
                 .map(this::toPlan)
@@ -220,6 +241,8 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 .map(this::toAddon)
                 .toList();
         return BillingCatalogResult.builder()
+                .experimentKey(experiment == null ? null : experiment.experimentKey())
+                .experimentVariant(experiment == null ? null : experiment.variant())
                 .regionalPricingEnabled(pricingService.isEnabled())
                 .plans(plans)
                 .addons(addons)
@@ -676,6 +699,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         if ("subscription".equals(kind)) {
             SubscriptionPlanEntity plan = requirePlan(sku);
             assertSellableIntroTrialPlan(plan);
+            assertProTrialAvailable(user, plan);
             UserSubscriptionEntity current = findByUser(user);
             assertRecoveryMutationAllowed(current);
             assertCurrentSubscriptionCannotBuyIntroTrial(current, plan);
@@ -802,6 +826,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         }
         SubscriptionPlanEntity plan = requirePlan(planCode, !mockCheckout);
         assertSellableIntroTrialPlan(plan);
+        assertProTrialAvailable(clerkUserId, plan);
         UserSubscriptionEntity userSubscription = getOrCreateUserSubscription(clerkUserId);
         assertRecoveryMutationAllowed(userSubscription);
         assertCurrentSubscriptionCannotBuyIntroTrial(userSubscription, plan);

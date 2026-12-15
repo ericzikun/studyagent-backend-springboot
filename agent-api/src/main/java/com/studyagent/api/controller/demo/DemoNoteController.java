@@ -276,6 +276,22 @@ public class DemoNoteController {
     }
 
     /**
+     * 右侧编辑器保存复习大纲（手动/防抖自动保存共用）。
+     */
+    @PatchMapping("/conversations/{id}/study-guide")
+    public Result<NoteConversationVO> saveStudyGuide(
+            @RequestAttribute("clerkUserId") String clerkUserId,
+            @PathVariable Long id,
+            @RequestBody NoteDocumentPatchRequest req) {
+        if (req == null) {
+            throw new com.studyagent.common.exception.BusinessException(
+                    com.studyagent.common.api.ApiCode.PARAM_ERROR.getCode(), "request body is required");
+        }
+        NoteConversation conv = service.saveUserStudyGuide(clerkUserId, id, req.getContentMd());
+        return Result.success(NoteConversationVO.from(conv));
+    }
+
+    /**
      * 重命名笔记标题（面包屑当前项直接编辑）。
      * <p>demo 标题与主线 title 同步更新；不涉及正文/版本。
      */
@@ -518,6 +534,10 @@ public class DemoNoteController {
                 .history(prepared.getHistory())
                 // 引用历史笔记：归属校验 + 双预算裁剪都在 service 里做，前端只传 id
                 .referencedNotes(service.resolveReferencedNotes(clerkUserId, id, req.getReferencedNoteIds()))
+                .referencedViews(service.resolveReferencedViews(
+                        prepared.getConversation(),
+                        req.getReferencedViews(),
+                        firstTurn ? null : req.getDocumentContentMd()))
                 .webSearch(Boolean.TRUE.equals(req.getWebSearch()))
                 .features(req.getFeatures())
                 .podcastOptions(req.getPodcastOptions())

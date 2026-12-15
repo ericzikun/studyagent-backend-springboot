@@ -784,6 +784,8 @@ public class NoteVerlaCommandDispatcher {
         // 让 Python 侧「有没有引用」始终是一个确定的值。
         payload.put("referencedNotes",
                 ctx.getReferencedNotes() == null ? List.of() : ctx.getReferencedNotes());
+        payload.put("referencedViews",
+                ctx.getReferencedViews() == null ? List.of() : ctx.getReferencedViews());
         // 联网开关：true 时 Python 才挂 search_wiki / search_serper
         payload.put("webSearch", ctx.isWebSearch());
         payload.put("outputLanguage", conversationService.resolveOutputLanguage(verlaConv));

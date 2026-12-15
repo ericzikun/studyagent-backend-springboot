@@ -498,6 +498,195 @@ public class DemoNoteService {
         return notes;
     }
 
+    private static final int REFERENCED_VIEWS_TOTAL_CHARS = 12_000;
+    private static final int REFERENCED_VIEW_MAX_CHARS = 6_000;
+
+    /**
+     * 解析当前会话右侧功能引用（{@code note / quiz / mindmap / podcast}）：
+     * 从最新会话数据与作答记录组装紧凑上下文并按字符预算裁剪。
+     */
+    public List<Map<String, Object>> resolveReferencedViews(NoteConversation conv,
+                                                            List<String> rawViews,
+                                                            String latestNoteMd) {
+        if (conv == null || rawViews == null || rawViews.isEmpty()) {
+            return List.of();
+        }
+        List<Map<String, Object>> views = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+        int budget = REFERENCED_VIEWS_TOTAL_CHARS;
+        for (String raw : rawViews) {
+            if (views.size() >= 5 || budget <= 0) {
+                break;
+            }
+            String key = raw == null ? "" : raw.trim().toLowerCase(java.util.Locale.ROOT);
+            if (key.isEmpty() || !seen.add(key)) {
+                continue;
+            }
+            String label;
+            String rawContent;
+            switch (key) {
+                case "note" -> {
+                    label = "Study Note";
+                    rawContent = blankToNull(latestNoteMd) != null ? latestNoteMd : conv.getNoteMd();
+                }
+                case "guide" -> {
+                    label = "Exam Study Guide";
+                    rawContent = conv.getStudyGuideMd();
+                }
+                case "quiz" -> {
+                    label = "Mock Quiz & Latest Attempt";
+                    rawContent = formatQuizViewContext(conv.getQuizJson(), conv.getQuizAttemptJson());
+                }
+                case "mindmap" -> {
+                    label = "Mind Map Outline";
+                    rawContent = formatMindmapOutline(conv.getMindmapJson());
+                }
+                case "podcast" -> {
+                    label = "Podcast Script";
+                    rawContent = conv.getBlogMd();
+                }
+                default -> {
+                    continue;
+                }
+            }
+            String trimmed = blankToNull(rawContent);
+            if (trimmed == null) {
+                continue;
+            }
+            int cap = Math.min(REFERENCED_VIEW_MAX_CHARS, budget);
+            String clipped = trimmed.length() > cap ? trimmed.substring(0, cap) + "\n...(truncated)" : trimmed;
+            budget -= Math.min(trimmed.length(), cap);
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("view", key);
+            item.put("label", label);
+            item.put("content", clipped);
+            views.add(item);
+        }
+        return views;
+    }
+
+    private String formatQuizViewContext(String rawQuizJson, String rawAttemptJson) {
+        List<Map<String, Object>> questions = parseQuizQuestions(rawQuizJson);
+        if (questions.isEmpty()) {
+            return null;
+        }
+        Map<String, Object> attempt = null;
+        if (rawAttemptJson != null && !rawAttemptJson.isBlank()) {
+            try {
+                Object parsed = objectMapper.readValue(rawAttemptJson, Object.class);
+                if (parsed instanceof Map<?, ?> map) {
+                    attempt = new LinkedHashMap<>();
+                    for (Map.Entry<?, ?> e : map.entrySet()) {
+                        if (e.getKey() != null) {
+                            attempt.put(String.valueOf(e.getKey()), e.getValue());
+                        }
+                    }
+                }
+            } catch (JsonProcessingException ignored) {
+                attempt = null;
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        Map<?, ?> answers = attempt != null && attempt.get("answers") instanceof Map<?, ?> m ? m : Map.of();
+        Map<?, ?> results = attempt != null && attempt.get("results") instanceof Map<?, ?> m ? m : Map.of();
+        if (attempt != null) {
+            sb.append("Latest Attempt Status: ").append(str(attempt.get("status"))).append('\n');
+            if (attempt.get("earnedScore") != null && attempt.get("totalScore") != null) {
+                sb.append("Score: ").append(attempt.get("earnedScore"))
+                        .append('/').append(attempt.get("totalScore")).append('\n');
+            }
+            if (attempt.get("correctCount") != null && attempt.get("totalQuestions") != null) {
+                sb.append("Correct Count: ").append(attempt.get("correctCount"))
+                        .append('/').append(attempt.get("totalQuestions")).append('\n');
+            }
+            String summary = blankToNull(str(attempt.get("summary")));
+            if (summary != null) {
+                sb.append("AI Grading Summary: ").append(summary).append('\n');
+            }
+            sb.append('\n');
+        }
+        for (int i = 0; i < questions.size(); i++) {
+            Map<String, Object> q = questions.get(i);
+            String qid = resolveQuizQuestionId(q, i);
+            String type = str(q.get("type")).isEmpty() ? "single_choice" : str(q.get("type"));
+            Object resObj = results.get(qid);
+            Map<?, ?> res = resObj instanceof Map<?, ?> m ? m : null;
+            String tag = "UNANSWERED";
+            if (res != null) {
+                if (Boolean.TRUE.equals(res.get("pending"))) {
+                    tag = "PENDING";
+                } else if (Boolean.TRUE.equals(res.get("correct"))) {
+                    tag = "CORRECT";
+                } else {
+                    tag = "WRONG";
+                }
+            }
+            sb.append(i + 1).append(". [").append(tag).append("] (").append(type).append(") ")
+                    .append(str(q.get("question"))).append('\n');
+            if (answers.containsKey(qid)) {
+                sb.append("   Student answer: ").append(String.valueOf(answers.get(qid))).append('\n');
+            }
+            String ref = blankToNull(str(q.get("referenceAnswer")));
+            if (ref == null) {
+                ref = blankToNull(str(q.get("answer")));
+            }
+            if (ref != null) {
+                sb.append("   Reference/Answer: ").append(ref).append('\n');
+            } else if (q.get("options") instanceof List<?> opts && !opts.isEmpty()) {
+                sb.append("   Options: ").append(opts).append('\n');
+                if (q.get("answerIndex") != null) {
+                    sb.append("   Correct index: ").append(q.get("answerIndex")).append('\n');
+                } else if (q.get("answerIndices") != null) {
+                    sb.append("   Correct indices: ").append(q.get("answerIndices")).append('\n');
+                }
+            }
+            if (res != null && res.get("feedback") != null) {
+                String fb = blankToNull(String.valueOf(res.get("feedback")));
+                if (fb != null) {
+                    sb.append("   Feedback: ").append(fb).append('\n');
+                }
+            }
+        }
+        return sb.toString().trim();
+    }
+
+    private String formatMindmapOutline(String rawMindmapJson) {
+        if (rawMindmapJson == null || rawMindmapJson.isBlank()) {
+            return null;
+        }
+        try {
+            Object parsed = objectMapper.readValue(rawMindmapJson, Object.class);
+            StringBuilder sb = new StringBuilder();
+            appendMindmapNode(parsed, 0, sb);
+            return blankToNull(sb.toString());
+        } catch (JsonProcessingException e) {
+            return null;
+        }
+    }
+
+    private static void appendMindmapNode(Object nodeObj, int depth, StringBuilder sb) {
+        if (depth > 8 || !(nodeObj instanceof Map<?, ?> node)) {
+            return;
+        }
+        String label = null;
+        for (String key : List.of("label", "title", "name", "text", "topic")) {
+            Object val = node.get(key);
+            if (val != null && !String.valueOf(val).isBlank()) {
+                label = String.valueOf(val).trim();
+                break;
+            }
+        }
+        if (label != null) {
+            sb.append("  ".repeat(depth)).append("- ").append(label).append('\n');
+        }
+        Object children = node.get("children");
+        if (children instanceof List<?> list) {
+            for (Object child : list) {
+                appendMindmapNode(child, label != null ? depth + 1 : depth, sb);
+            }
+        }
+    }
+
     private static String normalizeRole(String role) {
         return NoteMessage.ROLE_ASSISTANT.equals(role) ? NoteMessage.ROLE_ASSISTANT : NoteMessage.ROLE_USER;
     }
@@ -899,6 +1088,20 @@ public class DemoNoteService {
     }
 
     /**
+     * 右侧编辑器保存复习大纲（手动/防抖自动保存共用）。
+     */
+    @Transactional
+    public NoteConversation saveUserStudyGuide(String clerkUserId, Long conversationId, String contentMd) {
+        NoteConversation c = getOwned(clerkUserId, conversationId);
+        if (contentMd == null || contentMd.isBlank()) {
+            throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "contentMd 不能为空");
+        }
+        c.setStudyGuideMd(contentMd);
+        c.setUpdatedAt(LocalDateTime.now());
+        return repo.saveConversation(c);
+    }
+
+    /**
      * AI 写入文档（{@code NOTE_ARTIFACT_COMMIT}）：落最新 md 并推进版本。
      * <p><b>版本以库中最新基线为准</b>：Python 回显的 {@code versionNo} 只用于对账日志 ——
      * 用户可能在 AI 回合中途 PATCH 过，若按 Python 的号覆盖会把用户编辑的版本抹掉。
@@ -938,12 +1141,22 @@ public class DemoNoteService {
     @Transactional
     public NoteConversation applyExtras(Long verlaConversationId, String mindmapJson, String blogMd,
                                         String quizJson, String infographicUrl) {
+        return applyExtras(verlaConversationId, mindmapJson, blogMd, quizJson, infographicUrl, null);
+    }
+
+    @Transactional
+    public NoteConversation applyExtras(Long verlaConversationId, String mindmapJson, String blogMd,
+                                        String quizJson, String infographicUrl, String studyGuideMd) {
         NoteConversation c = repo.findByVerlaConversationId(verlaConversationId).orElse(null);
         if (c == null) {
             log.warn("[Notes] extras dropped: no note conversation for verlaConvId={}", verlaConversationId);
             return null;
         }
         boolean changed = false;
+        if (studyGuideMd != null && !studyGuideMd.isBlank()) {
+            c.setStudyGuideMd(studyGuideMd);
+            changed = true;
+        }
         if (mindmapJson != null && !mindmapJson.isBlank()) {
             c.setMindmapJson(mindmapJson);
             changed = true;

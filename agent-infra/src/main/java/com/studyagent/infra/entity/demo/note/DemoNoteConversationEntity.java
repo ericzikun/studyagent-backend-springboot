@@ -58,6 +58,9 @@ public class DemoNoteConversationEntity {
     private String mindmapJson;
     @TableField(value = "blog_md", updateStrategy = FieldStrategy.ALWAYS)
     private String blogMd;
+    /** 备考复习大纲 Markdown；重新生成时必须能写回 NULL。 */
+    @TableField(value = "study_guide_md", updateStrategy = FieldStrategy.ALWAYS)
+    private String studyGuideMd;
     /** 四选一测验 JSON；重新生成时必须能写回 NULL。 */
     @TableField(value = "quiz_json", updateStrategy = FieldStrategy.ALWAYS)
     private String quizJson;

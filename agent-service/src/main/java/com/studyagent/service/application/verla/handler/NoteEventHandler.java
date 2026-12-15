@@ -86,6 +86,16 @@ public class NoteEventHandler implements VerlaEventHandler {
             case NOTE_EDIT_PROPOSAL_READY -> saveProposal(row, payload);
             case NOTE_TURN_COMPLETED -> completeTurn(row, payload);
             case NOTE_FAILED -> {
+                String mode = asString(payload.get("mode"));
+                String attemptId = asString(payload.get("attemptId"));
+                if ("quiz_grade".equals(mode) || (attemptId != null && !attemptId.isBlank())) {
+                    log.warn("[Notes] quiz grading failed sessionId={} attemptId={} error={}",
+                            row.getSessionId(), attemptId, payload.get("errorMessage"));
+                    demoNoteService.markQuizAttemptFailed(
+                            row.getConversationId(), attemptId, asString(payload.get("errorMessage")));
+                    advanceSession(row.getSessionId(), SessionEvent.AGENT_FAILED);
+                    return;
+                }
                 log.warn("[Notes] turn failed sessionId={} error={}",
                         row.getSessionId(), payload.get("errorMessage"));
                 boolean imageDelivered = hasDeliveredInfographic(row.getConversationId());
@@ -97,6 +107,16 @@ public class NoteEventHandler implements VerlaEventHandler {
                 advanceSession(row.getSessionId(), SessionEvent.AGENT_FAILED);
             }
             case NOTE_CANCELLED -> {
+                String mode = asString(payload.get("mode"));
+                String attemptId = asString(payload.get("attemptId"));
+                if ("quiz_grade".equals(mode) || (attemptId != null && !attemptId.isBlank())) {
+                    log.info("[Notes] quiz grading cancelled sessionId={} attemptId={} reason={}",
+                            row.getSessionId(), attemptId, payload.get("reason"));
+                    demoNoteService.markQuizAttemptFailed(
+                            row.getConversationId(), attemptId, asString(payload.get("reason")));
+                    advanceSession(row.getSessionId(), SessionEvent.AGENT_CANCELLED);
+                    return;
+                }
                 log.info("[Notes] turn cancelled sessionId={} reason={}",
                         row.getSessionId(), payload.get("reason"));
                 // 取消按「未完成」收口：前端据此提示可重试，不落 failed 事件语义
@@ -144,20 +164,41 @@ public class NoteEventHandler implements VerlaEventHandler {
         demoNoteService.applyArtifactCommit(row.getConversationId(), contentMd, asLong(payload.get("versionNo")));
     }
 
-    /** 导图/播客/测验/知识图 extras：任何一项缺失都只跳过；绝不让 extras 把回合标失败。 */
+    /** 导图/播客/测验/知识图/答卷批改 extras：任何一项缺失都只跳过；绝不让 extras 把回合标失败。 */
     private void saveExtras(VerlaEventInbox row, Map<String, Object> payload) {
+        String mindmapJson = asString(payload.get("mindmapJson"));
         String blogMd = asString(payload.get("blogMd"));
+        String quizJson = asString(payload.get("quizJson"));
+        String infographicUrl = asString(payload.get("infographicUrl"));
+        String quizAttemptJson = asString(payload.get("quizAttemptJson"));
+        String attemptId = asString(payload.get("attemptId"));
+        boolean appendQuiz = Boolean.TRUE.equals(payload.get("appendQuiz"));
+        if (quizAttemptJson != null && !quizAttemptJson.isBlank()) {
+            demoNoteService.applyQuizAttemptResult(row.getConversationId(), quizAttemptJson, attemptId);
+        }
+        if (appendQuiz && hasText(quizJson)) {
+            demoNoteService.appendQuizQuestions(row.getConversationId(), quizJson);
+            quizJson = null;
+        }
+        boolean hasNoteExtras = hasText(mindmapJson) || hasText(blogMd) || hasText(quizJson) || hasText(infographicUrl);
+        if (!hasNoteExtras) {
+            return;
+        }
         NoteConversation saved = demoNoteService.applyExtras(
                 row.getConversationId(),
-                asString(payload.get("mindmapJson")),
+                mindmapJson,
                 blogMd,
-                asString(payload.get("quizJson")),
-                asString(payload.get("infographicUrl")));
+                quizJson,
+                infographicUrl);
         // 事务提交后再异步合成播客语音；失败只置 FAILED，前端回退按需合成
         if (saved != null && blogMd != null && !blogMd.isBlank()
                 && DemoNoteService.BLOG_AUDIO_PROCESSING.equals(saved.getBlogAudioStatus())) {
             blogAudioPrefetchService.schedule(saved, blogMd);
         }
+    }
+
+    private static boolean hasText(String value) {
+        return value != null && !value.isBlank();
     }
 
     /**
@@ -169,6 +210,11 @@ public class NoteEventHandler implements VerlaEventHandler {
     }
 
     private void completeTurn(VerlaEventInbox row, Map<String, Object> payload) {
+        if ("quiz_grade".equals(asString(payload.get("mode")))) {
+            // 简答批改回合只推进 session 终态，不能改动主会话状态或误触知识图退款
+            advanceSession(row.getSessionId(), SessionEvent.AGENT_COMPLETED);
+            return;
+        }
         NoteConversation before = demoNoteService.findByVerlaConversationId(row.getConversationId());
         boolean imagePending = before != null
                 && DemoNoteService.INFOGRAPHIC_STATUS_GENERATING.equals(before.getInfographicStatus())

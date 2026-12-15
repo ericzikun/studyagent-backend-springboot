@@ -28,6 +28,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -309,6 +310,58 @@ class DemoNoteControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.pendingProposal.proposalId").value("np_1"))
                 .andExpect(jsonPath("$.data.pendingProposal.baseVersion").value(3));
+    }
+
+    @Test
+    void quiz_submit_and_clear_endpoints_persist_and_dispatch_ai_grading() throws Exception {
+        NoteConversation gradingConv = conversation();
+        gradingConv.setQuizAttemptJson("{\"attemptId\":\"att_1\",\"status\":\"GRADING\"}");
+        when(service.resolveConversationId("user_1", "vc_abc")).thenReturn(NOTE_CONVERSATION_ID);
+        when(service.submitQuizAttempt("user_1", NOTE_CONVERSATION_ID, Map.of("q1", "my answer"), 35))
+                .thenReturn(new DemoNoteService.QuizSubmissionResult(gradingConv, true, "att_1"));
+
+        mockMvc.perform(post("/v1/demo/note/conversations/vc_abc/quiz/submit")
+                        .requestAttr("clerkUserId", "user_1")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"answers\":{\"q1\":\"my answer\"},\"durationSec\":35}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.quizAttemptJson").value("{\"attemptId\":\"att_1\",\"status\":\"GRADING\"}"));
+        verify(dispatcher).dispatchQuizGrading(gradingConv, "att_1");
+
+        NoteConversation clearedConv = conversation();
+        clearedConv.setQuizAttemptJson(null);
+        when(service.clearQuizAttempt("user_1", NOTE_CONVERSATION_ID)).thenReturn(clearedConv);
+
+        mockMvc.perform(delete("/v1/demo/note/conversations/vc_abc/quiz/attempt")
+                        .requestAttr("clerkUserId", "user_1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.quizAttemptJson").doesNotExist());
+        verify(service).clearQuizAttempt("user_1", NOTE_CONVERSATION_ID);
+    }
+
+    @Test
+    void generate_accepts_dual_source_and_exam_references() throws Exception {
+        NoteConversation prepared = conversation();
+        Map<String, Object> refs = Map.of("rubric", Map.of("text", "Show steps"));
+        when(service.prepareFirstTurn(eq("user_1"), eq(NOTE_CONVERSATION_ID), eq("file_youtube"), eq("obj_1"),
+                eq(null), eq("slides.pdf"), eq(null), eq(null), eq(null), eq(null), eq(null), eq(null),
+                eq("https://youtu.be/dQw4w9WgXcQ"), eq(refs)))
+                .thenReturn(NoteTurnPreparation.builder().conversation(prepared).history(List.of()).build());
+        when(service.parseExamReferences(prepared)).thenReturn(refs);
+        when(dispatcher.dispatch(eq(prepared), any(NoteTurnContext.class)))
+                .thenReturn(NoteGenerateDispatchResult.builder().build());
+
+        mockMvc.perform(post("/v1/demo/note/conversations/" + NOTE_CONVERSATION_ID + "/generate")
+                        .requestAttr("clerkUserId", "user_1")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sourceType\":\"file_youtube\",\"objectId\":\"obj_1\",\"filename\":\"slides.pdf\","
+                                + "\"youtubeUrl\":\"https://youtu.be/dQw4w9WgXcQ\","
+                                + "\"examReferences\":{\"rubric\":{\"text\":\"Show steps\"}}}"))
+                .andExpect(status().isOk());
+
+        ArgumentCaptor<NoteTurnContext> ctx = ArgumentCaptor.forClass(NoteTurnContext.class);
+        verify(dispatcher).dispatch(eq(prepared), ctx.capture());
+        assertEquals(refs, ctx.getValue().getExamReferences());
     }
 
     private static NoteMessage message(int seq, String role, String content) {

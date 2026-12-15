@@ -84,4 +84,10 @@ public class NoteGenerateRequest {
      * 首轮测验定制选项（count: few/standard/many, difficulty: easy/medium/hard, types: [...]）。
      */
     private java.util.Map<String, Object> quizOptions;
+
+    /** YouTube 视频链接（单独视频或与 objectId 搭配组成 file_youtube 双来源）。 */
+    private String youtubeUrl;
+
+    /** 备考四类专项参考（sample / syllabus / weakness / rubric），每项可带 objectId/filename/text。 */
+    private java.util.Map<String, Object> examReferences;
 }

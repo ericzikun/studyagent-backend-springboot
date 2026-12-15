@@ -424,6 +424,84 @@ public class NoteVerlaCommandDispatcher {
             throw new BusinessException(ApiCode.ILLEGAL_STATE.getCode(), "该功能已经生成");
         }
 
+        Map<String, Object> extraFields = new LinkedHashMap<>();
+        if ("podcast".equals(feature) && podcastOptions != null && !podcastOptions.isEmpty()) {
+            extraFields.put("podcastOptions", podcastOptions);
+        }
+        return dispatchExtrasPayload(noteConv, feature, requestId, extraFields);
+    }
+
+    /**
+     * 基于现有笔记与错题/追问追加新模拟题：复用 {@code cmd.note.generate} + {@code mode=extras_only} + {@code feature=quiz}，
+     * 通过 {@code appendQuiz=true} 让 Python 生成不重复的新题并由 Java 追加到 {@code quizJson.questions} 末尾。
+     */
+    @Transactional
+    public NoteGenerateDispatchResult dispatchQuizAppend(NoteConversation noteConv,
+                                                         Map<String, Object> quizOptions,
+                                                         String query,
+                                                         List<Map<String, Object>> wrongQuestions,
+                                                         String requestId) {
+        if (noteConv == null) {
+            throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "会话不存在");
+        }
+        if (noteConv.getNoteMd() == null || noteConv.getNoteMd().isBlank()) {
+            throw new BusinessException(ApiCode.ILLEGAL_STATE.getCode(), "笔记正文为空，无法继续出题");
+        }
+        Map<String, Object> extraFields = new LinkedHashMap<>();
+        extraFields.put("appendQuiz", true);
+        if (quizOptions != null && !quizOptions.isEmpty()) {
+            extraFields.put("quizOptions", quizOptions);
+        }
+        if (query != null && !query.isBlank()) {
+            extraFields.put("query", query.trim());
+        }
+        if (wrongQuestions != null && !wrongQuestions.isEmpty()) {
+            extraFields.put("wrongQuestions", wrongQuestions);
+        }
+        List<String> existingQuestions = extractExistingQuestionPrompts(noteConv.getQuizJson());
+        if (!existingQuestions.isEmpty()) {
+            extraFields.put("existingQuestions", existingQuestions);
+        }
+        return dispatchExtrasPayload(noteConv, "quiz", requestId, extraFields);
+    }
+
+    private List<String> extractExistingQuestionPrompts(String rawQuizJson) {
+        if (rawQuizJson == null || rawQuizJson.isBlank()) {
+            return List.of();
+        }
+        try {
+            Object parsed = JSON_MAPPER.readValue(rawQuizJson, Object.class);
+            List<?> rawList = null;
+            if (parsed instanceof List<?> list) {
+                rawList = list;
+            } else if (parsed instanceof Map<?, ?> map && map.get("questions") instanceof List<?> list) {
+                rawList = list;
+            }
+            if (rawList == null) {
+                return List.of();
+            }
+            List<String> prompts = new java.util.ArrayList<>();
+            for (Object item : rawList) {
+                if (item instanceof Map<?, ?> qMap && qMap.get("question") != null) {
+                    String text = String.valueOf(qMap.get("question")).trim();
+                    if (!text.isEmpty()) {
+                        prompts.add(text);
+                    }
+                }
+                if (prompts.size() >= 30) {
+                    break;
+                }
+            }
+            return prompts;
+        } catch (Exception ignored) {
+            return List.of();
+        }
+    }
+
+    private NoteGenerateDispatchResult dispatchExtrasPayload(NoteConversation noteConv,
+                                                             String feature,
+                                                             String requestId,
+                                                             Map<String, Object> extraFields) {
         Long verlaConversationId = noteConv.getVerlaConversationId();
         if (verlaConversationId == null) {
             throw new BusinessException(ApiCode.ILLEGAL_STATE.getCode(), "会话尚未接入主线事件通道");
@@ -486,8 +564,8 @@ public class NoteVerlaCommandDispatcher {
         if (examRefs != null && !examRefs.isEmpty()) {
             payload.put("examReferences", examRefs);
         }
-        if ("podcast".equals(feature) && podcastOptions != null && !podcastOptions.isEmpty()) {
-            payload.put("podcastOptions", podcastOptions);
+        if (extraFields != null && !extraFields.isEmpty()) {
+            payload.putAll(extraFields);
         }
 
         VerlaCommandEnvelope envelope = VerlaCommandEnvelope.builder()

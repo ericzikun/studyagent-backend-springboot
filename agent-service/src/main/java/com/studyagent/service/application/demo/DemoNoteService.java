@@ -65,7 +65,7 @@ public class DemoNoteService {
     private static final String QUIZ_ATTEMPT_STATUS_GRADING = "GRADING";
     private static final String QUIZ_ATTEMPT_STATUS_GRADED = "GRADED";
     private static final String QUIZ_ATTEMPT_STATUS_FAILED = "FAILED";
-    private static final int MAX_QUIZ_QUESTIONS = 20;
+    private static final int MAX_QUIZ_QUESTIONS = 50;
 
     private static final String YOUTUBE_SOURCE_TITLE = "YouTube 视频";
     /** watch / shorts / embed / live / youtu.be 都归一成 11 位 video id。 */
@@ -989,6 +989,65 @@ public class DemoNoteService {
         return c;
     }
 
+    /**
+     * 追加模拟试卷新题（{@code NOTE_EXTRAS_COMMIT} 带 {@code appendQuiz=true}）：
+     * 将新题追加到现有 {@code quizJson.questions} 末尾并分配不冲突的题号，同时保留已有的 {@code quizAttemptJson}。
+     */
+    @Transactional
+    public NoteConversation appendQuizQuestions(Long verlaConversationId, String incomingQuizJson) {
+        if (incomingQuizJson == null || incomingQuizJson.isBlank()) {
+            return null;
+        }
+        NoteConversation c = repo.findByVerlaConversationId(verlaConversationId).orElse(null);
+        if (c == null) {
+            log.warn("[Notes] quiz append dropped: no note conversation for verlaConvId={}", verlaConversationId);
+            return null;
+        }
+        List<Map<String, Object>> existing = new ArrayList<>(parseQuizQuestions(c.getQuizJson()));
+        List<Map<String, Object>> incoming = parseQuizQuestions(incomingQuizJson);
+        if (incoming.isEmpty()) {
+            return c;
+        }
+        java.util.Set<String> usedIds = new java.util.HashSet<>();
+        for (int i = 0; i < existing.size(); i++) {
+            Map<String, Object> q = existing.get(i);
+            String qid = resolveQuizQuestionId(q, i);
+            if (blankToNull(str(q.get("id"))) == null) {
+                q.put("id", qid);
+            }
+            usedIds.add(qid);
+        }
+        int nextSeq = existing.size() + 1;
+        int added = 0;
+        for (Map<String, Object> raw : incoming) {
+            if (existing.size() >= MAX_QUIZ_QUESTIONS) {
+                break;
+            }
+            Map<String, Object> copy = new LinkedHashMap<>(raw);
+            String candidateId = blankToNull(str(copy.get("id")));
+            if (candidateId == null || usedIds.contains(candidateId)) {
+                while (usedIds.contains("q" + nextSeq)) {
+                    nextSeq += 1;
+                }
+                candidateId = "q" + nextSeq;
+                nextSeq += 1;
+            }
+            copy.put("id", candidateId);
+            usedIds.add(candidateId);
+            existing.add(copy);
+            added += 1;
+        }
+        if (added == 0) {
+            return c;
+        }
+        c.setQuizJson(writeJson(Map.of("questions", existing), "quiz questions"));
+        c.setUpdatedAt(LocalDateTime.now());
+        repo.saveConversation(c);
+        log.info("[Notes] quiz questions appended verlaConvId={} added={} total={}",
+                verlaConversationId, added, existing.size());
+        return c;
+    }
+
     // ============ 模拟试卷作答 / 批改 / 重做 ============
 
     /** 交卷结果：带回落库后的会话以及是否需要派发 Python 异步批改简答题。 */
@@ -1093,13 +1152,18 @@ public class DemoNoteService {
             }
         }
 
+        boolean hasObjectiveMistakes = !hasPendingShortAnswer
+                && !savedAnswers.isEmpty()
+                && correctCount < questions.size();
+        boolean needsAiGrading = hasPendingShortAnswer || hasObjectiveMistakes;
+
         String attemptId = "att_" + java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 12);
         String nowIso = java.time.Instant.now().toString();
         Map<String, Object> attempt = new LinkedHashMap<>();
         attempt.put("attemptId", attemptId);
-        attempt.put("status", hasPendingShortAnswer ? QUIZ_ATTEMPT_STATUS_GRADING : QUIZ_ATTEMPT_STATUS_GRADED);
+        attempt.put("status", needsAiGrading ? QUIZ_ATTEMPT_STATUS_GRADING : QUIZ_ATTEMPT_STATUS_GRADED);
         attempt.put("submittedAt", nowIso);
-        if (!hasPendingShortAnswer) {
+        if (!needsAiGrading) {
             attempt.put("gradedAt", nowIso);
         }
         attempt.put("durationSec", durationSec == null ? 0 : Math.max(0, durationSec));
@@ -1116,7 +1180,7 @@ public class DemoNoteService {
         repo.saveConversation(c);
         log.info("[Notes] quiz submitted demoId={} attemptId={} status={} objectiveEarned={}/{}",
                 c.getId(), attemptId, attempt.get("status"), earnedScore, totalScore);
-        return new QuizSubmissionResult(c, hasPendingShortAnswer, attemptId);
+        return new QuizSubmissionResult(c, needsAiGrading, attemptId);
     }
 
     /** 整卷重做：显式清空 quizAttemptJson。 */

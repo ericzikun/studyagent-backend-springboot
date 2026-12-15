@@ -172,11 +172,16 @@ public class NoteEventHandler implements VerlaEventHandler {
         String infographicUrl = asString(payload.get("infographicUrl"));
         String quizAttemptJson = asString(payload.get("quizAttemptJson"));
         String attemptId = asString(payload.get("attemptId"));
+        boolean appendQuiz = Boolean.TRUE.equals(payload.get("appendQuiz"));
         if (quizAttemptJson != null && !quizAttemptJson.isBlank()) {
             demoNoteService.applyQuizAttemptResult(row.getConversationId(), quizAttemptJson, attemptId);
         }
+        if (appendQuiz && hasText(quizJson)) {
+            demoNoteService.appendQuizQuestions(row.getConversationId(), quizJson);
+            quizJson = null;
+        }
         boolean hasNoteExtras = hasText(mindmapJson) || hasText(blogMd) || hasText(quizJson) || hasText(infographicUrl);
-        if (!hasNoteExtras && hasText(quizAttemptJson)) {
+        if (!hasNoteExtras) {
             return;
         }
         NoteConversation saved = demoNoteService.applyExtras(

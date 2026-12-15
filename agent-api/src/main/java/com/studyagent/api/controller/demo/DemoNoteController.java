@@ -417,6 +417,51 @@ public class DemoNoteController {
     }
 
     /**
+     * 基于现有笔记与错题/用户追问继续生成并追加新的模拟题（走 MQ 主线）。
+     */
+    @PostMapping("/conversations/{id}/quiz/append")
+    public Result<NoteGenerateResponseVO> appendQuiz(
+            @RequestAttribute("clerkUserId") String clerkUserId,
+            @PathVariable String id,
+            @RequestBody(required = false) Map<String, Object> body) {
+        noteAccessService.assertCanUseNotes(clerkUserId);
+        NoteConversation conv = service.getOwned(
+                clerkUserId, service.resolveConversationId(clerkUserId, id));
+        String requestId = body == null || body.get("requestId") == null
+                ? null : String.valueOf(body.get("requestId"));
+        String query = body == null || body.get("query") == null
+                ? null : String.valueOf(body.get("query"));
+        Map<String, Object> quizOptions = null;
+        if (body != null && body.get("quizOptions") instanceof Map<?, ?> rawOpts) {
+            quizOptions = new java.util.LinkedHashMap<>();
+            for (Map.Entry<?, ?> entry : rawOpts.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    quizOptions.put(String.valueOf(entry.getKey()), entry.getValue());
+                }
+            }
+        }
+        java.util.List<Map<String, Object>> wrongQuestions = null;
+        if (body != null && body.get("wrongQuestions") instanceof java.util.List<?> rawWrong) {
+            wrongQuestions = new java.util.ArrayList<>();
+            for (Object item : rawWrong) {
+                if (item instanceof Map<?, ?> itemMap) {
+                    Map<String, Object> row = new java.util.LinkedHashMap<>();
+                    for (Map.Entry<?, ?> entry : itemMap.entrySet()) {
+                        if (entry.getKey() != null && entry.getValue() != null) {
+                            row.put(String.valueOf(entry.getKey()), entry.getValue());
+                        }
+                    }
+                    if (!row.isEmpty()) {
+                        wrongQuestions.add(row);
+                    }
+                }
+            }
+        }
+        return Result.success(NoteGenerateResponseVO.from(
+                commandDispatcher.dispatchQuizAppend(conv, quizOptions, query, wrongQuestions, requestId)));
+    }
+
+    /**
      * 派发一轮笔记回合。
      * <p>首轮（带 {@code objectId}/{@code text}/{@code youtubeUrl}）：落素材 + 把 query 落成第 1 条用户消息 →
      * 解析 → 归纳 → 写整篇笔记。<br>

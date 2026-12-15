@@ -939,6 +939,49 @@ class DemoNoteServiceTest {
                 "Physics", "exam_prep", "en", null, "game_hud", List.of("quiz"), null, badRefs));
     }
 
+    @Test
+    void submit_objective_quiz_with_mistakes_triggers_ai_summary_grading() throws Exception {
+        NoteConversation conv = draft();
+        conv.setQuizJson("{\"questions\":["
+                + "{\"id\":\"q1\",\"type\":\"single_choice\",\"score\":10,\"question\":\"Q1\",\"options\":[\"A\",\"B\",\"C\",\"D\"],\"answerIndex\":1},"
+                + "{\"id\":\"q2\",\"type\":\"fill_blank\",\"score\":10,\"question\":\"Q2\",\"answer\":\"ATP\"}"
+                + "]}");
+        when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(conv));
+        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        DemoNoteService.QuizSubmissionResult res = service.submitQuizAttempt(
+                "user_1", NOTE_CONVERSATION_ID, Map.of("q1", 0, "q2", "ATP"), 20);
+
+        assertTrue(res.needsAiGrading());
+        Map<?, ?> parsed = new ObjectMapper().readValue(res.conversation().getQuizAttemptJson(), Map.class);
+        assertEquals("GRADING", parsed.get("status"));
+        assertEquals(10, parsed.get("earnedScore"));
+        assertEquals(1, parsed.get("correctCount"));
+    }
+
+    @Test
+    void append_quiz_questions_merges_ids_and_preserves_existing_attempt() throws Exception {
+        NoteConversation conv = draft();
+        conv.setQuizJson("{\"questions\":[{\"id\":\"q1\",\"type\":\"single_choice\",\"question\":\"Old Q1\",\"options\":[\"A\",\"B\",\"C\",\"D\"],\"answerIndex\":0}]}");
+        conv.setQuizAttemptJson("{\"attemptId\":\"att_1\",\"status\":\"GRADED\"}");
+        when(repo.findByVerlaConversationId(VERLA_CONVERSATION_ID)).thenReturn(Optional.of(conv));
+        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        NoteConversation updated = service.appendQuizQuestions(
+                VERLA_CONVERSATION_ID,
+                "{\"questions\":[{\"id\":\"q1\",\"type\":\"short_answer\",\"question\":\"New Q2\",\"referenceAnswer\":\"Ref 2\"},"
+                        + "{\"type\":\"fill_blank\",\"question\":\"New Q3 ____\",\"answer\":\"Ans 3\"}]}");
+
+        org.junit.jupiter.api.Assertions.assertNotNull(updated);
+        assertEquals("{\"attemptId\":\"att_1\",\"status\":\"GRADED\"}", updated.getQuizAttemptJson());
+        Map<?, ?> parsed = new ObjectMapper().readValue(updated.getQuizJson(), Map.class);
+        List<?> questions = (List<?>) parsed.get("questions");
+        assertEquals(3, questions.size());
+        assertEquals("q1", ((Map<?, ?>) questions.get(0)).get("id"));
+        assertEquals("q2", ((Map<?, ?>) questions.get(1)).get("id"));
+        assertEquals("q3", ((Map<?, ?>) questions.get(2)).get("id"));
+    }
+
     private static NoteMessage message(String role, String content) {
         NoteMessage m = new NoteMessage();
         m.setRole(role);

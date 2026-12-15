@@ -98,9 +98,15 @@ public class NoteEventHandler implements VerlaEventHandler {
                 }
                 log.warn("[Notes] turn failed sessionId={} error={}",
                         row.getSessionId(), payload.get("errorMessage"));
+                String errorCode = asString(payload.get("errorCode"));
+                String failedMsg = asString(payload.get("errorMessage"));
+                if (errorCode != null && !errorCode.isBlank()
+                        && (failedMsg == null || !failedMsg.startsWith("[" + errorCode + "]"))) {
+                    failedMsg = "[" + errorCode + "] " + (failedMsg == null ? "" : failedMsg);
+                }
                 boolean imageDelivered = hasDeliveredInfographic(row.getConversationId());
                 demoNoteService.markFailed(
-                        row.getConversationId(), asString(payload.get("errorMessage")));
+                        row.getConversationId(), failedMsg);
                 if (!imageDelivered) {
                     verlaQuotaService.refundBySessionId(row.getSessionId(), "note_failed");
                 }

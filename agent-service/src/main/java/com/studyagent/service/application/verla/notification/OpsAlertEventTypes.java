@@ -19,6 +19,7 @@ public final class OpsAlertEventTypes {
             "SIMULATION_FAILED",
             "AI_DETECTION_FAILED",
             "AI_HUMANIZER_FAILED",
+            "NOTE_FAILED",
             "AGENT_FAILED"
     );
 

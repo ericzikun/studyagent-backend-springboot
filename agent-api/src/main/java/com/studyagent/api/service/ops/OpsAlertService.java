@@ -4,16 +4,19 @@ import com.studyagent.api.config.OpsAlertProperties;
 import com.studyagent.api.service.robot.RobotNotifyRouteKind;
 import com.studyagent.api.service.robot.RobotNotifyService;
 import com.studyagent.service.application.verla.notification.OpsTaskFailureEvent;
+import com.studyagent.service.domain.demo.note.NoteConversation;
+import com.studyagent.service.domain.demo.note.repo.DemoNoteRepository;
 import com.studyagent.service.domain.verla.VerlaConversation;
 import com.studyagent.service.domain.verla.VerlaSession;
 import com.studyagent.service.domain.verla.repo.VerlaConversationRepository;
 import com.studyagent.service.domain.verla.repo.VerlaSessionRepository;
 import com.studyagent.service.domain.verla.state.SessionStatus;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -24,7 +27,6 @@ import java.util.Map;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class OpsAlertService {
 
     private final VerlaSessionRepository sessionRepository;
@@ -34,6 +36,39 @@ public class OpsAlertService {
     private final OpsAlertClassifier classifier;
     private final OpsAlertFormatter formatter;
     private final OpsAlertRateLimiter rateLimiter;
+    private final DemoNoteRepository noteRepository;
+
+    public OpsAlertService(
+            VerlaSessionRepository sessionRepository,
+            VerlaConversationRepository conversationRepository,
+            RobotNotifyService robotNotifyService,
+            OpsAlertProperties properties,
+            OpsAlertClassifier classifier,
+            OpsAlertFormatter formatter,
+            OpsAlertRateLimiter rateLimiter) {
+        this(sessionRepository, conversationRepository, robotNotifyService, properties,
+                classifier, formatter, rateLimiter, null);
+    }
+
+    @Autowired
+    public OpsAlertService(
+            VerlaSessionRepository sessionRepository,
+            VerlaConversationRepository conversationRepository,
+            RobotNotifyService robotNotifyService,
+            OpsAlertProperties properties,
+            OpsAlertClassifier classifier,
+            OpsAlertFormatter formatter,
+            OpsAlertRateLimiter rateLimiter,
+            @Autowired(required = false) DemoNoteRepository noteRepository) {
+        this.sessionRepository = sessionRepository;
+        this.conversationRepository = conversationRepository;
+        this.robotNotifyService = robotNotifyService;
+        this.properties = properties;
+        this.classifier = classifier;
+        this.formatter = formatter;
+        this.rateLimiter = rateLimiter;
+        this.noteRepository = noteRepository;
+    }
 
     public void handle(OpsTaskFailureEvent event) {
         try {
@@ -47,7 +82,8 @@ public class OpsAlertService {
                 return;
             }
 
-            OpsAlertKind kind = classifier.classify(event.eventType(), session);
+            boolean isExamPrep = isExamPrepSession(session);
+            OpsAlertKind kind = classifier.classify(event.eventType(), session, isExamPrep);
             if (kind == null) {
                 return;
             }
@@ -67,8 +103,9 @@ public class OpsAlertService {
             VerlaConversation conversation = session.getConversationId() == null
                     ? null
                     : conversationRepository.findById(session.getConversationId());
-            String title = formatter.buildTitle(kind, session, properties.getEnv());
-            String content = formatter.buildContent(kind, session, conversation, event.payload(), event.eventType());
+            String title = formatter.buildTitle(kind, session, properties.getEnv(), isExamPrep);
+            String content = formatter.buildContent(
+                    kind, session, conversation, event.payload(), event.eventType(), isExamPrep);
 
             if (properties.isDryRun()) {
                 log.info("[ops-alert] dry-run sessionId={} type={} title={}",
@@ -107,5 +144,19 @@ public class OpsAlertService {
         }
         meta.put("event_type", event.eventType());
         return meta;
+    }
+
+    private boolean isExamPrepSession(VerlaSession session) {
+        if (noteRepository == null || session == null || session.getConversationId() == null) {
+            return false;
+        }
+        String kind = session.getKind() == null ? "" : session.getKind().toUpperCase(Locale.ROOT);
+        if (!"NOTE".equals(kind)) {
+            return false;
+        }
+        NoteConversation noteConv = noteRepository.findByVerlaConversationId(session.getConversationId()).orElse(null);
+        return noteConv != null
+                && noteConv.getFeatures() != null
+                && noteConv.getFeatures().toLowerCase(Locale.ROOT).contains("exam_prep");
     }
 }

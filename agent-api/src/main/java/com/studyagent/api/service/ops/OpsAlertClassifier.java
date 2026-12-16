@@ -30,8 +30,16 @@ public class OpsAlertClassifier {
             "CAPABILITY_FAILED", "Humanizer 失败", "warn", "notify.ops.capability.failed", false, true);
     private static final OpsAlertKind MATERIALS_FAILED = new OpsAlertKind(
             "CAPABILITY_FAILED", "材料生成失败", "warn", "notify.ops.capability.failed", false, true);
+    private static final OpsAlertKind NOTE_FAILED = new OpsAlertKind(
+            "CAPABILITY_FAILED", "AI Note 失败", "warn", "notify.ops.capability.failed", false, true);
+    private static final OpsAlertKind EXAM_PREP_FAILED = new OpsAlertKind(
+            "CAPABILITY_FAILED", "Exam Prep 失败", "warn", "notify.ops.capability.failed", false, true);
 
     public OpsAlertKind classify(String eventType, VerlaSession session) {
+        return classify(eventType, session, false);
+    }
+
+    public OpsAlertKind classify(String eventType, VerlaSession session, boolean isExamPrep) {
         if (eventType == null) {
             return null;
         }
@@ -43,6 +51,7 @@ public class OpsAlertClassifier {
             case "SIMULATION_FAILED" -> SIMULATION_FAILED;
             case "AI_DETECTION_FAILED" -> DETECTION_FAILED;
             case "AI_HUMANIZER_FAILED" -> HUMANIZER_FAILED;
+            case "NOTE_FAILED" -> isExamPrep ? EXAM_PREP_FAILED : NOTE_FAILED;
             case "AGENT_FAILED" -> classifyAgentFailed(session);
             default -> null;
         };

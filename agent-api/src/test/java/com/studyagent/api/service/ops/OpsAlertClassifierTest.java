@@ -82,6 +82,22 @@ class OpsAlertClassifierTest {
     }
 
     @Test
+    void noteAndExamPrepFailures_areClassifiedDistinctly() {
+        OpsAlertKind noteKind = classifier.classify("NOTE_FAILED", session("NOTE", "demo_note_maker"), false);
+        OpsAlertKind examKind = classifier.classify("NOTE_FAILED", session("NOTE", "demo_note_maker"), true);
+
+        assertThat(noteKind).isNotNull();
+        assertThat(noteKind.alertType()).isEqualTo("CAPABILITY_FAILED");
+        assertThat(noteKind.label()).isEqualTo("AI Note 失败");
+        assertThat(noteKind.capability()).isTrue();
+
+        assertThat(examKind).isNotNull();
+        assertThat(examKind.alertType()).isEqualTo("CAPABILITY_FAILED");
+        assertThat(examKind.label()).isEqualTo("Exam Prep 失败");
+        assertThat(examKind.capability()).isTrue();
+    }
+
+    @Test
     void unknownEvent_isIgnored() {
         assertThat(classifier.classify("SOMETHING_FAILED", session("ASSIGNMENT", "ASSIGNMENT"))).isNull();
     }

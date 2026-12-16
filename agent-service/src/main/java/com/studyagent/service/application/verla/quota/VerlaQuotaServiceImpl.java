@@ -45,6 +45,7 @@ public class VerlaQuotaServiceImpl implements VerlaQuotaService {
 
     private static final String SOURCE_TYPE_VERLA_SESSION = "verla_session";
     private static final String SOURCE_TYPE_NOTE_INFOGRAPHIC = "note_infographic";
+    private static final String SOURCE_TYPE_EXAM_PREP_INFOGRAPHIC = "exam_prep_infographic";
     private static final String SOURCE_TYPE_SIMULATION_SESSION = "simulation_session";
 
     private final QuotaDomainService quotaDomainService;
@@ -102,19 +103,33 @@ public class VerlaQuotaServiceImpl implements VerlaQuotaService {
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
     public NoteInfographicReservation reserveForNoteInfographic(VerlaQuotaContext ctx, boolean throwIfInsufficient) {
+        return reserveForInfographic(ctx, FeatureCode.NOTE_INFOGRAPHIC, SOURCE_TYPE_NOTE_INFOGRAPHIC, throwIfInsufficient);
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public NoteInfographicReservation reserveForExamPrepInfographic(VerlaQuotaContext ctx, boolean throwIfInsufficient) {
+        return reserveForInfographic(ctx, FeatureCode.EXAM_PREP_INFOGRAPHIC, SOURCE_TYPE_EXAM_PREP_INFOGRAPHIC, throwIfInsufficient);
+    }
+
+    private NoteInfographicReservation reserveForInfographic(
+            VerlaQuotaContext ctx,
+            FeatureCode feature,
+            String sourceType,
+            boolean throwIfInsufficient) {
         if (ctx == null || ctx.sessionId() == null) {
             throw new IllegalArgumentException("VerlaQuotaContext.sessionId is required");
         }
         if (isQuotaExempt(ctx.clerkUserId())) {
-            log.info("[VerlaQuota] note infographic exempt: userId={}, sessionId={}",
-                    ctx.clerkUserId(), ctx.sessionId());
+            log.info("[VerlaQuota] {} exempt: userId={}, sessionId={}",
+                    feature.getCode(), ctx.clerkUserId(), ctx.sessionId());
             return NoteInfographicReservation.exempt();
         }
-        if (!quotaDomainService.canConsume(ctx.clerkUserId(), FeatureCode.NOTE_INFOGRAPHIC.getCode(), 1L)) {
-            log.info("[VerlaQuota] note infographic insufficient: userId={}, sessionId={}",
-                    ctx.clerkUserId(), ctx.sessionId());
+        if (!quotaDomainService.canConsume(ctx.clerkUserId(), feature.getCode(), 1L)) {
+            log.info("[VerlaQuota] {} insufficient: userId={}, sessionId={}",
+                    feature.getCode(), ctx.clerkUserId(), ctx.sessionId());
             if (throwIfInsufficient) {
-                throwNoteInfographicInsufficient(ctx.clerkUserId());
+                throwInfographicInsufficient(ctx.clerkUserId(), feature);
             }
             return NoteInfographicReservation.insufficient();
         }
@@ -123,39 +138,39 @@ public class VerlaQuotaServiceImpl implements VerlaQuotaService {
         biz.put("charged_mode", "per_image");
         ConsumeResult cr = quotaDomainService.consume(
                 ctx.clerkUserId(),
-                FeatureCode.NOTE_INFOGRAPHIC.getCode(),
+                feature.getCode(),
                 1L,
-                SOURCE_TYPE_NOTE_INFOGRAPHIC,
+                sourceType,
                 String.valueOf(ctx.sessionId()),
                 biz,
-                noteInfographicIdempotencyKey(ctx));
+                infographicIdempotencyKey(ctx, feature));
         boolean bound = sessionRepository.bindQuotaLedger(ctx.sessionId(), cr.ledgerId(), 1L);
         if (!bound) {
             VerlaSession current = sessionRepository.findById(ctx.sessionId());
             Long alreadyBound = current == null ? null : current.getQuotaLedgerId();
-            log.error("[VerlaQuota] note infographic duplicate consume: sessionId={}, newLedgerId={}, existingLedgerId={}",
-                    ctx.sessionId(), cr.ledgerId(), alreadyBound);
+            log.error("[VerlaQuota] {} duplicate consume: sessionId={}, newLedgerId={}, existingLedgerId={}",
+                    feature.getCode(), ctx.sessionId(), cr.ledgerId(), alreadyBound);
             throw new IllegalStateException(
-                    "Concurrent note infographic billing detected: sessionId=" + ctx.sessionId()
+                    "Concurrent " + feature.getCode() + " billing detected: sessionId=" + ctx.sessionId()
                             + ", existingLedgerId=" + alreadyBound);
         }
-        log.info("[VerlaQuota] note infographic reserved: userId={}, sessionId={}, ledgerId={}",
-                ctx.clerkUserId(), ctx.sessionId(), cr.ledgerId());
+        log.info("[VerlaQuota] {} reserved: userId={}, sessionId={}, ledgerId={}",
+                feature.getCode(), ctx.clerkUserId(), ctx.sessionId(), cr.ledgerId());
         return NoteInfographicReservation.reserved(cr.ledgerId());
     }
 
-    private void throwNoteInfographicInsufficient(String clerkUserId) {
+    private void throwInfographicInsufficient(String clerkUserId, FeatureCode feature) {
         QuotaBalance balance = quotaDomainService.getUserQuota(
-                clerkUserId, FeatureCode.NOTE_INFOGRAPHIC.getCode());
+                clerkUserId, feature.getCode());
         throw new InsufficientQuotaException(
-                "Insufficient quota for note_infographic, required=1, available="
+                "Insufficient quota for " + feature.getCode() + ", required=1, available="
                         + balance.totalAvailable(),
                 InsufficientQuotaData.builder()
                         .clerkUserId(clerkUserId)
                         .featureCode(balance.featureCode())
                         .featureName(balance.featureName())
-                        .purchaseProductId(purchaseProductId(FeatureCode.NOTE_INFOGRAPHIC))
-                        .blockedAction(blockedAction(FeatureCode.NOTE_INFOGRAPHIC))
+                        .purchaseProductId(purchaseProductId(feature))
+                        .blockedAction(blockedAction(feature))
                         .quotaUnit(balance.quotaUnit())
                         .freeBalance(balance.freeBalance())
                         .freePeriodTotal(balance.freePeriodTotal())
@@ -165,11 +180,14 @@ public class VerlaQuotaServiceImpl implements VerlaQuotaService {
                         .build());
     }
 
-    private String noteInfographicIdempotencyKey(VerlaQuotaContext ctx) {
+    private String infographicIdempotencyKey(VerlaQuotaContext ctx, FeatureCode feature) {
+        String prefix = feature == FeatureCode.EXAM_PREP_INFOGRAPHIC
+                ? "exam-prep-infographic"
+                : "note-infographic";
         if (ctx.requestId() != null && !ctx.requestId().isBlank()) {
-            return "note-infographic-request:" + ctx.requestId().trim();
+            return prefix + "-request:" + ctx.requestId().trim();
         }
-        return "note-infographic:" + ctx.conversationId() + ":" + ctx.turnId();
+        return prefix + ":" + ctx.conversationId() + ":" + ctx.turnId();
     }
 
     @Override
@@ -368,6 +386,9 @@ public class VerlaQuotaServiceImpl implements VerlaQuotaService {
         if (feature == FeatureCode.NOTE_INFOGRAPHIC) {
             return "note_infographic";
         }
+        if (feature == FeatureCode.EXAM_PREP_INFOGRAPHIC) {
+            return "exam_prep_infographic";
+        }
         return "assignment";
     }
 
@@ -380,6 +401,9 @@ public class VerlaQuotaServiceImpl implements VerlaQuotaService {
         }
         if (feature == FeatureCode.NOTE_INFOGRAPHIC) {
             return "note_infographic_generate";
+        }
+        if (feature == FeatureCode.EXAM_PREP_INFOGRAPHIC) {
+            return "exam_prep_infographic_generate";
         }
         return "assignment_generate";
     }

@@ -15,7 +15,9 @@ public enum FeatureCode {
     /** Notes demo：素材 → 笔记生成（pure-free 记账） */
     DEMO_NOTE_MAKER("demo_note_maker"),
     /** Notes：知识图生成（按张计费，独立于笔记正文） */
-    NOTE_INFOGRAPHIC("note_infographic");
+    NOTE_INFOGRAPHIC("note_infographic"),
+    /** Exam Prep：备考知识图生成（独立额度池，不与 AI Notes 共用） */
+    EXAM_PREP_INFOGRAPHIC("exam_prep_infographic");
 
     private final String code;
 

@@ -152,14 +152,16 @@ public class NoteVerlaCommandDispatcher {
         boolean infographicRequested = ctx.getFeatures() == null
                 || ctx.getFeatures().stream().anyMatch("infographic"::equalsIgnoreCase);
         if (ctx.isFirstTurn() && infographicRequested) {
-            NoteInfographicReservation reservation = verlaQuotaService.reserveForNoteInfographic(
-                    VerlaQuotaContext.builder()
-                            .clerkUserId(noteConv.getClerkUserId())
-                            .conversationId(verlaConversationId)
-                            .turnId(turn.getId())
-                            .sessionId(session.getId())
-                            .intent("NOTE_MAKER")
-                            .build());
+            VerlaQuotaContext quotaCtx = VerlaQuotaContext.builder()
+                    .clerkUserId(noteConv.getClerkUserId())
+                    .conversationId(verlaConversationId)
+                    .turnId(turn.getId())
+                    .sessionId(session.getId())
+                    .intent("NOTE_MAKER")
+                    .build();
+            NoteInfographicReservation reservation = isExamPrepConversation(noteConv)
+                    ? verlaQuotaService.reserveForExamPrepInfographic(quotaCtx, false)
+                    : verlaQuotaService.reserveForNoteInfographic(quotaCtx);
             noteConv.setInfographicStatus(reservation.allowed()
                     ? DemoNoteService.INFOGRAPHIC_STATUS_GENERATING
                     : DemoNoteService.INFOGRAPHIC_STATUS_QUOTA_EXHAUSTED);
@@ -307,16 +309,19 @@ public class NoteVerlaCommandDispatcher {
 
         String retryId = requestId == null || requestId.isBlank()
                 ? UUID.randomUUID().toString() : requestId.trim();
-        verlaQuotaService.reserveForNoteInfographic(
-                VerlaQuotaContext.builder()
-                        .clerkUserId(noteConv.getClerkUserId())
-                        .conversationId(verlaConversationId)
-                        .turnId(turn.getId())
-                        .sessionId(session.getId())
-                        .intent("NOTE_MAKER_INFOGRAPHIC_RETRY")
-                        .requestId(retryId)
-                        .build(),
-                true);
+        VerlaQuotaContext retryQuotaCtx = VerlaQuotaContext.builder()
+                .clerkUserId(noteConv.getClerkUserId())
+                .conversationId(verlaConversationId)
+                .turnId(turn.getId())
+                .sessionId(session.getId())
+                .intent("NOTE_MAKER_INFOGRAPHIC_RETRY")
+                .requestId(retryId)
+                .build();
+        if (isExamPrepConversation(noteConv)) {
+            verlaQuotaService.reserveForExamPrepInfographic(retryQuotaCtx, true);
+        } else {
+            verlaQuotaService.reserveForNoteInfographic(retryQuotaCtx, true);
+        }
 
         noteConv.setInfographicStatus(DemoNoteService.INFOGRAPHIC_STATUS_GENERATING);
         noteConv.setInfographicUrl(null);

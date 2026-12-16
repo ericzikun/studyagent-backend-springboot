@@ -195,8 +195,9 @@ public class NoteVerlaCommandDispatcher {
         mqOutboxService.createVerlaCommand(
                 envelope, commandExchange, VerlaCommandAction.CMD_NOTE_GENERATE.getCode());
 
+        boolean isExamPrep = isExamPrepConversation(noteConv);
         Map<String, Object> analyticsProps = new HashMap<>();
-        analyticsProps.put("task_type", "note");
+        analyticsProps.put("task_type", isExamPrep ? "exam_prep" : "note");
         analyticsProps.put("conversation_id", verlaConversationId);
         analyticsProps.put("note_conversation_id", noteConv.getId());
         analyticsProps.put("turn_id", turn.getId());
@@ -210,7 +211,11 @@ public class NoteVerlaCommandDispatcher {
             analyticsProps.put("output_language", ctx.getOutputLanguage());
         }
         analyticsService.capture(
-                noteConv.getClerkUserId(), AnalyticsEvents.NOTE_GENERATION_STARTED, analyticsProps);
+                noteConv.getClerkUserId(),
+                isExamPrep
+                        ? AnalyticsEvents.EXAM_PREP_GENERATION_STARTED
+                        : AnalyticsEvents.NOTE_GENERATION_STARTED,
+                analyticsProps);
 
         log.info("[Notes] dispatched cmd.note.generate noteConvId={}, verlaConvId={}, turnId={}, sessionId={}, "
                         + "firstTurn={}, historyMessages={}",
@@ -370,15 +375,20 @@ public class NoteVerlaCommandDispatcher {
         mqOutboxService.createVerlaCommand(
                 envelope, commandExchange, VerlaCommandAction.CMD_NOTE_GENERATE.getCode());
 
+        boolean isExamPrep = isExamPrepConversation(noteConv);
         Map<String, Object> analyticsProps = new HashMap<>();
-        analyticsProps.put("task_type", "note");
+        analyticsProps.put("task_type", isExamPrep ? "exam_prep" : "note");
         analyticsProps.put("conversation_id", verlaConversationId);
         analyticsProps.put("note_conversation_id", noteConv.getId());
         analyticsProps.put("turn_id", turn.getId());
         analyticsProps.put("session_id", session.getId());
         analyticsProps.put("mode", "infographic_only");
         analyticsService.capture(
-                noteConv.getClerkUserId(), AnalyticsEvents.NOTE_GENERATION_STARTED, analyticsProps);
+                noteConv.getClerkUserId(),
+                isExamPrep
+                        ? AnalyticsEvents.EXAM_PREP_GENERATION_STARTED
+                        : AnalyticsEvents.NOTE_GENERATION_STARTED,
+                analyticsProps);
 
         log.info("[Notes] dispatched infographic retry noteConvId={}, verlaConvId={}, turnId={}, sessionId={}, requestId={}",
                 noteConv.getId(), verlaConversationId, turn.getId(), session.getId(), retryId);
@@ -808,8 +818,7 @@ public class NoteVerlaCommandDispatcher {
         payload.put("noteConversationId", noteConv.getId());
         // Exam Prep 的会话行用 features=exam_prep 标记；每一轮都要下发 mode，
         // 否则后续轮会被 Python 当作普通 AI Note 回合处理。
-        boolean isExamPrep = noteConv.getFeatures() != null
-                && noteConv.getFeatures().contains("exam_prep");
+        boolean isExamPrep = isExamPrepConversation(noteConv);
         if (isExamPrep) {
             payload.put("mode", "exam_prep");
             payload.put("isExamPrep", true);
@@ -857,6 +866,12 @@ public class NoteVerlaCommandDispatcher {
             log.warn("[Notes] failed to parse examReferencesJson: {}", e.getMessage());
             return null;
         }
+    }
+
+    private static boolean isExamPrepConversation(NoteConversation noteConv) {
+        return noteConv != null
+                && noteConv.getFeatures() != null
+                && noteConv.getFeatures().toLowerCase(java.util.Locale.ROOT).contains("exam_prep");
     }
 
     private static String blankToNull(String value) {

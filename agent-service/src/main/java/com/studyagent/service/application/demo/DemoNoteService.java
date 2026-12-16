@@ -1823,6 +1823,7 @@ public class DemoNoteService {
         props.put("has_podcast", c.getBlogMd() != null);
         props.put("has_quiz", c.getQuizJson() != null);
         props.put("has_infographic", c.getInfographicUrl() != null);
+        props.put("has_study_guide", c.getStudyGuideMd() != null && !c.getStudyGuideMd().isBlank());
         props.put("blog_audio_status", c.getBlogAudioStatus());
         captureNoteAnalytics(c, AnalyticsEvents.NOTE_GENERATION_COMPLETED, props);
     }
@@ -1854,11 +1855,23 @@ public class DemoNoteService {
     }
 
     private void captureNoteAnalytics(NoteConversation c, String event, Map<String, Object> props) {
+        boolean isExamPrep = c.getFeatures() != null
+                && c.getFeatures().toLowerCase(java.util.Locale.ROOT).contains("exam_prep");
+        String resolvedEvent = event;
+        if (isExamPrep) {
+            if (AnalyticsEvents.NOTE_GENERATION_COMPLETED.equals(event)) {
+                resolvedEvent = AnalyticsEvents.EXAM_PREP_GENERATION_COMPLETED;
+            } else if (AnalyticsEvents.NOTE_GENERATION_FAILED.equals(event)) {
+                resolvedEvent = AnalyticsEvents.EXAM_PREP_GENERATION_FAILED;
+            } else if (AnalyticsEvents.NOTE_GENERATION_STARTED.equals(event)) {
+                resolvedEvent = AnalyticsEvents.EXAM_PREP_GENERATION_STARTED;
+            }
+        }
         Map<String, Object> properties = new HashMap<>(props);
-        properties.put("task_type", "note");
+        properties.put("task_type", isExamPrep ? "exam_prep" : "note");
         properties.put("conversation_id", c.getVerlaConversationId());
         properties.put("note_conversation_id", c.getId());
-        analyticsService.capture(c.getClerkUserId(), event, properties);
+        analyticsService.capture(c.getClerkUserId(), resolvedEvent, properties);
     }
 
     // ============ helpers ============

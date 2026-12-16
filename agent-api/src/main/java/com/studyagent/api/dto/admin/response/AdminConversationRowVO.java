@@ -56,9 +56,20 @@ public class AdminConversationRowVO {
                                               Long remainingQuota,
                                               boolean quotaUnlimited,
                                               FeatureCode featureCode) {
+        return from(conversation, dashboardStatus, ownerProfile, remainingQuota, quotaUnlimited, featureCode,
+                AdminConversationWorkspaceTaskType.fromConversation(conversation));
+    }
+
+    public static AdminConversationRowVO from(VerlaConversation conversation,
+                                              String dashboardStatus,
+                                              AdminOwnerProfile ownerProfile,
+                                              Long remainingQuota,
+                                              boolean quotaUnlimited,
+                                              FeatureCode featureCode,
+                                              AdminConversationWorkspaceTaskType taskType) {
         String displayName = ownerProfile == null ? null : ownerProfile.getDisplayName();
         return from(conversation, dashboardStatus, ownerProfile, displayName,
-                remainingQuota, quotaUnlimited, featureCode);
+                remainingQuota, quotaUnlimited, featureCode, taskType);
     }
 
     private static AdminConversationRowVO from(VerlaConversation conversation,
@@ -68,8 +79,22 @@ public class AdminConversationRowVO {
                                                Long remainingQuota,
                                                boolean quotaUnlimited,
                                                FeatureCode featureCode) {
-        AdminConversationWorkspaceTaskType taskType =
-                AdminConversationWorkspaceTaskType.fromConversation(conversation);
+        return from(conversation, dashboardStatus, ownerProfile, ownerDisplayName,
+                remainingQuota, quotaUnlimited, featureCode,
+                AdminConversationWorkspaceTaskType.fromConversation(conversation));
+    }
+
+    private static AdminConversationRowVO from(VerlaConversation conversation,
+                                               String dashboardStatus,
+                                               AdminOwnerProfile ownerProfile,
+                                               String ownerDisplayName,
+                                               Long remainingQuota,
+                                               boolean quotaUnlimited,
+                                               FeatureCode featureCode,
+                                               AdminConversationWorkspaceTaskType taskType) {
+        AdminConversationWorkspaceTaskType resolvedTaskType = taskType != null
+                ? taskType
+                : AdminConversationWorkspaceTaskType.fromConversation(conversation);
         AdminConversationRowVOBuilder builder = AdminConversationRowVO.builder()
                 .conversation(VerlaConversationVO.from(conversation, dashboardStatus))
                 .ownerClerkUserId(conversation.getUserId())
@@ -77,7 +102,7 @@ public class AdminConversationRowVO {
                 .remainingQuota(remainingQuota)
                 .quotaUnlimited(quotaUnlimited)
                 .quotaFeatureCode(featureCode == null ? null : featureCode.getCode())
-                .workspaceTaskType(taskType.getRouteKey())
+                .workspaceTaskType(resolvedTaskType.getRouteKey())
                 .readOnly(true);
         if (ownerProfile != null) {
             builder.ownerEmail(ownerProfile.getEmail())

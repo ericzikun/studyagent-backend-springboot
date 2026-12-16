@@ -490,6 +490,10 @@ public class NoteVerlaCommandDispatcher {
             extraFields.put("wrongQuestions", wrongQuestions);
         }
         List<String> existingQuestions = extractExistingQuestionPrompts(noteConv.getQuizJson());
+        if (existingQuestions.size() >= DemoNoteService.MAX_QUIZ_QUESTIONS) {
+            throw new BusinessException(ApiCode.ILLEGAL_STATE.getCode(),
+                    "模拟题已达上限（最多 " + DemoNoteService.MAX_QUIZ_QUESTIONS + " 题）");
+        }
         if (!existingQuestions.isEmpty()) {
             extraFields.put("existingQuestions", existingQuestions);
         }

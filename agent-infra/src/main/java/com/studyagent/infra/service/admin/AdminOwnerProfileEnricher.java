@@ -96,6 +96,7 @@ public class AdminOwnerProfileEnricher {
             case AI_DETECTION -> FeatureCode.AI_DETECTION;
             case AI_HUMANIZER -> FeatureCode.HUMANIZER;
             case SIMULATION -> FeatureCode.SIMULATION;
+            case NOTE, EXAM_PREP -> FeatureCode.DEMO_NOTE_MAKER;
             case ASSIGNMENT, UNKNOWN -> FeatureCode.TASK_CREATE;
         };
     }

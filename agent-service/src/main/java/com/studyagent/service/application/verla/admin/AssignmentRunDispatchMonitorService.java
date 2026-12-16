@@ -91,7 +91,8 @@ public class AssignmentRunDispatchMonitorService {
         Integer queuePosition = null;
         if (row.getOutboxStatus() != null
                 && row.getOutboxStatus() == MqOutbox.STATUS_UNSENT
-                && row.getOutboxId() != null) {
+                && row.getOutboxId() != null
+                && isAssignmentGateAction(row.getOutboxAction())) {
             LocalDateTime createdAt = row.getOutboxCreatedAt() == null
                     ? row.getSessionCreatedAt() : row.getOutboxCreatedAt();
             queuePosition = mqOutboxRepository.countDeferredAssignmentRunAhead(
@@ -187,8 +188,26 @@ public class AssignmentRunDispatchMonitorService {
             case "SIMULATION_STARTED" -> "Simulation started";
             case "SIMULATION_PROGRESS" -> "Simulation generating";
             case "SIMULATION_ARTIFACT_UPDATED" -> "Simulation artifact updated";
+            case "NOTE_PARSE_STARTED" -> "Parsing source materials";
+            case "NOTE_PARSE_COMPLETED" -> "Source materials parsed";
+            case "NOTE_TITLE_RESOLVED" -> "Title resolved";
+            case "NOTE_SUMMARIZE_STARTED" -> "Generating note / exam prep";
+            case "NOTE_CHAT_STREAM_CHUNK" -> "Streaming reply";
+            case "NOTE_ARTIFACT_BEGIN" -> "Writing document";
+            case "NOTE_ARTIFACT_DELTA" -> "Streaming document";
+            case "NOTE_ARTIFACT_COMMIT" -> "Document committed";
+            case "NOTE_EXTRAS_COMMIT" -> "Extras committed (mindmap/podcast/quiz)";
+            case "NOTE_INFOGRAPHIC_STATUS" -> "Infographic status updated";
+            case "NOTE_EDIT_PROPOSAL_READY" -> "Edit proposal ready";
+            case "NOTE_TURN_COMPLETED" -> "Completed";
+            case "NOTE_FAILED" -> "Failed";
+            case "NOTE_CANCELLED" -> "Cancelled";
             default -> eventType;
         };
+    }
+
+    private static boolean isAssignmentGateAction(String action) {
+        return "cmd.assignment.run".equals(action) || "cmd.agent.control.retry".equals(action);
     }
 
     private static String outboxStatusLabel(Integer status) {

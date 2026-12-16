@@ -46,7 +46,7 @@ public class AssignmentRunDispatchMonitorView {
         private Long outboxId;
         private String clerkUserId;
         private String featureCode;
-        /** ASSIGNMENT | SIMULATION */
+        /** ASSIGNMENT | SIMULATION | NOTE | EXAM_PREP */
         private String kind;
         private String sessionStatus;
         private String outboxStatus;

@@ -64,6 +64,12 @@ public final class AnalyticsEvents {
     public static final String NOTE_GENERATION_COMPLETED = "note:generation:completed";
     public static final String NOTE_GENERATION_FAILED = "note:generation:failed";
 
+    // ==================== Exam Prep 生成事件 ====================
+
+    public static final String EXAM_PREP_GENERATION_STARTED = "exam_prep:generation:started";
+    public static final String EXAM_PREP_GENERATION_COMPLETED = "exam_prep:generation:completed";
+    public static final String EXAM_PREP_GENERATION_FAILED = "exam_prep:generation:failed";
+
     // ==================== 支付 alias 事件（与前端冒号命名对齐，保留老事件兼容） ====================
 
     public static final String BILLING_CHECKOUT_SESSION_CREATED = "billing:checkout:session_created";

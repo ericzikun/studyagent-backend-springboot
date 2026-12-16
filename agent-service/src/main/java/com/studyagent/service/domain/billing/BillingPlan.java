@@ -27,6 +27,8 @@ public class BillingPlan {
     private String humanizerQuotaUnit;
     private Long noteInfographicQuota;
     private String noteInfographicQuotaUnit;
+    private Long examPrepInfographicQuota;
+    private String examPrepInfographicQuotaUnit;
     private Integer maxFiles;
     private Integer maxFollowupEdits;
     private String allowedOutputTypes;
@@ -49,6 +51,8 @@ public class BillingPlan {
                 .humanizerQuotaUnit("words")
                 .noteInfographicQuota(0L)
                 .noteInfographicQuotaUnit("time")
+                .examPrepInfographicQuota(0L)
+                .examPrepInfographicQuotaUnit("time")
                 .maxFiles(3)
                 .maxFollowupEdits(3)
                 .allowedOutputTypes("[\"writing\"]")
@@ -77,6 +81,8 @@ public class BillingPlan {
                 .humanizerQuotaUnit("words")
                 .noteInfographicQuota(0L)
                 .noteInfographicQuotaUnit("time")
+                .examPrepInfographicQuota(0L)
+                .examPrepInfographicQuotaUnit("time")
                 .maxFiles(3)
                 .maxFollowupEdits(0)
                 .allowedOutputTypes("[\"writing\"]")

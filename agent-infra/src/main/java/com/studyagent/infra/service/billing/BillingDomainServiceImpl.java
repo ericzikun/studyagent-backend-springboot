@@ -4430,6 +4430,8 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 .humanizerQuotaUnit("words")
                 .noteInfographicQuota(entity.getNoteInfographicQuota() == null ? 0L : entity.getNoteInfographicQuota())
                 .noteInfographicQuotaUnit("time")
+                .examPrepInfographicQuota(entity.getExamPrepInfographicQuota() == null ? 0L : entity.getExamPrepInfographicQuota())
+                .examPrepInfographicQuotaUnit("time")
                 .maxFiles(entity.getMaxFiles())
                 .maxFollowupEdits(entity.getMaxFollowupEdits())
                 .allowedOutputTypes(entity.getAllowedOutputTypes())

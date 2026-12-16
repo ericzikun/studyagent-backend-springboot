@@ -624,7 +624,9 @@ public class DemoNoteService {
             sb.append(i + 1).append(". [").append(tag).append("] (").append(type).append(") ")
                     .append(str(q.get("question"))).append('\n');
             if (answers.containsKey(qid)) {
-                sb.append("   Student answer: ").append(String.valueOf(answers.get(qid))).append('\n');
+                sb.append("   Student answer: ")
+                        .append(formatQuizChoiceValue(answers.get(qid), q.get("options")))
+                        .append('\n');
             }
             String ref = blankToNull(str(q.get("referenceAnswer")));
             if (ref == null) {
@@ -633,11 +635,18 @@ public class DemoNoteService {
             if (ref != null) {
                 sb.append("   Reference/Answer: ").append(ref).append('\n');
             } else if (q.get("options") instanceof List<?> opts && !opts.isEmpty()) {
-                sb.append("   Options: ").append(opts).append('\n');
+                for (int oi = 0; oi < opts.size(); oi++) {
+                    char letter = (char) ('A' + oi);
+                    sb.append("   ").append(letter).append(". ").append(opts.get(oi)).append('\n');
+                }
                 if (q.get("answerIndex") != null) {
-                    sb.append("   Correct index: ").append(q.get("answerIndex")).append('\n');
+                    sb.append("   Correct answer: ")
+                            .append(formatQuizChoiceValue(q.get("answerIndex"), opts))
+                            .append('\n');
                 } else if (q.get("answerIndices") != null) {
-                    sb.append("   Correct indices: ").append(q.get("answerIndices")).append('\n');
+                    sb.append("   Correct answers: ")
+                            .append(formatQuizChoiceValue(q.get("answerIndices"), opts))
+                            .append('\n');
                 }
             }
             if (res != null && res.get("feedback") != null) {
@@ -648,6 +657,25 @@ public class DemoNoteService {
             }
         }
         return sb.toString().trim();
+    }
+
+    private static String formatQuizChoiceValue(Object value, Object optionsObj) {
+        List<?> opts = optionsObj instanceof List<?> list ? list : List.of();
+        if (value instanceof Number num) {
+            int idx = num.intValue();
+            if (idx >= 0 && idx < opts.size()) {
+                return ((char) ('A' + idx)) + " (" + opts.get(idx) + ")";
+            }
+            return String.valueOf(idx);
+        }
+        if (value instanceof List<?> list) {
+            List<String> formatted = new ArrayList<>();
+            for (Object item : list) {
+                formatted.add(formatQuizChoiceValue(item, opts));
+            }
+            return String.join(", ", formatted);
+        }
+        return String.valueOf(value);
     }
 
     private String formatMindmapOutline(String rawMindmapJson) {

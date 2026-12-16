@@ -65,7 +65,7 @@ public class DemoNoteService {
     private static final String QUIZ_ATTEMPT_STATUS_GRADING = "GRADING";
     private static final String QUIZ_ATTEMPT_STATUS_GRADED = "GRADED";
     private static final String QUIZ_ATTEMPT_STATUS_FAILED = "FAILED";
-    private static final int MAX_QUIZ_QUESTIONS = 50;
+    public static final int MAX_QUIZ_QUESTIONS = 50;
 
     private static final String YOUTUBE_SOURCE_TITLE = "YouTube 视频";
     /** watch / shorts / embed / live / youtu.be 都归一成 11 位 video id。 */

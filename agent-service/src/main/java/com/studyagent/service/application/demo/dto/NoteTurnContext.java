@@ -42,6 +42,11 @@ public class NoteTurnContext {
      */
     private List<Map<String, Object>> referencedNotes;
 
+    /**
+     * 用户显式引用的当前会话右侧功能上下文：{@code [{view, label, content}]}。
+     */
+    private List<Map<String, Object>> referencedViews;
+
     /** 本轮是否允许联网搜索（用户显式打开）；false 时 Python 完全不挂搜索工具。 */
     private boolean webSearch;
 
@@ -56,4 +61,7 @@ public class NoteTurnContext {
 
     /** 首轮测验定制选项（count / difficulty / types），透传给 Python 测验生成器。 */
     private Map<String, Object> quizOptions;
+
+    /** 备考四类专项参考（sample / syllabus / weakness / rubric），解析后透传给 Python。 */
+    private Map<String, Object> examReferences;
 }

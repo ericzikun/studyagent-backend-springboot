@@ -27,12 +27,18 @@ public class DemoNoteConversationEntity {
     /** 上传附件的原始文件名（title 会被 AI 起的会话名覆盖，所以另存一份）。 */
     @TableField("attachment_filename")
     private String attachmentFilename;
+    /** YouTube 视频链接（单独视频或课件 + YouTube 双来源时有值）；替换资料时需支持置 NULL。 */
+    @TableField(value = "youtube_url", updateStrategy = FieldStrategy.ALWAYS)
+    private String youtubeUrl;
     @TableField("input_text")
     private String inputText;
     @TableField("course_name")
     private String courseName;
     @TableField("learning_goal")
     private String learningGoal;
+    /** 备考四类专项参考 JSON（sample/syllabus/weakness/rubric）；移除后需支持置 NULL。 */
+    @TableField(value = "exam_references_json", updateStrategy = FieldStrategy.ALWAYS)
+    private String examReferencesJson;
     /** 表单：笔记输出语言码。 */
     @TableField("output_language")
     private String outputLanguage;
@@ -52,9 +58,15 @@ public class DemoNoteConversationEntity {
     private String mindmapJson;
     @TableField(value = "blog_md", updateStrategy = FieldStrategy.ALWAYS)
     private String blogMd;
+    /** 备考复习大纲 Markdown；重新生成时必须能写回 NULL。 */
+    @TableField(value = "study_guide_md", updateStrategy = FieldStrategy.ALWAYS)
+    private String studyGuideMd;
     /** 四选一测验 JSON；重新生成时必须能写回 NULL。 */
     @TableField(value = "quiz_json", updateStrategy = FieldStrategy.ALWAYS)
     private String quizJson;
+    /** 模拟试卷作答与批改 JSON；整卷重做或重新生成时必须能写回 NULL。 */
+    @TableField(value = "quiz_attempt_json", updateStrategy = FieldStrategy.ALWAYS)
+    private String quizAttemptJson;
     /** 知识图 OSS URL；重新生成时必须能写回 NULL。 */
     @TableField(value = "infographic_url", updateStrategy = FieldStrategy.ALWAYS)
     private String infographicUrl;

@@ -29,12 +29,16 @@ public class NoteConversation {
      * 只留 objectId 的话前端画不出「文件 + 类型图标」。
      */
     private String attachmentFilename;
+    /** YouTube 视频链接（单独视频或 file_youtube 双来源时有值）。 */
+    private String youtubeUrl;
     /** 粘贴的原始文本（sourceType=text 时有值）。 */
     private String inputText;
     /** 表单：课程名称（可为空）。 */
     private String courseName;
     /** 表单：学习目标枚举码（exam_prep / quiz_review / homework / understand_lesson / take_notes / generate_questions / flashcards / other）。 */
     private String learningGoal;
+    /** 备考四类专项参考 JSON（sample/syllabus/weakness/rubric）。 */
+    private String examReferencesJson;
     /** 表单：笔记输出语言码。 */
     private String outputLanguage;
     /** 生成出的笔记 Markdown。 */
@@ -54,8 +58,12 @@ public class NoteConversation {
     private String mindmapJson;
     /** 博客 Markdown，与笔记同轮生成；旧会话为 null。 */
     private String blogMd;
+    /** 备考复习大纲 Markdown，与首轮笔记同轮生成；旧会话为 null。 */
+    private String studyGuideMd;
     /** 四选一测验 JSON（questions/options/answerIndex/explanation）；旧会话为 null。 */
     private String quizJson;
+    /** 模拟试卷最新作答与批改 JSON；未作答或已重做为 null。 */
+    private String quizAttemptJson;
     /** 知识图 OSS URL；与首轮 extras 同批生成，旧会话为 null。 */
     private String infographicUrl;
     /** 知识图状态：NONE / GENERATING / READY / FAILED / QUOTA_EXHAUSTED。 */

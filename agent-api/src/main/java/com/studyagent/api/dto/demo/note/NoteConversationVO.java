@@ -37,6 +37,8 @@ public class NoteConversationVO {
      * <p>左栏首页的「提交摘要」气泡靠它渲染带类型图标的文件 chip。
      */
     private String attachmentFilename;
+    /** YouTube 视频链接（单独视频或 file_youtube 双来源时有值）。 */
+    private String youtubeUrl;
     /**
      * sourceType=text 时粘贴的原始文本。
      * <p>刻意不截断：前端按行数折叠展示，截断会破坏「看全文」。
@@ -46,6 +48,8 @@ public class NoteConversationVO {
     private String courseName;
     /** 表单：学习目标枚举码。 */
     private String learningGoal;
+    /** 备考四类专项参考 JSON（sample/syllabus/weakness/rubric）。 */
+    private String examReferencesJson;
     /** 表单：笔记输出语言码。 */
     private String outputLanguage;
     private String noteMd;
@@ -67,8 +71,12 @@ public class NoteConversationVO {
     private String mindmapJson;
     /** 博客 Markdown；旧会话为 null。 */
     private String blogMd;
+    /** 备考复习大纲 Markdown；旧会话为 null。 */
+    private String studyGuideMd;
     /** 四选一测验 JSON；旧会话为 null。 */
     private String quizJson;
+    /** 模拟试卷最新作答与批改 JSON；未作答或已重做为 null。 */
+    private String quizAttemptJson;
     /** 知识图 OSS URL；旧会话为 null。 */
     private String infographicUrl;
     /** 知识图状态：NONE / GENERATING / READY / FAILED / QUOTA_EXHAUSTED。 */
@@ -108,9 +116,11 @@ public class NoteConversationVO {
                 .sourceType(c.getSourceType())
                 .attachmentObjectId(c.getAttachmentObjectId())
                 .attachmentFilename(c.getAttachmentFilename())
+                .youtubeUrl(c.getYoutubeUrl())
                 .inputText(c.getInputText())
                 .courseName(c.getCourseName())
                 .learningGoal(c.getLearningGoal())
+                .examReferencesJson(c.getExamReferencesJson())
                 .outputLanguage(c.getOutputLanguage())
                 .noteMd(c.getNoteMd())
                 .noteVersion(c.getNoteVersion())
@@ -119,7 +129,9 @@ public class NoteConversationVO {
                 .pendingProposal(pendingProposal)
                 .mindmapJson(c.getMindmapJson())
                 .blogMd(c.getBlogMd())
+                .studyGuideMd(c.getStudyGuideMd())
                 .quizJson(c.getQuizJson())
+                .quizAttemptJson(c.getQuizAttemptJson())
                 .infographicUrl(c.getInfographicUrl())
                 .infographicStatus(c.getInfographicStatus() == null || c.getInfographicStatus().isBlank()
                         ? "NONE" : c.getInfographicStatus())

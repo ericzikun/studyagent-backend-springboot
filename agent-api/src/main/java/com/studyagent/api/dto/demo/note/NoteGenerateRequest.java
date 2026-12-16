@@ -70,6 +70,12 @@ public class NoteGenerateRequest {
     private java.util.List<Long> referencedNoteIds;
 
     /**
+     * 本轮显式引用的当前会话右侧功能视图（note / quiz / mindmap / podcast）。
+     * <p>服务端从当前会话实时提取最新内容（含最新做题与错题结果）并裁剪后下发给 Python。
+     */
+    private java.util.List<String> referencedViews;
+
+    /**
      * 本轮是否允许 agent 联网搜索（用户在输入框里显式打开）。
      * <p>缺省 false —— 不给搜索工具，模型也就不会去搜。
      */
@@ -84,4 +90,10 @@ public class NoteGenerateRequest {
      * 首轮测验定制选项（count: few/standard/many, difficulty: easy/medium/hard, types: [...]）。
      */
     private java.util.Map<String, Object> quizOptions;
+
+    /** YouTube 视频链接（单独视频或与 objectId 搭配组成 file_youtube 双来源）。 */
+    private String youtubeUrl;
+
+    /** 备考四类专项参考（sample / syllabus / weakness / rubric），每项可带 objectId/filename/text。 */
+    private java.util.Map<String, Object> examReferences;
 }

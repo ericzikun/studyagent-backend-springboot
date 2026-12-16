@@ -47,7 +47,8 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
             FeatureCode.TASK_CREATE.getCode(),
             FeatureCode.AI_DETECTION.getCode(),
             FeatureCode.HUMANIZER.getCode(),
-            FeatureCode.NOTE_INFOGRAPHIC.getCode());
+            FeatureCode.NOTE_INFOGRAPHIC.getCode(),
+            FeatureCode.EXAM_PREP_INFOGRAPHIC.getCode());
     private static final String LEDGER_TYPE_PLAN_RESET = "plan_reset";
     private static final String LEDGER_TYPE_UPGRADE_GRANT = "upgrade_grant";
     private static final String LEDGER_TYPE_PLAN_CLEAR = "plan_clear";
@@ -864,6 +865,7 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
         grants.add(new FeatureGrant(FeatureCode.AI_DETECTION.getCode(), defaultLong(plan.getDetectionQuota())));
         grants.add(new FeatureGrant(FeatureCode.HUMANIZER.getCode(), defaultLong(plan.getHumanizerQuota())));
         grants.add(new FeatureGrant(FeatureCode.NOTE_INFOGRAPHIC.getCode(), defaultLong(plan.getNoteInfographicQuota())));
+        grants.add(new FeatureGrant(FeatureCode.EXAM_PREP_INFOGRAPHIC.getCode(), defaultLong(plan.getExamPrepInfographicQuota())));
         return grants;
     }
 
@@ -873,6 +875,7 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
             case "ai_detection" -> defaultLong(plan.getDetectionQuota());
             case "humanizer" -> defaultLong(plan.getHumanizerQuota());
             case "note_infographic" -> defaultLong(plan.getNoteInfographicQuota());
+            case "exam_prep_infographic" -> defaultLong(plan.getExamPrepInfographicQuota());
             default -> throw new IllegalArgumentException("Unsupported feature for plan refresh: " + featureCode);
         };
     }

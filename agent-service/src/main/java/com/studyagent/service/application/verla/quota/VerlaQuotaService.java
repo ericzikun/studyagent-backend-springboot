@@ -78,6 +78,13 @@ public interface VerlaQuotaService {
     NoteInfographicReservation reserveForNoteInfographic(VerlaQuotaContext ctx, boolean throwIfInsufficient);
 
     /**
+     * 备考知识图预占（独立额度池 {@code exam_prep_infographic}）。
+     */
+    default NoteInfographicReservation reserveForExamPrepInfographic(VerlaQuotaContext ctx, boolean throwIfInsufficient) {
+        return reserveForNoteInfographic(ctx, throwIfInsufficient);
+    }
+
+    /**
      * Assignment Clarify 流程入口前只读校验：余额不足时抛 {@link com.studyagent.common.exception.InsufficientQuotaException}，
      * 不扣费。真正扣费在 {@link #consumeForAssignmentRun}（{@code assignment/clarify/finalize} 派发前）。
      * 同 turn 已扣费时直接放行，与 {@link #consumeForAssignmentRun} 的 ledger 复用规则一致。

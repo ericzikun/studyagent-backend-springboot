@@ -16,8 +16,10 @@ import com.studyagent.service.application.verla.VerlaConversationService;
 import com.studyagent.service.domain.demo.note.NoteConversation;
 import com.studyagent.service.domain.demo.note.NoteMessage;
 import com.studyagent.service.domain.demo.note.repo.DemoNoteRepository;
-import lombok.RequiredArgsConstructor;
+import com.studyagent.service.domain.verla.VerlaAttachment;
+import com.studyagent.service.domain.verla.repo.VerlaAttachmentRepository;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -41,7 +43,6 @@ import java.util.regex.Pattern;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class DemoNoteService {
 
     /**
@@ -54,6 +55,17 @@ public class DemoNoteService {
     public static final String SOURCE_TYPE_FILE = "file";
     public static final String SOURCE_TYPE_TEXT = "text";
     public static final String SOURCE_TYPE_YOUTUBE = "youtube";
+    public static final String SOURCE_TYPE_FILE_YOUTUBE = "file_youtube";
+
+    private static final List<String> EXAM_REFERENCE_KEYS =
+            List.of("sample", "syllabus", "weakness", "rubric");
+    private static final int EXAM_REFERENCE_TEXT_MAX_CHARS = 2_000;
+    private static final int EXAM_REFERENCE_FILENAME_MAX_CHARS = 255;
+
+    private static final String QUIZ_ATTEMPT_STATUS_GRADING = "GRADING";
+    private static final String QUIZ_ATTEMPT_STATUS_GRADED = "GRADED";
+    private static final String QUIZ_ATTEMPT_STATUS_FAILED = "FAILED";
+    public static final int MAX_QUIZ_QUESTIONS = 50;
 
     private static final String YOUTUBE_SOURCE_TITLE = "YouTube 视频";
     /** watch / shorts / embed / live / youtu.be 都归一成 11 位 video id。 */
@@ -129,6 +141,27 @@ public class DemoNoteService {
     private final VerlaConversationService verlaConversationService;
     private final ObjectMapper objectMapper;
     private final AnalyticsService analyticsService;
+    private final VerlaAttachmentRepository attachmentRepository;
+
+    public DemoNoteService(DemoNoteRepository repo,
+                           VerlaConversationService verlaConversationService,
+                           ObjectMapper objectMapper,
+                           AnalyticsService analyticsService) {
+        this(repo, verlaConversationService, objectMapper, analyticsService, null);
+    }
+
+    @Autowired
+    public DemoNoteService(DemoNoteRepository repo,
+                           VerlaConversationService verlaConversationService,
+                           ObjectMapper objectMapper,
+                           AnalyticsService analyticsService,
+                           VerlaAttachmentRepository attachmentRepository) {
+        this.repo = repo;
+        this.verlaConversationService = verlaConversationService;
+        this.objectMapper = objectMapper;
+        this.analyticsService = analyticsService;
+        this.attachmentRepository = attachmentRepository;
+    }
 
     // ============ 会话 ============
 
@@ -180,12 +213,18 @@ public class DemoNoteService {
     }
 
     /**
-     * 本轮是否为首轮：请求带素材（objectId 或粘贴文本）即首轮。
-     * <p>Python 侧用同一判据（payload 带 objectId/inputText）；两处必须一致，
+     * 本轮是否为首轮：请求带素材（objectId / 粘贴文本 / YouTube 链接）即首轮。
+     * <p>Python 侧用同一判据（payload 带 objectId/inputText/youtubeUrl）；两处必须一致，
      * 否则会出现「Java 以为后续轮、Python 以为首轮」地重复解析素材。
      */
     public static boolean isFirstTurnInput(String sourceType, String objectId, String text) {
-        return blankToNull(objectId) != null || blankToNull(text) != null;
+        return isFirstTurnInput(sourceType, objectId, text, null);
+    }
+
+    public static boolean isFirstTurnInput(String sourceType, String objectId, String text, String youtubeUrl) {
+        return blankToNull(objectId) != null
+                || blankToNull(text) != null
+                || blankToNull(youtubeUrl) != null;
     }
 
     private NoteConversation createConversation(String clerkUserId, String outputLanguage) {
@@ -261,21 +300,50 @@ public class DemoNoteService {
                                                 String courseName, String learningGoal,
                                                 String outputLanguage, String query,
                                                 String infographicStyle, List<String> features) {
+        return prepareFirstTurn(clerkUserId, conversationId, sourceType, objectId, text, filename,
+                courseName, learningGoal, outputLanguage, query, infographicStyle, features, null, null);
+    }
+
+    @Transactional
+    public NoteTurnPreparation prepareFirstTurn(String clerkUserId, Long conversationId,
+                                                String sourceType, String objectId,
+                                                String text, String filename,
+                                                String courseName, String learningGoal,
+                                                String outputLanguage, String query,
+                                                String infographicStyle, List<String> features,
+                                                String youtubeUrl, Map<String, Object> examReferences) {
         NoteConversation c = getOwned(clerkUserId, conversationId);
-        String normalizedType = normalizeSourceType(sourceType, objectId, text);
-        if (SOURCE_TYPE_FILE.equals(normalizedType)) {
-            c.setSourceType(SOURCE_TYPE_FILE);
-            c.setAttachmentObjectId(objectId.trim());
+        String rawYoutubeUrl = blankToNull(youtubeUrl);
+        String normalizedType = normalizeSourceType(sourceType, objectId, text, rawYoutubeUrl);
+        if (SOURCE_TYPE_FILE_YOUTUBE.equals(normalizedType)) {
+            String trimmedObjectId = objectId.trim();
+            validateAttachmentOwnership(clerkUserId, trimmedObjectId);
+            String normalizedYoutube = normalizeYoutubeUrl(rawYoutubeUrl);
+            ensureTextFitsCommandPayload(normalizedYoutube, "YouTube 链接");
+            c.setSourceType(SOURCE_TYPE_FILE_YOUTUBE);
+            c.setAttachmentObjectId(trimmedObjectId);
             c.setAttachmentFilename(truncateToNull(filename, ATTACHMENT_FILENAME_MAX_LENGTH));
+            c.setYoutubeUrl(normalizedYoutube);
+            c.setInputText(null);
+            c.setTitle(truncate(filename == null || filename.isBlank() ? YOUTUBE_SOURCE_TITLE : filename.trim(),
+                    TITLE_MAX_LENGTH));
+        } else if (SOURCE_TYPE_FILE.equals(normalizedType)) {
+            String trimmedObjectId = objectId.trim();
+            validateAttachmentOwnership(clerkUserId, trimmedObjectId);
+            c.setSourceType(SOURCE_TYPE_FILE);
+            c.setAttachmentObjectId(trimmedObjectId);
+            c.setAttachmentFilename(truncateToNull(filename, ATTACHMENT_FILENAME_MAX_LENGTH));
+            c.setYoutubeUrl(null);
             c.setInputText(null);
             c.setTitle(truncate(filename == null || filename.isBlank() ? DRAFT_TITLE : filename.trim(),
                     TITLE_MAX_LENGTH));
         } else if (SOURCE_TYPE_YOUTUBE.equals(normalizedType)) {
-            String url = normalizeYoutubeUrl(text);
+            String url = normalizeYoutubeUrl(rawYoutubeUrl != null ? rawYoutubeUrl : text);
             ensureTextFitsCommandPayload(url, "YouTube 链接");
             c.setSourceType(SOURCE_TYPE_YOUTUBE);
             c.setAttachmentObjectId(null);
             c.setAttachmentFilename(null);
+            c.setYoutubeUrl(url);
             c.setInputText(url);
             c.setTitle(YOUTUBE_SOURCE_TITLE);
         } else {
@@ -284,11 +352,13 @@ public class DemoNoteService {
             c.setSourceType(SOURCE_TYPE_TEXT);
             c.setAttachmentObjectId(null);
             c.setAttachmentFilename(null);
+            c.setYoutubeUrl(null);
             c.setInputText(trimmed);
             c.setTitle(truncate(trimmed, TITLE_MAX_LENGTH));
         }
         c.setCourseName(truncateToNull(courseName, COURSE_NAME_MAX_LENGTH));
         c.setLearningGoal(normalizeLearningGoal(learningGoal));
+        c.setExamReferencesJson(serializeExamReferences(normalizeExamReferences(clerkUserId, examReferences)));
         c.setOutputLanguage(truncateToNull(outputLanguage, OUTPUT_LANGUAGE_MAX_LENGTH));
         // 空值表示“没改风格”：重新生成时沿用会话已有选择；旧会话/首轮回落 classic。
         String requestedStyle = normalizeInfographicStyle(infographicStyle);
@@ -303,6 +373,7 @@ public class DemoNoteService {
         c.setMindmapJson(null);
         c.setBlogMd(null);
         c.setQuizJson(null);
+        c.setQuizAttemptJson(null);
         c.setInfographicUrl(null);
         c.setBlogAudioStatus(null);
         c.setBlogAudioJson(null);
@@ -425,6 +496,223 @@ public class DemoNoteService {
             notes.add(note);
         }
         return notes;
+    }
+
+    private static final int REFERENCED_VIEWS_TOTAL_CHARS = 12_000;
+    private static final int REFERENCED_VIEW_MAX_CHARS = 6_000;
+
+    /**
+     * 解析当前会话右侧功能引用（{@code note / quiz / mindmap / podcast}）：
+     * 从最新会话数据与作答记录组装紧凑上下文并按字符预算裁剪。
+     */
+    public List<Map<String, Object>> resolveReferencedViews(NoteConversation conv,
+                                                            List<String> rawViews,
+                                                            String latestNoteMd) {
+        if (conv == null || rawViews == null || rawViews.isEmpty()) {
+            return List.of();
+        }
+        List<Map<String, Object>> views = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+        int budget = REFERENCED_VIEWS_TOTAL_CHARS;
+        for (String raw : rawViews) {
+            if (views.size() >= 5 || budget <= 0) {
+                break;
+            }
+            String key = raw == null ? "" : raw.trim().toLowerCase(java.util.Locale.ROOT);
+            if (key.isEmpty() || !seen.add(key)) {
+                continue;
+            }
+            String label;
+            String rawContent;
+            switch (key) {
+                case "note" -> {
+                    label = "Study Note";
+                    rawContent = blankToNull(latestNoteMd) != null ? latestNoteMd : conv.getNoteMd();
+                }
+                case "guide" -> {
+                    label = "Exam Study Guide";
+                    rawContent = conv.getStudyGuideMd();
+                }
+                case "quiz" -> {
+                    label = "Mock Quiz & Latest Attempt";
+                    rawContent = formatQuizViewContext(conv.getQuizJson(), conv.getQuizAttemptJson());
+                }
+                case "mindmap" -> {
+                    label = "Mind Map Outline";
+                    rawContent = formatMindmapOutline(conv.getMindmapJson());
+                }
+                case "podcast" -> {
+                    label = "Podcast Script";
+                    rawContent = conv.getBlogMd();
+                }
+                default -> {
+                    continue;
+                }
+            }
+            String trimmed = blankToNull(rawContent);
+            if (trimmed == null) {
+                continue;
+            }
+            int cap = Math.min(REFERENCED_VIEW_MAX_CHARS, budget);
+            String clipped = trimmed.length() > cap ? trimmed.substring(0, cap) + "\n...(truncated)" : trimmed;
+            budget -= Math.min(trimmed.length(), cap);
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("view", key);
+            item.put("label", label);
+            item.put("content", clipped);
+            views.add(item);
+        }
+        return views;
+    }
+
+    private String formatQuizViewContext(String rawQuizJson, String rawAttemptJson) {
+        List<Map<String, Object>> questions = parseQuizQuestions(rawQuizJson);
+        if (questions.isEmpty()) {
+            return null;
+        }
+        Map<String, Object> attempt = null;
+        if (rawAttemptJson != null && !rawAttemptJson.isBlank()) {
+            try {
+                Object parsed = objectMapper.readValue(rawAttemptJson, Object.class);
+                if (parsed instanceof Map<?, ?> map) {
+                    attempt = new LinkedHashMap<>();
+                    for (Map.Entry<?, ?> e : map.entrySet()) {
+                        if (e.getKey() != null) {
+                            attempt.put(String.valueOf(e.getKey()), e.getValue());
+                        }
+                    }
+                }
+            } catch (JsonProcessingException ignored) {
+                attempt = null;
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        Map<?, ?> answers = attempt != null && attempt.get("answers") instanceof Map<?, ?> m ? m : Map.of();
+        Map<?, ?> results = attempt != null && attempt.get("results") instanceof Map<?, ?> m ? m : Map.of();
+        if (attempt != null) {
+            sb.append("Latest Attempt Status: ").append(str(attempt.get("status"))).append('\n');
+            if (attempt.get("earnedScore") != null && attempt.get("totalScore") != null) {
+                sb.append("Score: ").append(attempt.get("earnedScore"))
+                        .append('/').append(attempt.get("totalScore")).append('\n');
+            }
+            if (attempt.get("correctCount") != null && attempt.get("totalQuestions") != null) {
+                sb.append("Correct Count: ").append(attempt.get("correctCount"))
+                        .append('/').append(attempt.get("totalQuestions")).append('\n');
+            }
+            String summary = blankToNull(str(attempt.get("summary")));
+            if (summary != null) {
+                sb.append("AI Grading Summary: ").append(summary).append('\n');
+            }
+            sb.append('\n');
+        }
+        for (int i = 0; i < questions.size(); i++) {
+            Map<String, Object> q = questions.get(i);
+            String qid = resolveQuizQuestionId(q, i);
+            String type = str(q.get("type")).isEmpty() ? "single_choice" : str(q.get("type"));
+            Object resObj = results.get(qid);
+            Map<?, ?> res = resObj instanceof Map<?, ?> m ? m : null;
+            String tag = "UNANSWERED";
+            if (res != null) {
+                if (Boolean.TRUE.equals(res.get("pending"))) {
+                    tag = "PENDING";
+                } else if (Boolean.TRUE.equals(res.get("correct"))) {
+                    tag = "CORRECT";
+                } else {
+                    tag = "WRONG";
+                }
+            }
+            sb.append(i + 1).append(". [").append(tag).append("] (").append(type).append(") ")
+                    .append(str(q.get("question"))).append('\n');
+            if (answers.containsKey(qid)) {
+                sb.append("   Student answer: ")
+                        .append(formatQuizChoiceValue(answers.get(qid), q.get("options")))
+                        .append('\n');
+            }
+            String ref = blankToNull(str(q.get("referenceAnswer")));
+            if (ref == null) {
+                ref = blankToNull(str(q.get("answer")));
+            }
+            if (ref != null) {
+                sb.append("   Reference/Answer: ").append(ref).append('\n');
+            } else if (q.get("options") instanceof List<?> opts && !opts.isEmpty()) {
+                for (int oi = 0; oi < opts.size(); oi++) {
+                    char letter = (char) ('A' + oi);
+                    sb.append("   ").append(letter).append(". ").append(opts.get(oi)).append('\n');
+                }
+                if (q.get("answerIndex") != null) {
+                    sb.append("   Correct answer: ")
+                            .append(formatQuizChoiceValue(q.get("answerIndex"), opts))
+                            .append('\n');
+                } else if (q.get("answerIndices") != null) {
+                    sb.append("   Correct answers: ")
+                            .append(formatQuizChoiceValue(q.get("answerIndices"), opts))
+                            .append('\n');
+                }
+            }
+            if (res != null && res.get("feedback") != null) {
+                String fb = blankToNull(String.valueOf(res.get("feedback")));
+                if (fb != null) {
+                    sb.append("   Feedback: ").append(fb).append('\n');
+                }
+            }
+        }
+        return sb.toString().trim();
+    }
+
+    private static String formatQuizChoiceValue(Object value, Object optionsObj) {
+        List<?> opts = optionsObj instanceof List<?> list ? list : List.of();
+        if (value instanceof Number num) {
+            int idx = num.intValue();
+            if (idx >= 0 && idx < opts.size()) {
+                return ((char) ('A' + idx)) + " (" + opts.get(idx) + ")";
+            }
+            return String.valueOf(idx);
+        }
+        if (value instanceof List<?> list) {
+            List<String> formatted = new ArrayList<>();
+            for (Object item : list) {
+                formatted.add(formatQuizChoiceValue(item, opts));
+            }
+            return String.join(", ", formatted);
+        }
+        return String.valueOf(value);
+    }
+
+    private String formatMindmapOutline(String rawMindmapJson) {
+        if (rawMindmapJson == null || rawMindmapJson.isBlank()) {
+            return null;
+        }
+        try {
+            Object parsed = objectMapper.readValue(rawMindmapJson, Object.class);
+            StringBuilder sb = new StringBuilder();
+            appendMindmapNode(parsed, 0, sb);
+            return blankToNull(sb.toString());
+        } catch (JsonProcessingException e) {
+            return null;
+        }
+    }
+
+    private static void appendMindmapNode(Object nodeObj, int depth, StringBuilder sb) {
+        if (depth > 8 || !(nodeObj instanceof Map<?, ?> node)) {
+            return;
+        }
+        String label = null;
+        for (String key : List.of("label", "title", "name", "text", "topic")) {
+            Object val = node.get(key);
+            if (val != null && !String.valueOf(val).isBlank()) {
+                label = String.valueOf(val).trim();
+                break;
+            }
+        }
+        if (label != null) {
+            sb.append("  ".repeat(depth)).append("- ").append(label).append('\n');
+        }
+        Object children = node.get("children");
+        if (children instanceof List<?> list) {
+            for (Object child : list) {
+                appendMindmapNode(child, label != null ? depth + 1 : depth, sb);
+            }
+        }
     }
 
     private static String normalizeRole(String role) {
@@ -828,6 +1116,20 @@ public class DemoNoteService {
     }
 
     /**
+     * 右侧编辑器保存复习大纲（手动/防抖自动保存共用）。
+     */
+    @Transactional
+    public NoteConversation saveUserStudyGuide(String clerkUserId, Long conversationId, String contentMd) {
+        NoteConversation c = getOwned(clerkUserId, conversationId);
+        if (contentMd == null || contentMd.isBlank()) {
+            throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "contentMd 不能为空");
+        }
+        c.setStudyGuideMd(contentMd);
+        c.setUpdatedAt(LocalDateTime.now());
+        return repo.saveConversation(c);
+    }
+
+    /**
      * AI 写入文档（{@code NOTE_ARTIFACT_COMMIT}）：落最新 md 并推进版本。
      * <p><b>版本以库中最新基线为准</b>：Python 回显的 {@code versionNo} 只用于对账日志 ——
      * 用户可能在 AI 回合中途 PATCH 过，若按 Python 的号覆盖会把用户编辑的版本抹掉。
@@ -867,12 +1169,22 @@ public class DemoNoteService {
     @Transactional
     public NoteConversation applyExtras(Long verlaConversationId, String mindmapJson, String blogMd,
                                         String quizJson, String infographicUrl) {
+        return applyExtras(verlaConversationId, mindmapJson, blogMd, quizJson, infographicUrl, null);
+    }
+
+    @Transactional
+    public NoteConversation applyExtras(Long verlaConversationId, String mindmapJson, String blogMd,
+                                        String quizJson, String infographicUrl, String studyGuideMd) {
         NoteConversation c = repo.findByVerlaConversationId(verlaConversationId).orElse(null);
         if (c == null) {
             log.warn("[Notes] extras dropped: no note conversation for verlaConvId={}", verlaConversationId);
             return null;
         }
         boolean changed = false;
+        if (studyGuideMd != null && !studyGuideMd.isBlank()) {
+            c.setStudyGuideMd(studyGuideMd);
+            changed = true;
+        }
         if (mindmapJson != null && !mindmapJson.isBlank()) {
             c.setMindmapJson(mindmapJson);
             changed = true;
@@ -892,6 +1204,9 @@ public class DemoNoteService {
             changed = true;
         }
         if (quizJson != null && !quizJson.isBlank()) {
+            if (!quizJson.equals(c.getQuizJson())) {
+                c.setQuizAttemptJson(null);
+            }
             c.setQuizJson(quizJson);
             changed = true;
         }
@@ -913,6 +1228,438 @@ public class DemoNoteService {
                 c.getInfographicUrl() != null,
                 c.getBlogAudioStatus());
         return c;
+    }
+
+    /**
+     * 追加模拟试卷新题（{@code NOTE_EXTRAS_COMMIT} 带 {@code appendQuiz=true}）：
+     * 将新题追加到现有 {@code quizJson.questions} 末尾并分配不冲突的题号，同时保留已有的 {@code quizAttemptJson}。
+     */
+    @Transactional
+    public NoteConversation appendQuizQuestions(Long verlaConversationId, String incomingQuizJson) {
+        if (incomingQuizJson == null || incomingQuizJson.isBlank()) {
+            return null;
+        }
+        NoteConversation c = repo.findByVerlaConversationId(verlaConversationId).orElse(null);
+        if (c == null) {
+            log.warn("[Notes] quiz append dropped: no note conversation for verlaConvId={}", verlaConversationId);
+            return null;
+        }
+        List<Map<String, Object>> existing = new ArrayList<>(parseQuizQuestions(c.getQuizJson()));
+        List<Map<String, Object>> incoming = parseQuizQuestions(incomingQuizJson);
+        if (incoming.isEmpty()) {
+            return c;
+        }
+        java.util.Set<String> usedIds = new java.util.HashSet<>();
+        for (int i = 0; i < existing.size(); i++) {
+            Map<String, Object> q = existing.get(i);
+            String qid = resolveQuizQuestionId(q, i);
+            if (blankToNull(str(q.get("id"))) == null) {
+                q.put("id", qid);
+            }
+            usedIds.add(qid);
+        }
+        int nextSeq = existing.size() + 1;
+        int added = 0;
+        for (Map<String, Object> raw : incoming) {
+            if (existing.size() >= MAX_QUIZ_QUESTIONS) {
+                break;
+            }
+            Map<String, Object> copy = new LinkedHashMap<>(raw);
+            String candidateId = blankToNull(str(copy.get("id")));
+            if (candidateId == null || usedIds.contains(candidateId)) {
+                while (usedIds.contains("q" + nextSeq)) {
+                    nextSeq += 1;
+                }
+                candidateId = "q" + nextSeq;
+                nextSeq += 1;
+            }
+            copy.put("id", candidateId);
+            usedIds.add(candidateId);
+            existing.add(copy);
+            added += 1;
+        }
+        if (added == 0) {
+            return c;
+        }
+        c.setQuizJson(writeJson(Map.of("questions", existing), "quiz questions"));
+        c.setUpdatedAt(LocalDateTime.now());
+        repo.saveConversation(c);
+        log.info("[Notes] quiz questions appended verlaConvId={} added={} total={}",
+                verlaConversationId, added, existing.size());
+        return c;
+    }
+
+    // ============ 模拟试卷作答 / 批改 / 重做 ============
+
+    /** 交卷结果：带回落库后的会话以及是否需要派发 Python 异步批改简答题。 */
+    public record QuizSubmissionResult(NoteConversation conversation, boolean needsAiGrading, String attemptId) {
+    }
+
+    /**
+     * 提交模拟试卷作答：客观题（单选/判断/多选/填空）即时判分；
+     * 若含非空简答题则先落 status=GRADING 立即返回，再由调用方通过 MQ 主线派发批改。
+     */
+    @Transactional
+    public QuizSubmissionResult submitQuizAttempt(String clerkUserId, Long conversationId,
+                                                Map<String, Object> rawAnswers, Integer durationSec) {
+        NoteConversation c = getOwned(clerkUserId, conversationId);
+        List<Map<String, Object>> questions = parseQuizQuestions(c.getQuizJson());
+        if (questions.isEmpty()) {
+            throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "模拟试卷尚未生成");
+        }
+        Map<String, Object> inputAnswers = rawAnswers == null ? Map.of() : rawAnswers;
+        Map<String, Object> savedAnswers = new LinkedHashMap<>();
+        Map<String, Object> results = new LinkedHashMap<>();
+
+        int totalScore = 0;
+        int earnedScore = 0;
+        int correctCount = 0;
+        boolean hasPendingShortAnswer = false;
+
+        for (int i = 0; i < questions.size(); i++) {
+            Map<String, Object> q = questions.get(i);
+            String qId = resolveQuizQuestionId(q, i);
+            String type = resolveQuizQuestionType(q);
+            int maxScore = resolveQuizQuestionScore(q, type);
+            totalScore += maxScore;
+
+            Object submitted = inputAnswers.get(qId);
+            Map<String, Object> itemResult = new LinkedHashMap<>();
+            itemResult.put("maxScore", maxScore);
+
+            if ("multiple_choice".equals(type)) {
+                List<Integer> actual = normalizeIntList(submitted);
+                if (submitted != null) {
+                    savedAnswers.put(qId, actual);
+                }
+                List<Integer> expected = normalizeIntList(q.get("answerIndices"));
+                boolean correct = !expected.isEmpty() && expected.equals(actual);
+                itemResult.put("correct", correct);
+                itemResult.put("earnedScore", correct ? maxScore : 0);
+                if (correct) {
+                    correctCount += 1;
+                    earnedScore += maxScore;
+                }
+            } else if ("fill_blank".equals(type)) {
+                String actualText = submitted == null ? "" : String.valueOf(submitted).trim();
+                if (submitted != null) {
+                    savedAnswers.put(qId, actualText);
+                }
+                String expectedText = q.get("answer") == null ? "" : String.valueOf(q.get("answer")).trim();
+                boolean correct = !expectedText.isEmpty()
+                        && actualText.toLowerCase(Locale.ROOT).equals(expectedText.toLowerCase(Locale.ROOT));
+                itemResult.put("correct", correct);
+                itemResult.put("earnedScore", correct ? maxScore : 0);
+                if (correct) {
+                    correctCount += 1;
+                    earnedScore += maxScore;
+                }
+            } else if ("short_answer".equals(type)) {
+                String actualText = submitted == null ? "" : String.valueOf(submitted).trim();
+                if (submitted != null) {
+                    savedAnswers.put(qId, actualText);
+                }
+                if (actualText.isEmpty()) {
+                    itemResult.put("correct", false);
+                    itemResult.put("pending", false);
+                    itemResult.put("earnedScore", 0);
+                } else {
+                    itemResult.put("pending", true);
+                    itemResult.put("earnedScore", 0);
+                    hasPendingShortAnswer = true;
+                }
+            } else {
+                // single_choice / true_false
+                Integer actualIdx = asInt(submitted);
+                if (actualIdx != null) {
+                    savedAnswers.put(qId, actualIdx);
+                }
+                Integer expectedIdx = asInt(q.get("answerIndex"));
+                boolean correct = actualIdx != null && expectedIdx != null && actualIdx.equals(expectedIdx);
+                itemResult.put("correct", correct);
+                itemResult.put("earnedScore", correct ? maxScore : 0);
+                if (correct) {
+                    correctCount += 1;
+                    earnedScore += maxScore;
+                }
+            }
+            results.put(qId, itemResult);
+        }
+
+        // 保留调用方传来的其余答案键，满足前后端提交校验契约
+        for (Map.Entry<String, Object> entry : inputAnswers.entrySet()) {
+            if (entry.getKey() != null && !savedAnswers.containsKey(entry.getKey()) && entry.getValue() != null) {
+                savedAnswers.put(entry.getKey(), entry.getValue());
+            }
+        }
+
+        boolean hasObjectiveMistakes = !hasPendingShortAnswer
+                && !savedAnswers.isEmpty()
+                && correctCount < questions.size();
+        boolean needsAiGrading = hasPendingShortAnswer || hasObjectiveMistakes;
+
+        String attemptId = "att_" + java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        String nowIso = java.time.Instant.now().toString();
+        Map<String, Object> attempt = new LinkedHashMap<>();
+        attempt.put("attemptId", attemptId);
+        attempt.put("status", needsAiGrading ? QUIZ_ATTEMPT_STATUS_GRADING : QUIZ_ATTEMPT_STATUS_GRADED);
+        attempt.put("submittedAt", nowIso);
+        if (!needsAiGrading) {
+            attempt.put("gradedAt", nowIso);
+        }
+        attempt.put("durationSec", durationSec == null ? 0 : Math.max(0, durationSec));
+        attempt.put("totalScore", totalScore);
+        attempt.put("earnedScore", earnedScore);
+        attempt.put("correctCount", correctCount);
+        attempt.put("totalQuestions", questions.size());
+        attempt.put("answers", savedAnswers);
+        attempt.put("results", results);
+
+        String json = writeJson(attempt, "quiz attempt");
+        c.setQuizAttemptJson(json);
+        c.setUpdatedAt(LocalDateTime.now());
+        repo.saveConversation(c);
+        log.info("[Notes] quiz submitted demoId={} attemptId={} status={} objectiveEarned={}/{}",
+                c.getId(), attemptId, attempt.get("status"), earnedScore, totalScore);
+        return new QuizSubmissionResult(c, needsAiGrading, attemptId);
+    }
+
+    /** 整卷重做：显式清空 quizAttemptJson。 */
+    @Transactional
+    public NoteConversation clearQuizAttempt(String clerkUserId, Long conversationId) {
+        NoteConversation c = getOwned(clerkUserId, conversationId);
+        c.setQuizAttemptJson(null);
+        c.setUpdatedAt(LocalDateTime.now());
+        repo.saveConversation(c);
+        log.info("[Notes] quiz attempt cleared demoId={}", c.getId());
+        return c;
+    }
+
+    /**
+     * Python 异步批改回写（{@code NOTE_EXTRAS_COMMIT} 带 {@code quizAttemptJson}）：
+     * 严格校验 {@code attemptId} 一致，防止旧批改覆盖新一轮提交或已清空的重做状态。
+     */
+    @Transactional
+    public void applyQuizAttemptResult(Long verlaConversationId, String incomingAttemptJson, String incomingAttemptId) {
+        if (incomingAttemptJson == null || incomingAttemptJson.isBlank()) {
+            return;
+        }
+        NoteConversation c = repo.findByVerlaConversationId(verlaConversationId).orElse(null);
+        if (c == null) {
+            log.warn("[Notes] quiz attempt dropped: no note conversation for verlaConvId={}", verlaConversationId);
+            return;
+        }
+        String currentAttemptId = extractAttemptId(c.getQuizAttemptJson());
+        String targetAttemptId = blankToNull(incomingAttemptId);
+        if (targetAttemptId == null) {
+            targetAttemptId = extractAttemptId(incomingAttemptJson);
+        }
+        if (currentAttemptId == null || targetAttemptId == null || !currentAttemptId.equals(targetAttemptId)) {
+            log.info("[Notes] stale quiz attempt ignored verlaConvId={} currentAttemptId={} incomingAttemptId={}",
+                    verlaConversationId, currentAttemptId, targetAttemptId);
+            return;
+        }
+        c.setQuizAttemptJson(incomingAttemptJson);
+        c.setUpdatedAt(LocalDateTime.now());
+        repo.saveConversation(c);
+        log.info("[Notes] quiz attempt graded verlaConvId={} attemptId={}", verlaConversationId, targetAttemptId);
+    }
+
+    /**
+     * 简答题异步批改失败兜底：仅更新当前匹配的 {@code quizAttemptJson} 为 FAILED，
+     * 保留已判好的客观题结果，绝不改动主会话状态或知识图状态。
+     */
+    @Transactional
+    public void markQuizAttemptFailed(Long verlaConversationId, String incomingAttemptId, String reason) {
+        NoteConversation c = repo.findByVerlaConversationId(verlaConversationId).orElse(null);
+        if (c == null || c.getQuizAttemptJson() == null || c.getQuizAttemptJson().isBlank()) {
+            return;
+        }
+        Map<String, Object> attempt = safeReadJson(c.getQuizAttemptJson());
+        if (attempt == null) {
+            return;
+        }
+        String currentAttemptId = blankToNull(str(attempt.get("attemptId")));
+        String targetAttemptId = blankToNull(incomingAttemptId);
+        if (currentAttemptId == null || (targetAttemptId != null && !currentAttemptId.equals(targetAttemptId))) {
+            log.info("[Notes] stale quiz attempt failure ignored verlaConvId={} currentAttemptId={} incomingAttemptId={}",
+                    verlaConversationId, currentAttemptId, targetAttemptId);
+            return;
+        }
+        attempt.put("status", QUIZ_ATTEMPT_STATUS_FAILED);
+        String msg = blankToNull(reason);
+        attempt.put("summary", msg != null ? msg : "Short-answer grading failed. Objective answers remain saved.");
+        Map<String, Object> results = asMap(attempt.get("results"));
+        if (!results.isEmpty()) {
+            Map<String, Object> updatedResults = new LinkedHashMap<>();
+            for (Map.Entry<String, Object> entry : results.entrySet()) {
+                if (entry.getValue() instanceof Map<?, ?> rawItem) {
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    for (Map.Entry<?, ?> kv : rawItem.entrySet()) {
+                        if (kv.getKey() != null) {
+                            item.put(String.valueOf(kv.getKey()), kv.getValue());
+                        }
+                    }
+                    if (Boolean.TRUE.equals(item.get("pending"))) {
+                        item.put("pending", false);
+                        if (blankToNull(str(item.get("feedback"))) == null) {
+                            item.put("feedback", "Automatic grading was unavailable for this answer.");
+                        }
+                    }
+                    updatedResults.put(entry.getKey(), item);
+                } else {
+                    updatedResults.put(entry.getKey(), entry.getValue());
+                }
+            }
+            attempt.put("results", updatedResults);
+        }
+        c.setQuizAttemptJson(writeJson(attempt, "quiz attempt failure"));
+        c.setUpdatedAt(LocalDateTime.now());
+        repo.saveConversation(c);
+        log.warn("[Notes] quiz attempt marked FAILED verlaConvId={} attemptId={} reason={}",
+                verlaConversationId, currentAttemptId, reason);
+    }
+
+    /** 只读解析会话的备考专项参考，供 MQ 派发器透传给 Python。 */
+    public Map<String, Object> parseExamReferences(NoteConversation c) {
+        if (c == null || c.getExamReferencesJson() == null || c.getExamReferencesJson().isBlank()) {
+            return null;
+        }
+        Map<String, Object> parsed = safeReadJson(c.getExamReferencesJson());
+        return parsed == null || parsed.isEmpty() ? null : parsed;
+    }
+
+    private String extractAttemptId(String rawAttemptJson) {
+        if (rawAttemptJson == null || rawAttemptJson.isBlank()) {
+            return null;
+        }
+        Map<String, Object> parsed = safeReadJson(rawAttemptJson);
+        return parsed == null ? null : blankToNull(str(parsed.get("attemptId")));
+    }
+
+    private Map<String, Object> safeReadJson(String raw) {
+        try {
+            return objectMapper.readValue(raw, new TypeReference<Map<String, Object>>() {});
+        } catch (JsonProcessingException e) {
+            log.warn("[Notes] failed to parse json: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    private String writeJson(Object value, String label) {
+        try {
+            return objectMapper.writeValueAsString(value);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Failed to serialize " + label, e);
+        }
+    }
+
+    private List<Map<String, Object>> parseQuizQuestions(String rawQuizJson) {
+        if (rawQuizJson == null || rawQuizJson.isBlank()) {
+            return List.of();
+        }
+        try {
+            Object parsed = objectMapper.readValue(rawQuizJson, Object.class);
+            List<?> rawList = null;
+            if (parsed instanceof List<?> list) {
+                rawList = list;
+            } else if (parsed instanceof Map<?, ?> map && map.get("questions") instanceof List<?> list) {
+                rawList = list;
+            }
+            if (rawList == null) {
+                return List.of();
+            }
+            List<Map<String, Object>> valid = new ArrayList<>();
+            for (Object item : rawList) {
+                if (!(item instanceof Map<?, ?> rawMap)) {
+                    continue;
+                }
+                Map<String, Object> row = new LinkedHashMap<>();
+                for (Map.Entry<?, ?> e : rawMap.entrySet()) {
+                    if (e.getKey() != null) {
+                        row.put(String.valueOf(e.getKey()), e.getValue());
+                    }
+                }
+                if (blankToNull(str(row.get("question"))) == null) {
+                    continue;
+                }
+                valid.add(row);
+                if (valid.size() >= MAX_QUIZ_QUESTIONS) {
+                    break;
+                }
+            }
+            return valid;
+        } catch (JsonProcessingException e) {
+            return List.of();
+        }
+    }
+
+    private static String resolveQuizQuestionId(Map<String, Object> q, int index) {
+        String id = blankToNull(str(q.get("id")));
+        return id != null ? id : "q" + (index + 1);
+    }
+
+    private static String resolveQuizQuestionType(Map<String, Object> q) {
+        String raw = str(q.get("type")).trim().toLowerCase(Locale.ROOT);
+        if (Set.of("single_choice", "true_false", "multiple_choice", "fill_blank", "short_answer").contains(raw)) {
+            return raw;
+        }
+        if (q.get("answerIndices") instanceof List<?>) {
+            return "multiple_choice";
+        }
+        if (q.get("referenceAnswer") instanceof String && !(q.get("options") instanceof List<?>)) {
+            return "short_answer";
+        }
+        if (q.get("options") instanceof List<?> opts && opts.size() == 2) {
+            return "true_false";
+        }
+        return "single_choice";
+    }
+
+    private static int resolveQuizQuestionScore(Map<String, Object> q, String type) {
+        Integer raw = asInt(q.get("score"));
+        if (raw != null && raw > 0 && raw <= 100) {
+            return raw;
+        }
+        return switch (type) {
+            case "true_false" -> 6;
+            case "multiple_choice" -> 9;
+            case "fill_blank" -> 10;
+            case "short_answer" -> 15;
+            default -> 8;
+        };
+    }
+
+    private static Integer asInt(Object value) {
+        if (value instanceof Number n) {
+            double d = n.doubleValue();
+            if (d == Math.rint(d)) {
+                return n.intValue();
+            }
+            return null;
+        }
+        if (value == null) {
+            return null;
+        }
+        try {
+            return Integer.valueOf(value.toString().trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static List<Integer> normalizeIntList(Object raw) {
+        if (!(raw instanceof List<?> list)) {
+            return List.of();
+        }
+        java.util.TreeSet<Integer> sorted = new java.util.TreeSet<>();
+        for (Object item : list) {
+            Integer idx = asInt(item);
+            if (idx != null && idx >= 0) {
+                sorted.add(idx);
+            }
+        }
+        return new ArrayList<>(sorted);
     }
 
     /** 轻量代理 YouTube 免费 oEmbed，返回视频标题/作者/缩略图供前端表单即时预览。 */
@@ -1076,6 +1823,7 @@ public class DemoNoteService {
         props.put("has_podcast", c.getBlogMd() != null);
         props.put("has_quiz", c.getQuizJson() != null);
         props.put("has_infographic", c.getInfographicUrl() != null);
+        props.put("has_study_guide", c.getStudyGuideMd() != null && !c.getStudyGuideMd().isBlank());
         props.put("blog_audio_status", c.getBlogAudioStatus());
         captureNoteAnalytics(c, AnalyticsEvents.NOTE_GENERATION_COMPLETED, props);
     }
@@ -1107,11 +1855,23 @@ public class DemoNoteService {
     }
 
     private void captureNoteAnalytics(NoteConversation c, String event, Map<String, Object> props) {
+        boolean isExamPrep = c.getFeatures() != null
+                && c.getFeatures().toLowerCase(java.util.Locale.ROOT).contains("exam_prep");
+        String resolvedEvent = event;
+        if (isExamPrep) {
+            if (AnalyticsEvents.NOTE_GENERATION_COMPLETED.equals(event)) {
+                resolvedEvent = AnalyticsEvents.EXAM_PREP_GENERATION_COMPLETED;
+            } else if (AnalyticsEvents.NOTE_GENERATION_FAILED.equals(event)) {
+                resolvedEvent = AnalyticsEvents.EXAM_PREP_GENERATION_FAILED;
+            } else if (AnalyticsEvents.NOTE_GENERATION_STARTED.equals(event)) {
+                resolvedEvent = AnalyticsEvents.EXAM_PREP_GENERATION_STARTED;
+            }
+        }
         Map<String, Object> properties = new HashMap<>(props);
-        properties.put("task_type", "note");
+        properties.put("task_type", isExamPrep ? "exam_prep" : "note");
         properties.put("conversation_id", c.getVerlaConversationId());
         properties.put("note_conversation_id", c.getId());
-        analyticsService.capture(c.getClerkUserId(), event, properties);
+        analyticsService.capture(c.getClerkUserId(), resolvedEvent, properties);
     }
 
     // ============ helpers ============
@@ -1139,8 +1899,14 @@ public class DemoNoteService {
         }
     }
 
-    private static String normalizeSourceType(String sourceType, String objectId, String text) {
+    private static String normalizeSourceType(String sourceType, String objectId, String text, String youtubeUrl) {
         String raw = sourceType == null ? "" : sourceType.trim().toLowerCase();
+        String ytCandidate = blankToNull(youtubeUrl) != null ? youtubeUrl : text;
+        if (SOURCE_TYPE_FILE_YOUTUBE.equals(raw)) {
+            requireFileObjectId(objectId);
+            requireYoutubeUrl(youtubeUrl);
+            return SOURCE_TYPE_FILE_YOUTUBE;
+        }
         if (SOURCE_TYPE_FILE.equals(raw)) {
             requireFileObjectId(objectId);
             return SOURCE_TYPE_FILE;
@@ -1150,18 +1916,82 @@ public class DemoNoteService {
             return SOURCE_TYPE_TEXT;
         }
         if (SOURCE_TYPE_YOUTUBE.equals(raw)) {
-            requireYoutubeUrl(text);
+            requireYoutubeUrl(ytCandidate);
             return SOURCE_TYPE_YOUTUBE;
         }
         if (raw.isEmpty()) {
-            if (objectId != null && !objectId.isBlank()) {
-                requireFileObjectId(objectId);
+            boolean hasFile = objectId != null && !objectId.isBlank();
+            boolean hasYoutube = youtubeUrl != null && !youtubeUrl.isBlank();
+            if (hasFile && hasYoutube) {
+                requireYoutubeUrl(youtubeUrl);
+                return SOURCE_TYPE_FILE_YOUTUBE;
+            }
+            if (hasFile) {
                 return SOURCE_TYPE_FILE;
+            }
+            if (hasYoutube) {
+                requireYoutubeUrl(youtubeUrl);
+                return SOURCE_TYPE_YOUTUBE;
             }
             requireText(text);
             return SOURCE_TYPE_TEXT;
         }
-        throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "sourceType 只支持 file、text 或 youtube");
+        throw new BusinessException(ApiCode.PARAM_ERROR.getCode(),
+                "sourceType 只支持 file、text、youtube 或 file_youtube");
+    }
+
+    private void validateAttachmentOwnership(String clerkUserId, String objectId) {
+        if (attachmentRepository == null || objectId == null || objectId.isBlank()) {
+            return;
+        }
+        VerlaAttachment att = attachmentRepository.findByObjectId(objectId);
+        if (att == null || att.getDeletedAt() != null) {
+            throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "附件不存在或已被删除: " + objectId);
+        }
+        if (!clerkUserId.equals(att.getUserId())) {
+            throw new BusinessException(ApiCode.NO_PERMISSION.getCode(), "无权使用该附件");
+        }
+    }
+
+    private Map<String, Object> normalizeExamReferences(String clerkUserId, Map<String, Object> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
+        Map<String, Object> normalized = new LinkedHashMap<>();
+        for (String key : EXAM_REFERENCE_KEYS) {
+            Object rawItem = raw.get(key);
+            if (!(rawItem instanceof Map<?, ?> itemMap)) {
+                continue;
+            }
+            String objectId = truncateToNull(str(itemMap.get("objectId")), 128);
+            String filename = truncateToNull(str(itemMap.get("filename")), EXAM_REFERENCE_FILENAME_MAX_CHARS);
+            String text = truncateToNull(str(itemMap.get("text")), EXAM_REFERENCE_TEXT_MAX_CHARS);
+            if (objectId != null) {
+                validateAttachmentOwnership(clerkUserId, objectId);
+            }
+            if (objectId == null && text == null) {
+                continue;
+            }
+            Map<String, Object> cleaned = new LinkedHashMap<>();
+            if (objectId != null) {
+                cleaned.put("objectId", objectId);
+            }
+            if (filename != null) {
+                cleaned.put("filename", filename);
+            }
+            if (text != null) {
+                cleaned.put("text", text);
+            }
+            normalized.put(key, cleaned);
+        }
+        return normalized.isEmpty() ? null : normalized;
+    }
+
+    private String serializeExamReferences(Map<String, Object> normalized) {
+        if (normalized == null || normalized.isEmpty()) {
+            return null;
+        }
+        return writeJson(normalized, "exam references");
     }
 
     private static void requireFileObjectId(String objectId) {

@@ -24,4 +24,19 @@ class DemoNoteConversationEntityTest {
         assertEquals("pending_proposal_json", tableField.value());
         assertEquals(FieldStrategy.ALWAYS, tableField.updateStrategy());
     }
+
+    @Test
+    void examPrepNullableFields_areAlwaysUpdatedSoClearingPersists() throws Exception {
+        for (String[] pair : new String[][]{
+                {"quizAttemptJson", "quiz_attempt_json"},
+                {"youtubeUrl", "youtube_url"},
+                {"examReferencesJson", "exam_references_json"},
+        }) {
+            Field field = DemoNoteConversationEntity.class.getDeclaredField(pair[0]);
+            TableField tableField = field.getAnnotation(TableField.class);
+            assertNotNull(tableField, pair[0]);
+            assertEquals(pair[1], tableField.value());
+            assertEquals(FieldStrategy.ALWAYS, tableField.updateStrategy());
+        }
+    }
 }

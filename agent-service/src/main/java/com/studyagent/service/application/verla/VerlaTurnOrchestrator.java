@@ -747,8 +747,9 @@ public class VerlaTurnOrchestrator {
         VerlaSession session = sessionRepository.findByIdForUpdate(sessionId);
         if (session == null
                 || !(VerlaSessionKind.ASSIGNMENT.name().equals(session.getKind())
-                || VerlaSessionKind.SIMULATION.name().equals(session.getKind()))) {
-            throw new BusinessException(ApiCode.TASK_NOT_FOUND, "assignment or simulation run session");
+                || VerlaSessionKind.SIMULATION.name().equals(session.getKind())
+                || VerlaSessionKind.NOTE.name().equals(session.getKind()))) {
+            throw new BusinessException(ApiCode.TASK_NOT_FOUND, "assignment, simulation, or note run session");
         }
 
         SessionStatus curSession = SessionStatus.valueOf(session.getStatus());
@@ -773,9 +774,14 @@ public class VerlaTurnOrchestrator {
             turnRepository.save(turn);
         }
 
-        VerlaCommandAction cancelAction = VerlaSessionKind.SIMULATION.name().equals(session.getKind())
-                ? VerlaCommandAction.CMD_SIMULATION_CONTROL_CANCEL
-                : VerlaCommandAction.CMD_AGENT_CANCEL;
+        VerlaCommandAction cancelAction;
+        if (VerlaSessionKind.SIMULATION.name().equals(session.getKind())) {
+            cancelAction = VerlaCommandAction.CMD_SIMULATION_CONTROL_CANCEL;
+        } else if (VerlaSessionKind.NOTE.name().equals(session.getKind())) {
+            cancelAction = VerlaCommandAction.CMD_NOTE_GENERATE_CONTROL_CANCEL;
+        } else {
+            cancelAction = VerlaCommandAction.CMD_AGENT_CANCEL;
+        }
         VerlaCommandEnvelope env = buildAgentRunCancelEnvelope(conv, turn, session, cancelAction);
         mqOutboxService.createVerlaCommand(env, commandExchange, cancelAction.getCode());
         log.info("[admin/assignment-run-dispatch] cancel published session={} turn={} action={}",

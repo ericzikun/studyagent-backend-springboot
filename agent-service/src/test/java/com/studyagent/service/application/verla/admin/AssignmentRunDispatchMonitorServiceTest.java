@@ -20,8 +20,11 @@ import java.time.LocalDateTime;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -88,6 +91,44 @@ class AssignmentRunDispatchMonitorServiceTest {
         AssignmentRunDispatchMonitorView view = service.getMonitor(10);
 
         assertEquals("dispatching", view.getTasks().get(0).getLifecycle());
+    }
+
+    @Test
+    void getMonitor_mapsNoteAndExamPrepKindsAndStagesWithoutAssignmentQueueLookup() {
+        when(assignmentRunDispatchGate.activeCount()).thenReturn(0);
+        when(assignmentRunDispatchGate.maxConcurrency()).thenReturn(8);
+        when(assignmentRunDispatchGate.isEnabled()).thenReturn(true);
+        when(monitorRepository.countQueuedAssignmentRunSessions()).thenReturn(0);
+        when(monitorRepository.countPendingAssignmentRunOutbox()).thenReturn(0);
+
+        AssignmentRunDispatchTaskQueryRow noteRow = row(101L, "RUNNING", MqOutbox.STATUS_SENT);
+        noteRow.setKind("NOTE");
+        noteRow.setFeatureCode("demo_note_maker");
+        noteRow.setOutboxAction("cmd.note.generate");
+
+        AssignmentRunDispatchTaskQueryRow examRow = row(102L, "DISPATCHING", MqOutbox.STATUS_UNSENT);
+        examRow.setKind("EXAM_PREP");
+        examRow.setFeatureCode("demo_note_maker");
+        examRow.setOutboxAction("cmd.note.generate");
+
+        when(monitorRepository.listRecentAssignmentRuns(20)).thenReturn(List.of(noteRow, examRow));
+        when(monitorRepository.countTerminalAssignmentRunsSince(any(), any())).thenReturn(0);
+        when(monitorRepository.countStartedAssignmentRunsSince(any())).thenReturn(0);
+        when(eventInboxRepository.findLatestProcessedBySession(101L))
+                .thenReturn(queuedEvent(VerlaAgentEventType.NOTE_EXTRAS_COMMIT.name()));
+        when(eventInboxRepository.findLatestProcessedBySession(102L)).thenReturn(null);
+
+        AssignmentRunDispatchMonitorView view = service.getMonitor(20);
+
+        assertEquals(2, view.getTasks().size());
+        assertEquals("NOTE", view.getTasks().get(0).getKind());
+        assertEquals("running", view.getTasks().get(0).getLifecycle());
+        assertEquals("Extras committed (mindmap/podcast/quiz)", view.getTasks().get(0).getStageLabel());
+
+        assertEquals("EXAM_PREP", view.getTasks().get(1).getKind());
+        assertEquals("queued", view.getTasks().get(1).getLifecycle());
+        assertNull(view.getTasks().get(1).getQueuePosition());
+        verify(mqOutboxRepository, never()).countDeferredAssignmentRunAhead(anyLong(), any());
     }
 
     private static AssignmentRunDispatchTaskQueryRow row(

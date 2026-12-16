@@ -40,7 +40,11 @@ public class OpsAlertFormatter {
     }
 
     public String buildTitle(OpsAlertKind kind, VerlaSession session, String env) {
-        String title = String.format("【%s】%s · %s", kind.label(), featureLabel(session), safeEnv(env));
+        return buildTitle(kind, session, env, false);
+    }
+
+    public String buildTitle(OpsAlertKind kind, VerlaSession session, String env, boolean isExamPrep) {
+        String title = String.format("【%s】%s · %s", kind.label(), featureLabel(session, isExamPrep), safeEnv(env));
         return truncate(title, TITLE_MAX);
     }
 
@@ -49,6 +53,15 @@ public class OpsAlertFormatter {
                                VerlaConversation conversation,
                                Map<String, Object> payload,
                                String eventType) {
+        return buildContent(kind, session, conversation, payload, eventType, false);
+    }
+
+    public String buildContent(OpsAlertKind kind,
+                               VerlaSession session,
+                               VerlaConversation conversation,
+                               Map<String, Object> payload,
+                               String eventType,
+                               boolean isExamPrep) {
         String userId = conversation == null || conversation.getUserId() == null
                 ? "—" : conversation.getUserId();
         String publicId = publicId(session.getConversationId());
@@ -66,7 +79,7 @@ public class OpsAlertFormatter {
         if (eventType != null && !eventType.isBlank()) {
             sb.append("- 事件：").append(eventType).append('\n');
         }
-        String userPagePath = userPagePath(session);
+        String userPagePath = userPagePath(session, isExamPrep);
         if (publicId != null && userPagePath != null) {
             sb.append("- 用户页：").append(publicSiteUrl).append(userPagePath).append(publicId).append('\n');
         }
@@ -135,7 +148,7 @@ public class OpsAlertFormatter {
         return null;
     }
 
-    private String featureLabel(VerlaSession session) {
+    private String featureLabel(VerlaSession session, boolean isExamPrep) {
         if (session == null) {
             return "Task";
         }
@@ -147,6 +160,9 @@ public class OpsAlertFormatter {
         if ("MATERIALS".equals(kind)) {
             return "Materials";
         }
+        if ("NOTE".equals(kind) || "DEMO_NOTE_MAKER".equals(feature)) {
+            return isExamPrep ? "Exam Prep" : "AI Notes";
+        }
         if ("AI_DETECTION".equals(feature)) {
             return "AI Detection";
         }
@@ -156,9 +172,12 @@ public class OpsAlertFormatter {
         return "Assignment";
     }
 
-    private static String userPagePath(VerlaSession session) {
+    private static String userPagePath(VerlaSession session, boolean isExamPrep) {
         String kind = upper(session.getKind());
         String feature = upper(session.getFeatureCode());
+        if ("NOTE".equals(kind) || "DEMO_NOTE_MAKER".equals(feature)) {
+            return isExamPrep ? "/exam-prep/" : "/note-maker/";
+        }
         if ("AI_DETECTION".equals(feature)) {
             return "/ai-detection/";
         }

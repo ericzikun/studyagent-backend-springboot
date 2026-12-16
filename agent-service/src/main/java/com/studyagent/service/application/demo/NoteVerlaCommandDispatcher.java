@@ -1,5 +1,7 @@
 package com.studyagent.service.application.demo;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studyagent.common.api.ApiCode;
 import com.studyagent.common.datetime.DateTimeFormats;
 import com.studyagent.common.exception.BusinessException;
@@ -66,6 +68,8 @@ public class NoteVerlaCommandDispatcher {
     private static final String PRODUCER_SERVICE = "java-agent-service";
     private static final String INSTANCE_ID = resolveHostname();
     private static final String DEFAULT_COMMAND_EXCHANGE = "studyagent.command";
+    private static final int QUIZ_GRADE_NOTE_MAX_CHARS = 12_000;
+    private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
 
     @Value("${verla.mq.command-exchange:" + DEFAULT_COMMAND_EXCHANGE + "}")
     private String commandExchange;
@@ -148,14 +152,16 @@ public class NoteVerlaCommandDispatcher {
         boolean infographicRequested = ctx.getFeatures() == null
                 || ctx.getFeatures().stream().anyMatch("infographic"::equalsIgnoreCase);
         if (ctx.isFirstTurn() && infographicRequested) {
-            NoteInfographicReservation reservation = verlaQuotaService.reserveForNoteInfographic(
-                    VerlaQuotaContext.builder()
-                            .clerkUserId(noteConv.getClerkUserId())
-                            .conversationId(verlaConversationId)
-                            .turnId(turn.getId())
-                            .sessionId(session.getId())
-                            .intent("NOTE_MAKER")
-                            .build());
+            VerlaQuotaContext quotaCtx = VerlaQuotaContext.builder()
+                    .clerkUserId(noteConv.getClerkUserId())
+                    .conversationId(verlaConversationId)
+                    .turnId(turn.getId())
+                    .sessionId(session.getId())
+                    .intent("NOTE_MAKER")
+                    .build();
+            NoteInfographicReservation reservation = isExamPrepConversation(noteConv)
+                    ? verlaQuotaService.reserveForExamPrepInfographic(quotaCtx, false)
+                    : verlaQuotaService.reserveForNoteInfographic(quotaCtx);
             noteConv.setInfographicStatus(reservation.allowed()
                     ? DemoNoteService.INFOGRAPHIC_STATUS_GENERATING
                     : DemoNoteService.INFOGRAPHIC_STATUS_QUOTA_EXHAUSTED);
@@ -191,8 +197,9 @@ public class NoteVerlaCommandDispatcher {
         mqOutboxService.createVerlaCommand(
                 envelope, commandExchange, VerlaCommandAction.CMD_NOTE_GENERATE.getCode());
 
+        boolean isExamPrep = isExamPrepConversation(noteConv);
         Map<String, Object> analyticsProps = new HashMap<>();
-        analyticsProps.put("task_type", "note");
+        analyticsProps.put("task_type", isExamPrep ? "exam_prep" : "note");
         analyticsProps.put("conversation_id", verlaConversationId);
         analyticsProps.put("note_conversation_id", noteConv.getId());
         analyticsProps.put("turn_id", turn.getId());
@@ -206,7 +213,11 @@ public class NoteVerlaCommandDispatcher {
             analyticsProps.put("output_language", ctx.getOutputLanguage());
         }
         analyticsService.capture(
-                noteConv.getClerkUserId(), AnalyticsEvents.NOTE_GENERATION_STARTED, analyticsProps);
+                noteConv.getClerkUserId(),
+                isExamPrep
+                        ? AnalyticsEvents.EXAM_PREP_GENERATION_STARTED
+                        : AnalyticsEvents.NOTE_GENERATION_STARTED,
+                analyticsProps);
 
         log.info("[Notes] dispatched cmd.note.generate noteConvId={}, verlaConvId={}, turnId={}, sessionId={}, "
                         + "firstTurn={}, historyMessages={}",
@@ -229,6 +240,14 @@ public class NoteVerlaCommandDispatcher {
      */
     @Transactional
     public NoteGenerateDispatchResult dispatchInfographicRetry(NoteConversation noteConv, String requestId) {
+        return dispatchInfographicRetry(noteConv, requestId, null, null);
+    }
+
+    @Transactional
+    public NoteGenerateDispatchResult dispatchInfographicRetry(NoteConversation noteConv,
+                                                               String requestId,
+                                                               String infographicStyle,
+                                                               String query) {
         if (noteConv == null) {
             throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "会话不存在");
         }
@@ -290,16 +309,19 @@ public class NoteVerlaCommandDispatcher {
 
         String retryId = requestId == null || requestId.isBlank()
                 ? UUID.randomUUID().toString() : requestId.trim();
-        verlaQuotaService.reserveForNoteInfographic(
-                VerlaQuotaContext.builder()
-                        .clerkUserId(noteConv.getClerkUserId())
-                        .conversationId(verlaConversationId)
-                        .turnId(turn.getId())
-                        .sessionId(session.getId())
-                        .intent("NOTE_MAKER_INFOGRAPHIC_RETRY")
-                        .requestId(retryId)
-                        .build(),
-                true);
+        VerlaQuotaContext retryQuotaCtx = VerlaQuotaContext.builder()
+                .clerkUserId(noteConv.getClerkUserId())
+                .conversationId(verlaConversationId)
+                .turnId(turn.getId())
+                .sessionId(session.getId())
+                .intent("NOTE_MAKER_INFOGRAPHIC_RETRY")
+                .requestId(retryId)
+                .build();
+        if (isExamPrepConversation(noteConv)) {
+            verlaQuotaService.reserveForExamPrepInfographic(retryQuotaCtx, true);
+        } else {
+            verlaQuotaService.reserveForNoteInfographic(retryQuotaCtx, true);
+        }
 
         noteConv.setInfographicStatus(DemoNoteService.INFOGRAPHIC_STATUS_GENERATING);
         noteConv.setInfographicUrl(null);
@@ -314,11 +336,20 @@ public class NoteVerlaCommandDispatcher {
         payload.put("noteMd", noteConv.getNoteMd());
         payload.put("title", noteConv.getTitle());
         payload.put("outputLanguage", conversationService.resolveOutputLanguage(verlaConv));
-        payload.put("infographicStyle",
-                noteConv.getInfographicStyle() == null || noteConv.getInfographicStyle().isBlank()
+        String resolvedStyle = (infographicStyle != null && !infographicStyle.isBlank())
+                ? infographicStyle.trim()
+                : (noteConv.getInfographicStyle() == null || noteConv.getInfographicStyle().isBlank()
                         ? DemoNoteService.INFOGRAPHIC_STYLE_CLASSIC : noteConv.getInfographicStyle());
+        payload.put("infographicStyle", resolvedStyle);
+        if (query != null && !query.isBlank()) {
+            payload.put("query", query.trim());
+        }
         payload.put("noteConversationId", noteConv.getId());
         payload.put("requestId", retryId);
+        Map<String, Object> examRefs = parseExamReferences(noteConv.getExamReferencesJson());
+        if (examRefs != null && !examRefs.isEmpty()) {
+            payload.put("examReferences", examRefs);
+        }
 
         VerlaCommandEnvelope envelope = VerlaCommandEnvelope.builder()
                 .schemaVersion(1)
@@ -349,15 +380,20 @@ public class NoteVerlaCommandDispatcher {
         mqOutboxService.createVerlaCommand(
                 envelope, commandExchange, VerlaCommandAction.CMD_NOTE_GENERATE.getCode());
 
+        boolean isExamPrep = isExamPrepConversation(noteConv);
         Map<String, Object> analyticsProps = new HashMap<>();
-        analyticsProps.put("task_type", "note");
+        analyticsProps.put("task_type", isExamPrep ? "exam_prep" : "note");
         analyticsProps.put("conversation_id", verlaConversationId);
         analyticsProps.put("note_conversation_id", noteConv.getId());
         analyticsProps.put("turn_id", turn.getId());
         analyticsProps.put("session_id", session.getId());
         analyticsProps.put("mode", "infographic_only");
         analyticsService.capture(
-                noteConv.getClerkUserId(), AnalyticsEvents.NOTE_GENERATION_STARTED, analyticsProps);
+                noteConv.getClerkUserId(),
+                isExamPrep
+                        ? AnalyticsEvents.EXAM_PREP_GENERATION_STARTED
+                        : AnalyticsEvents.NOTE_GENERATION_STARTED,
+                analyticsProps);
 
         log.info("[Notes] dispatched infographic retry noteConvId={}, verlaConvId={}, turnId={}, sessionId={}, requestId={}",
                 noteConv.getId(), verlaConversationId, turn.getId(), session.getId(), retryId);
@@ -391,12 +427,24 @@ public class NoteVerlaCommandDispatcher {
                                                               String requestId,
                                                               Map<String, Object> podcastOptions,
                                                               boolean force) {
+        return dispatchExtraGeneration(noteConv, rawFeature, requestId, podcastOptions, null, null, null, force);
+    }
+
+    @Transactional
+    public NoteGenerateDispatchResult dispatchExtraGeneration(NoteConversation noteConv,
+                                                              String rawFeature,
+                                                              String requestId,
+                                                              Map<String, Object> podcastOptions,
+                                                              Map<String, Object> quizOptions,
+                                                              String infographicStyle,
+                                                              String query,
+                                                              boolean force) {
         if (noteConv == null) {
             throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "会话不存在");
         }
         String feature = rawFeature == null ? "" : rawFeature.trim().toLowerCase(java.util.Locale.ROOT);
         if ("infographic".equals(feature)) {
-            return dispatchInfographicRetry(noteConv, requestId);
+            return dispatchInfographicRetry(noteConv, requestId, infographicStyle, query);
         }
         if (!List.of("mindmap", "podcast", "quiz").contains(feature)) {
             throw new BusinessException(ApiCode.PARAM_ERROR.getCode(),
@@ -416,6 +464,94 @@ public class NoteVerlaCommandDispatcher {
             throw new BusinessException(ApiCode.ILLEGAL_STATE.getCode(), "该功能已经生成");
         }
 
+        Map<String, Object> extraFields = new LinkedHashMap<>();
+        if ("podcast".equals(feature) && podcastOptions != null && !podcastOptions.isEmpty()) {
+            extraFields.put("podcastOptions", podcastOptions);
+        }
+        if ("quiz".equals(feature) && quizOptions != null && !quizOptions.isEmpty()) {
+            extraFields.put("quizOptions", quizOptions);
+        }
+        if (query != null && !query.isBlank()) {
+            extraFields.put("query", query.trim());
+        }
+        return dispatchExtrasPayload(noteConv, feature, requestId, extraFields);
+    }
+
+    /**
+     * 基于现有笔记与错题/追问追加新模拟题：复用 {@code cmd.note.generate} + {@code mode=extras_only} + {@code feature=quiz}，
+     * 通过 {@code appendQuiz=true} 让 Python 生成不重复的新题并由 Java 追加到 {@code quizJson.questions} 末尾。
+     */
+    @Transactional
+    public NoteGenerateDispatchResult dispatchQuizAppend(NoteConversation noteConv,
+                                                         Map<String, Object> quizOptions,
+                                                         String query,
+                                                         List<Map<String, Object>> wrongQuestions,
+                                                         String requestId) {
+        if (noteConv == null) {
+            throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "会话不存在");
+        }
+        if (noteConv.getNoteMd() == null || noteConv.getNoteMd().isBlank()) {
+            throw new BusinessException(ApiCode.ILLEGAL_STATE.getCode(), "笔记正文为空，无法继续出题");
+        }
+        Map<String, Object> extraFields = new LinkedHashMap<>();
+        extraFields.put("appendQuiz", true);
+        if (quizOptions != null && !quizOptions.isEmpty()) {
+            extraFields.put("quizOptions", quizOptions);
+        }
+        if (query != null && !query.isBlank()) {
+            extraFields.put("query", query.trim());
+        }
+        if (wrongQuestions != null && !wrongQuestions.isEmpty()) {
+            extraFields.put("wrongQuestions", wrongQuestions);
+        }
+        List<String> existingQuestions = extractExistingQuestionPrompts(noteConv.getQuizJson());
+        if (existingQuestions.size() >= DemoNoteService.MAX_QUIZ_QUESTIONS) {
+            throw new BusinessException(ApiCode.ILLEGAL_STATE.getCode(),
+                    "模拟题已达上限（最多 " + DemoNoteService.MAX_QUIZ_QUESTIONS + " 题）");
+        }
+        if (!existingQuestions.isEmpty()) {
+            extraFields.put("existingQuestions", existingQuestions);
+        }
+        return dispatchExtrasPayload(noteConv, "quiz", requestId, extraFields);
+    }
+
+    private List<String> extractExistingQuestionPrompts(String rawQuizJson) {
+        if (rawQuizJson == null || rawQuizJson.isBlank()) {
+            return List.of();
+        }
+        try {
+            Object parsed = JSON_MAPPER.readValue(rawQuizJson, Object.class);
+            List<?> rawList = null;
+            if (parsed instanceof List<?> list) {
+                rawList = list;
+            } else if (parsed instanceof Map<?, ?> map && map.get("questions") instanceof List<?> list) {
+                rawList = list;
+            }
+            if (rawList == null) {
+                return List.of();
+            }
+            List<String> prompts = new java.util.ArrayList<>();
+            for (Object item : rawList) {
+                if (item instanceof Map<?, ?> qMap && qMap.get("question") != null) {
+                    String text = String.valueOf(qMap.get("question")).trim();
+                    if (!text.isEmpty()) {
+                        prompts.add(text);
+                    }
+                }
+                if (prompts.size() >= 30) {
+                    break;
+                }
+            }
+            return prompts;
+        } catch (Exception ignored) {
+            return List.of();
+        }
+    }
+
+    private NoteGenerateDispatchResult dispatchExtrasPayload(NoteConversation noteConv,
+                                                             String feature,
+                                                             String requestId,
+                                                             Map<String, Object> extraFields) {
         Long verlaConversationId = noteConv.getVerlaConversationId();
         if (verlaConversationId == null) {
             throw new BusinessException(ApiCode.ILLEGAL_STATE.getCode(), "会话尚未接入主线事件通道");
@@ -474,8 +610,12 @@ public class NoteVerlaCommandDispatcher {
         payload.put("outputLanguage", conversationService.resolveOutputLanguage(verlaConv));
         payload.put("noteConversationId", noteConv.getId());
         payload.put("requestId", retryId);
-        if ("podcast".equals(feature) && podcastOptions != null && !podcastOptions.isEmpty()) {
-            payload.put("podcastOptions", podcastOptions);
+        Map<String, Object> examRefs = parseExamReferences(noteConv.getExamReferencesJson());
+        if (examRefs != null && !examRefs.isEmpty()) {
+            payload.put("examReferences", examRefs);
+        }
+        if (extraFields != null && !extraFields.isEmpty()) {
+            payload.putAll(extraFields);
         }
 
         VerlaCommandEnvelope envelope = VerlaCommandEnvelope.builder()
@@ -519,6 +659,124 @@ public class NoteVerlaCommandDispatcher {
     }
 
     /**
+     * 模拟试卷简答题异步批改：统一走 {@code cmd.note.generate} + {@code mode=quiz_grade}，
+     * 不触碰知识图额度，也不追加聊天消息。
+     */
+    @Transactional
+    public NoteGenerateDispatchResult dispatchQuizGrading(NoteConversation noteConv, String attemptId) {
+        if (noteConv == null) {
+            throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "会话不存在");
+        }
+        if (noteConv.getQuizJson() == null || noteConv.getQuizJson().isBlank()) {
+            throw new BusinessException(ApiCode.ILLEGAL_STATE.getCode(), "模拟试卷尚未生成，无法批改");
+        }
+        if (noteConv.getQuizAttemptJson() == null || noteConv.getQuizAttemptJson().isBlank()) {
+            throw new BusinessException(ApiCode.ILLEGAL_STATE.getCode(), "答卷记录不存在");
+        }
+        Long verlaConversationId = noteConv.getVerlaConversationId();
+        if (verlaConversationId == null) {
+            throw new BusinessException(ApiCode.ILLEGAL_STATE.getCode(), "会话尚未接入主线事件通道");
+        }
+        VerlaConversation verlaConv = conversationRepository.findById(verlaConversationId);
+        if (verlaConv == null) {
+            throw new BusinessException(ApiCode.ILLEGAL_STATE.getCode(),
+                    "主线会话不存在: " + verlaConversationId);
+        }
+
+        LocalDateTime now = DateTimeFormats.now();
+        VerlaTurn turn = VerlaTurn.builder()
+                .conversationId(verlaConversationId)
+                .status(TurnStatus.CREATED.name())
+                .completedSteps(0)
+                .startedAt(now)
+                .lastProgressAt(now)
+                .createdAt(now)
+                .updatedAt(now)
+                .build();
+        turnRepository.save(turn);
+        conversationRepository.touchOnNewTurn(verlaConversationId, turn.getId());
+
+        VerlaSession session = VerlaSession.builder()
+                .conversationId(verlaConversationId)
+                .turnId(turn.getId())
+                .kind(VerlaSessionKind.NOTE.name())
+                .featureCode(FeatureCode.DEMO_NOTE_MAKER.getCode())
+                .status(SessionStatus.CREATED.name())
+                .correlationId("placeholder")
+                .expectedSeq(1L)
+                .lastEventSeq(0L)
+                .startedAt(now)
+                .lastProgressAt(now)
+                .createdAt(now)
+                .updatedAt(now)
+                .build();
+        sessionRepository.save(session);
+        session.setCorrelationId(
+                VerlaCorrelationId.of(verlaConversationId, turn.getId(), session.getId()));
+        SessionStatus dispatching = sessionStateMachine.next(SessionStatus.CREATED, SessionEvent.DISPATCH);
+        session.setStatus(dispatching.name());
+        session.setUpdatedAt(LocalDateTime.now());
+        sessionRepository.save(session);
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("mode", "quiz_grade");
+        if (noteConv.getFeatures() != null && noteConv.getFeatures().contains("exam_prep")) {
+            payload.put("isExamPrep", true);
+        }
+        payload.put("noteConversationId", noteConv.getId());
+        payload.put("attemptId", attemptId);
+        payload.put("quizJson", noteConv.getQuizJson());
+        payload.put("quizAttemptJson", noteConv.getQuizAttemptJson());
+        String noteMd = noteConv.getNoteMd() == null ? "" : noteConv.getNoteMd();
+        payload.put("noteMd", noteMd.length() > QUIZ_GRADE_NOTE_MAX_CHARS
+                ? noteMd.substring(0, QUIZ_GRADE_NOTE_MAX_CHARS) : noteMd);
+        payload.put("outputLanguage", conversationService.resolveOutputLanguage(verlaConv));
+        Map<String, Object> examRefs = parseExamReferences(noteConv.getExamReferencesJson());
+        if (examRefs != null && !examRefs.isEmpty()) {
+            payload.put("examReferences", examRefs);
+        }
+
+        VerlaCommandEnvelope envelope = VerlaCommandEnvelope.builder()
+                .schemaVersion(1)
+                .messageId("cmd-" + UUID.randomUUID())
+                .correlationId(session.getCorrelationId())
+                .orderingKey(VerlaCorrelationId.orderingKey(session.getId()))
+                .action(VerlaCommandAction.CMD_NOTE_GENERATE.getCode())
+                .timestamp(Instant.now())
+                .producer(VerlaProducerInfo.builder()
+                        .service(PRODUCER_SERVICE)
+                        .instanceId(INSTANCE_ID)
+                        .build())
+                .conversation(VerlaConversationRef.builder()
+                        .conversationId(verlaConversationId)
+                        .userId(verlaConv.getUserId())
+                        .build())
+                .turn(VerlaTurnRef.builder()
+                        .turnId(turn.getId())
+                        .build())
+                .session(VerlaSessionRef.builder()
+                        .sessionId(session.getId())
+                        .kind(VerlaSessionKind.NOTE)
+                        .feature(session.getFeatureCode())
+                        .build())
+                .payload(payload)
+                .build();
+
+        mqOutboxService.createVerlaCommand(
+                envelope, commandExchange, VerlaCommandAction.CMD_NOTE_GENERATE.getCode());
+
+        log.info("[Notes] dispatched quiz grading noteConvId={}, verlaConvId={}, turnId={}, sessionId={}, attemptId={}",
+                noteConv.getId(), verlaConversationId, turn.getId(), session.getId(), attemptId);
+
+        return NoteGenerateDispatchResult.builder()
+                .verlaConversationId(verlaConversationId)
+                .turnId(turn.getId())
+                .sessionId(session.getId())
+                .correlationId(session.getCorrelationId())
+                .build();
+    }
+
+    /**
      * payload 字段是 Java / Python 的隐式契约，Python 侧 {@code NoteService} 直接按 key 取值：
      * <ul>
      *   <li>{@code message} —— 本轮用户说了什么（首轮 = 表单 query，可空；后续轮必填）</li>
@@ -545,6 +803,8 @@ public class NoteVerlaCommandDispatcher {
         // 让 Python 侧「有没有引用」始终是一个确定的值。
         payload.put("referencedNotes",
                 ctx.getReferencedNotes() == null ? List.of() : ctx.getReferencedNotes());
+        payload.put("referencedViews",
+                ctx.getReferencedViews() == null ? List.of() : ctx.getReferencedViews());
         // 联网开关：true 时 Python 才挂 search_wiki / search_serper
         payload.put("webSearch", ctx.isWebSearch());
         payload.put("outputLanguage", conversationService.resolveOutputLanguage(verlaConv));
@@ -563,11 +823,16 @@ public class NoteVerlaCommandDispatcher {
         payload.put("noteConversationId", noteConv.getId());
         // Exam Prep 的会话行用 features=exam_prep 标记；每一轮都要下发 mode，
         // 否则后续轮会被 Python 当作普通 AI Note 回合处理。
-        boolean isExamPrep = noteConv.getFeatures() != null
-                && noteConv.getFeatures().contains("exam_prep");
+        boolean isExamPrep = isExamPrepConversation(noteConv);
         if (isExamPrep) {
             payload.put("mode", "exam_prep");
             payload.put("isExamPrep", true);
+        }
+        Map<String, Object> examRefs = ctx.getExamReferences() != null && !ctx.getExamReferences().isEmpty()
+                ? ctx.getExamReferences()
+                : parseExamReferences(noteConv.getExamReferencesJson());
+        if (examRefs != null && !examRefs.isEmpty()) {
+            payload.put("examReferences", examRefs);
         }
         if (ctx.isFirstTurn()) {
             // null 表示旧客户端未选择，Python 沿用「全部生成」；空列表表示只生成笔记正文。
@@ -583,12 +848,35 @@ public class NoteVerlaCommandDispatcher {
             payload.put("sourceType", noteConv.getSourceType());
             payload.put("objectId", noteConv.getAttachmentObjectId());
             payload.put("inputText", noteConv.getInputText());
-            // 只有文件来源的 title 才是真实文件名；文本来源的 title 是正文片段，不能当来源名渲染。
-            payload.put("filename",
-                    DemoNoteService.SOURCE_TYPE_FILE.equals(noteConv.getSourceType())
-                            ? noteConv.getTitle() : null);
+            if (noteConv.getYoutubeUrl() != null && !noteConv.getYoutubeUrl().isBlank()) {
+                payload.put("youtubeUrl", noteConv.getYoutubeUrl());
+            }
+            // 文件或 file_youtube 来源都要下发真实文件名；文本来源 title 是正文片段，不能当来源名。
+            boolean hasFileSource = DemoNoteService.SOURCE_TYPE_FILE.equals(noteConv.getSourceType())
+                    || DemoNoteService.SOURCE_TYPE_FILE_YOUTUBE.equals(noteConv.getSourceType());
+            String resolvedFilename = noteConv.getAttachmentFilename() != null && !noteConv.getAttachmentFilename().isBlank()
+                    ? noteConv.getAttachmentFilename() : noteConv.getTitle();
+            payload.put("filename", hasFileSource ? resolvedFilename : null);
         }
         return payload;
+    }
+
+    private static Map<String, Object> parseExamReferences(String rawJson) {
+        if (rawJson == null || rawJson.isBlank()) {
+            return null;
+        }
+        try {
+            return JSON_MAPPER.readValue(rawJson, new TypeReference<Map<String, Object>>() {});
+        } catch (Exception e) {
+            log.warn("[Notes] failed to parse examReferencesJson: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    private static boolean isExamPrepConversation(NoteConversation noteConv) {
+        return noteConv != null
+                && noteConv.getFeatures() != null
+                && noteConv.getFeatures().toLowerCase(java.util.Locale.ROOT).contains("exam_prep");
     }
 
     private static String blankToNull(String value) {

@@ -9,7 +9,9 @@ import com.studyagent.service.application.verla.VerlaConversationService;
 import com.studyagent.service.domain.demo.note.NoteConversation;
 import com.studyagent.service.domain.demo.note.NoteMessage;
 import com.studyagent.service.domain.demo.note.repo.DemoNoteRepository;
+import com.studyagent.service.domain.verla.VerlaAttachment;
 import com.studyagent.service.domain.verla.VerlaConversation;
+import com.studyagent.service.domain.verla.repo.VerlaAttachmentRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -831,6 +833,179 @@ class DemoNoteServiceTest {
         List<NoteMessage> messages = service.listMessages(NOTE_CONVERSATION_ID);
 
         assertEquals(List.of("问", "答"), messages.stream().map(NoteMessage::getContentMd).toList());
+    }
+
+    @Test
+    void submit_quiz_grades_objective_immediately_and_marks_short_answer_grading() throws Exception {
+        NoteConversation conv = draft();
+        conv.setStatus("completed");
+        conv.setQuizJson("{\"questions\":["
+                + "{\"id\":\"q1\",\"type\":\"single_choice\",\"score\":10,\"question\":\"Q1\",\"options\":[\"A\",\"B\",\"C\",\"D\"],\"answerIndex\":1},"
+                + "{\"id\":\"q2\",\"type\":\"fill_blank\",\"score\":10,\"question\":\"Q2\",\"answer\":\"ATP\"},"
+                + "{\"id\":\"q3\",\"type\":\"short_answer\",\"score\":15,\"question\":\"Q3\",\"referenceAnswer\":\"Ref\"}"
+                + "]}");
+        when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(conv));
+        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        DemoNoteService.QuizSubmissionResult res = service.submitQuizAttempt(
+                "user_1", NOTE_CONVERSATION_ID,
+                Map.of("q1", 1, "q2", " atp ", "q3", "Mitochondria make ATP"),
+                42);
+
+        assertTrue(res.needsAiGrading());
+        Map<?, ?> parsed = new ObjectMapper().readValue(res.conversation().getQuizAttemptJson(), Map.class);
+        assertEquals("GRADING", parsed.get("status"));
+        assertEquals(20, parsed.get("earnedScore"));
+        assertEquals(35, parsed.get("totalScore"));
+        assertEquals(2, parsed.get("correctCount"));
+        Map<?, ?> results = (Map<?, ?>) parsed.get("results");
+        assertEquals(true, ((Map<?, ?>) results.get("q3")).get("pending"));
+    }
+
+    @Test
+    void submit_objective_only_quiz_returns_graded_and_clear_resets_attempt() throws Exception {
+        NoteConversation conv = draft();
+        conv.setQuizJson("{\"questions\":["
+                + "{\"id\":\"q1\",\"type\":\"multiple_choice\",\"score\":9,\"question\":\"Q1\",\"options\":[\"A\",\"B\",\"C\",\"D\"],\"answerIndices\":[0,2]}"
+                + "]}");
+        when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(conv));
+        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        DemoNoteService.QuizSubmissionResult res = service.submitQuizAttempt(
+                "user_1", NOTE_CONVERSATION_ID, Map.of("q1", List.of(2, 0)), 15);
+
+        assertFalse(res.needsAiGrading());
+        Map<?, ?> parsed = new ObjectMapper().readValue(res.conversation().getQuizAttemptJson(), Map.class);
+        assertEquals("GRADED", parsed.get("status"));
+        assertEquals(9, parsed.get("earnedScore"));
+
+        NoteConversation cleared = service.clearQuizAttempt("user_1", NOTE_CONVERSATION_ID);
+        assertNull(cleared.getQuizAttemptJson());
+    }
+
+    @Test
+    void apply_and_fail_quiz_attempt_guard_against_stale_or_cleared_attempts() throws Exception {
+        NoteConversation conv = draft();
+        conv.setStatus("completed");
+        conv.setQuizAttemptJson("{\"attemptId\":\"att_current\",\"status\":\"GRADING\",\"earnedScore\":10,"
+                + "\"results\":{\"q1\":{\"correct\":true,\"earnedScore\":10,\"maxScore\":10},"
+                + "\"q2\":{\"pending\":true,\"earnedScore\":0,\"maxScore\":15}}}");
+        when(repo.findByVerlaConversationId(VERLA_CONVERSATION_ID)).thenReturn(Optional.of(conv));
+        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        // 不匹配的旧 attemptId 被忽略
+        service.applyQuizAttemptResult(VERLA_CONVERSATION_ID,
+                "{\"attemptId\":\"att_old\",\"status\":\"GRADED\"}", "att_old");
+        verify(repo, never()).saveConversation(any(NoteConversation.class));
+
+        // 匹配时落 FAILED 且保留客观题得分与主会话 completed 状态
+        service.markQuizAttemptFailed(VERLA_CONVERSATION_ID, "att_current", "grader timeout");
+        verify(repo).saveConversation(conv);
+        Map<?, ?> failed = new ObjectMapper().readValue(conv.getQuizAttemptJson(), Map.class);
+        assertEquals("FAILED", failed.get("status"));
+        assertEquals(10, failed.get("earnedScore"));
+        assertEquals(false, ((Map<?, ?>) ((Map<?, ?>) failed.get("results")).get("q2")).get("pending"));
+        assertEquals("completed", conv.getStatus());
+    }
+
+    @Test
+    void first_turn_supports_file_youtube_dual_source_and_validates_reference_ownership() {
+        VerlaAttachmentRepository attRepo = mock(VerlaAttachmentRepository.class);
+        DemoNoteService serviceWithAtt = new DemoNoteService(
+                repo, verlaConversationService, new ObjectMapper(), analyticsService, attRepo);
+        when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(draft()));
+        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(attRepo.findByObjectId("att_main")).thenReturn(VerlaAttachment.builder().objectId("att_main").userId("user_1").build());
+        when(attRepo.findByObjectId("att_rubric")).thenReturn(VerlaAttachment.builder().objectId("att_rubric").userId("user_1").build());
+        when(attRepo.findByObjectId("att_foreign")).thenReturn(VerlaAttachment.builder().objectId("att_foreign").userId("other_user").build());
+
+        Map<String, Object> refs = new LinkedHashMap<>();
+        refs.put("rubric", Map.of("objectId", "att_rubric", "filename", "rubric.pdf", "text", "Grade formulas strictly"));
+        NoteTurnPreparation prepared = serviceWithAtt.prepareFirstTurn(
+                "user_1", NOTE_CONVERSATION_ID, "file_youtube", "att_main", null, "slides.pdf",
+                "Physics", "exam_prep", "en", "Focus on waves", "game_hud", List.of("quiz", "exam_prep"),
+                "youtu.be/dQw4w9WgXcQ", refs);
+
+        NoteConversation conv = prepared.getConversation();
+        assertEquals("file_youtube", conv.getSourceType());
+        assertEquals("att_main", conv.getAttachmentObjectId());
+        assertEquals("https://youtu.be/dQw4w9WgXcQ", conv.getYoutubeUrl());
+        assertNull(conv.getQuizAttemptJson());
+        assertTrue(conv.getExamReferencesJson().contains("att_rubric"));
+
+        Map<String, Object> badRefs = Map.of("sample", Map.of("objectId", "att_foreign", "filename", "secret.pdf"));
+        assertThrows(BusinessException.class, () -> serviceWithAtt.prepareFirstTurn(
+                "user_1", NOTE_CONVERSATION_ID, "file", "att_main", null, "slides.pdf",
+                "Physics", "exam_prep", "en", null, "game_hud", List.of("quiz"), null, badRefs));
+    }
+
+    @Test
+    void submit_objective_quiz_with_mistakes_triggers_ai_summary_grading() throws Exception {
+        NoteConversation conv = draft();
+        conv.setQuizJson("{\"questions\":["
+                + "{\"id\":\"q1\",\"type\":\"single_choice\",\"score\":10,\"question\":\"Q1\",\"options\":[\"A\",\"B\",\"C\",\"D\"],\"answerIndex\":1},"
+                + "{\"id\":\"q2\",\"type\":\"fill_blank\",\"score\":10,\"question\":\"Q2\",\"answer\":\"ATP\"}"
+                + "]}");
+        when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(conv));
+        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        DemoNoteService.QuizSubmissionResult res = service.submitQuizAttempt(
+                "user_1", NOTE_CONVERSATION_ID, Map.of("q1", 0, "q2", "ATP"), 20);
+
+        assertTrue(res.needsAiGrading());
+        Map<?, ?> parsed = new ObjectMapper().readValue(res.conversation().getQuizAttemptJson(), Map.class);
+        assertEquals("GRADING", parsed.get("status"));
+        assertEquals(10, parsed.get("earnedScore"));
+        assertEquals(1, parsed.get("correctCount"));
+    }
+
+    @Test
+    void append_quiz_questions_merges_ids_and_preserves_existing_attempt() throws Exception {
+        NoteConversation conv = draft();
+        conv.setQuizJson("{\"questions\":[{\"id\":\"q1\",\"type\":\"single_choice\",\"question\":\"Old Q1\",\"options\":[\"A\",\"B\",\"C\",\"D\"],\"answerIndex\":0}]}");
+        conv.setQuizAttemptJson("{\"attemptId\":\"att_1\",\"status\":\"GRADED\"}");
+        when(repo.findByVerlaConversationId(VERLA_CONVERSATION_ID)).thenReturn(Optional.of(conv));
+        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        NoteConversation updated = service.appendQuizQuestions(
+                VERLA_CONVERSATION_ID,
+                "{\"questions\":[{\"id\":\"q1\",\"type\":\"short_answer\",\"question\":\"New Q2\",\"referenceAnswer\":\"Ref 2\"},"
+                        + "{\"type\":\"fill_blank\",\"question\":\"New Q3 ____\",\"answer\":\"Ans 3\"}]}");
+
+        org.junit.jupiter.api.Assertions.assertNotNull(updated);
+        assertEquals("{\"attemptId\":\"att_1\",\"status\":\"GRADED\"}", updated.getQuizAttemptJson());
+        Map<?, ?> parsed = new ObjectMapper().readValue(updated.getQuizJson(), Map.class);
+        List<?> questions = (List<?>) parsed.get("questions");
+        assertEquals(3, questions.size());
+        assertEquals("q1", ((Map<?, ?>) questions.get(0)).get("id"));
+        assertEquals("q2", ((Map<?, ?>) questions.get(1)).get("id"));
+        assertEquals("q3", ((Map<?, ?>) questions.get(2)).get("id"));
+    }
+
+    @Test
+    void resolve_referenced_views_extracts_quiz_attempt_and_mindmap_outline() {
+        NoteConversation conv = draft();
+        conv.setNoteMd("# Old Note");
+        conv.setQuizJson("{\"questions\":[{\"id\":\"q1\",\"type\":\"single_choice\",\"question\":\"What is 2+2?\",\"options\":[\"3\",\"4\",\"5\",\"6\"],\"answerIndex\":1}]}");
+        conv.setQuizAttemptJson("{\"status\":\"GRADED\",\"earnedScore\":0,\"totalScore\":10,\"correctCount\":0,\"totalQuestions\":1,\"summary\":\"Review addition.\",\"answers\":{\"q1\":0},\"results\":{\"q1\":{\"correct\":false}}}");
+        conv.setMindmapJson("{\"label\":\"Root Topic\",\"children\":[{\"label\":\"Sub A\"}]}");
+        conv.setBlogMd("Host: Welcome!");
+
+        List<Map<String, Object>> views = service.resolveReferencedViews(
+                conv,
+                List.of("note", "quiz", "mindmap", "podcast", "quiz"),
+                "# Latest Note");
+
+        assertEquals(4, views.size());
+        assertEquals("# Latest Note", views.get(0).get("content"));
+        String quizText = String.valueOf(views.get(1).get("content"));
+        assertTrue(quizText.contains("Score: 0/10"));
+        assertTrue(quizText.contains("[WRONG]"));
+        assertTrue(quizText.contains("Review addition."));
+        String mindmapText = String.valueOf(views.get(2).get("content"));
+        assertTrue(mindmapText.contains("- Root Topic"));
+        assertTrue(mindmapText.contains("  - Sub A"));
+        assertEquals("Host: Welcome!", views.get(3).get("content"));
     }
 
     private static NoteMessage message(String role, String content) {

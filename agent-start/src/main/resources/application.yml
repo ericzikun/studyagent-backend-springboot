@@ -390,6 +390,7 @@ studyagent:
 # 对应文档 docs/verla-Java侧MVP技术方案.md §16 / §23 / §24
 # ============================================================
 verla:
+  shared-namespace: ${VERLA_SHARED_NAMESPACE:${spring.profiles.active:default}}
   note:
     blog-audio:
       secret: ${VERLA_NOTE_BLOG_AUDIO_SECRET:}
@@ -431,7 +432,7 @@ verla:
   context-cache:
     # 生产设 VERLA_CONTEXT_CACHE_REDIS_ENABLED=true 并配置 spring.data.redis
     redis-enabled: ${VERLA_CONTEXT_CACHE_REDIS_ENABLED:false}
-    key-prefix: verla:v1
+    key-prefix: ${VERLA_CONTEXT_CACHE_KEY_PREFIX:verla:v1}
     conv-summary-ttl: 10m
     messages-recent-ttl: 10m
     messages-history-ttl: 30m

@@ -145,6 +145,7 @@ class VerlaContextQueryServiceRedisResilienceTest {
                 .createdAt(LocalDateTime.now())
                 .build();
 
+        when(redisContextCache.getConversationLatestVersion(keyFactory.convLatestVersionKey(101L))).thenReturn(Optional.of(7L));
         when(redisContextCache.getConversationSummary(keyFactory.convSummaryKey(101L, 7L, 20)))
                 .thenReturn(Optional.empty());
         when(redisContextCache.tryLock(eq(keyFactory.convSummaryLockKey(101L, 7L, 20)), anyString()))
@@ -212,6 +213,7 @@ class VerlaContextQueryServiceRedisResilienceTest {
                         .data(new ConversationSummaryCacheValue(conversation, List.of(recentMessage)))
                         .build();
 
+        when(redisContextCache.getConversationLatestVersion(keyFactory.convLatestVersionKey(101L))).thenReturn(Optional.of(7L));
         when(redisContextCache.getConversationSummary(keyFactory.convSummaryKey(101L, 7L, 20)))
                 .thenReturn(Optional.empty())
                 .thenReturn(Optional.of(envelope));
@@ -272,6 +274,7 @@ class VerlaContextQueryServiceRedisResilienceTest {
                 .createdAt(LocalDateTime.now())
                 .build();
 
+        when(redisContextCache.getConversationLatestVersion(keyFactory.convLatestVersionKey(101L))).thenReturn(Optional.of(7L));
         when(redisContextCache.getConversationSummary(keyFactory.convSummaryKey(101L, 7L, 20)))
                 .thenThrow(new RuntimeException("redis down"));
         when(redisContextCache.tryLock(eq(keyFactory.convSummaryLockKey(101L, 7L, 20)), anyString()))
@@ -351,7 +354,7 @@ class VerlaContextQueryServiceRedisResilienceTest {
                 .hasMessageContaining("Task not found");
 
         verify(conversationRepository, times(1)).findById(101L);
-        verify(redisContextCache).putRaw(keyFactory.convNegativeKey(101L), "1", properties.getNegativeTtl());
+        verify(redisContextCache).putConversationMissing(keyFactory.convLatestVersionKey(101L), keyFactory.convNegativeKey(101L));
     }
 
     @Test
@@ -409,12 +412,14 @@ class VerlaContextQueryServiceRedisResilienceTest {
                 .createdAt(LocalDateTime.now())
                 .build();
 
+        when(redisContextCache.getConversationLatestVersion(keyFactory.convLatestVersionKey(101L))).thenReturn(Optional.of(7L));
         when(redisContextCache.getConversationSummary(keyFactory.convSummaryKey(101L, 7L, 20)))
                 .thenReturn(Optional.empty())
                 .thenReturn(Optional.of(redisEnvelope));
         when(redisContextCache.tryLock(eq(keyFactory.convSummaryLockKey(101L, 7L, 20)), anyString()))
                 .thenReturn(false);
 
+        when(redisContextCache.getConversationLatestVersion(keyFactory.convLatestVersionKey(202L))).thenReturn(Optional.of(3L));
         when(redisContextCache.getConversationSummary(keyFactory.convSummaryKey(202L, 3L, 20)))
                 .thenThrow(new RuntimeException("redis read down"));
         when(redisContextCache.tryLock(eq(keyFactory.convSummaryLockKey(202L, 3L, 20)), anyString()))
@@ -485,6 +490,7 @@ class VerlaContextQueryServiceRedisResilienceTest {
                 .createdAt(LocalDateTime.now())
                 .build();
 
+        when(redisContextCache.getConversationLatestVersion(keyFactory.convLatestVersionKey(101L))).thenReturn(Optional.of(7L));
         when(redisContextCache.getConversationSummary(keyFactory.convSummaryKey(101L, 7L, 20))).thenReturn(Optional.of(
                 VerlaCacheJsonCodec.CacheEnvelope.<ConversationSummaryCacheValue>builder()
                         .schemaVersion(1)
@@ -580,6 +586,7 @@ class VerlaContextQueryServiceRedisResilienceTest {
                 .createdAt(LocalDateTime.now())
                 .build();
 
+        when(redisContextCache.getConversationLatestVersion(keyFactory.convLatestVersionKey(101L))).thenReturn(Optional.of(7L));
         when(redisContextCache.getConversationSummary(keyFactory.convSummaryKey(101L, 7L, 20)))
                 .thenThrow(new RuntimeException("redis timeout"));
         when(redisContextCache.tryLock(eq(keyFactory.convSummaryLockKey(101L, 7L, 20)), anyString()))

@@ -1,6 +1,8 @@
 package com.studyagent.infra.repository.demo.note;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import com.studyagent.infra.entity.demo.note.DemoNoteConversationEntity;
 import com.studyagent.infra.entity.demo.note.DemoNoteMessageEntity;
 import com.studyagent.infra.mapper.demo.note.DemoNoteConversationMapper;
@@ -27,15 +29,81 @@ public class DemoNoteRepositoryImpl implements DemoNoteRepository {
     private final DemoNoteMessageMapper msgMapper;
 
     @Override
-    public NoteConversation saveConversation(NoteConversation c) {
-        DemoNoteConversationEntity e = toEntity(c);
-        if (c.getId() == null) {
-            convMapper.insert(e);
-            c.setId(e.getId());
-        } else {
-            convMapper.updateById(e);
+    public NoteConversation saveConversation(NoteConversation c, Change change) {
+        if (change == Change.CREATE) {
+            DemoNoteConversationEntity row = toEntity(c);
+            convMapper.insert(row);
+            c.setId(row.getId());
+            return c;
         }
+        if (change == Change.FIRST_TURN) {
+            // A new source deliberately replaces the previous note and its generated resources.
+            convMapper.updateById(toEntity(c));
+            return c;
+        }
+        var update = new LambdaUpdateWrapper<DemoNoteConversationEntity>()
+                .eq(DemoNoteConversationEntity::getId, c.getId())
+                .set(DemoNoteConversationEntity::getUpdatedAt, LocalDateTime.now());
+        switch (change) {
+            case LINK -> update
+                    .set(DemoNoteConversationEntity::getVerlaConversationId, c.getVerlaConversationId());
+            case STATUS -> update
+                    .set(DemoNoteConversationEntity::getStatus, c.getStatus());
+            case PROPOSAL -> update
+                    .set(DemoNoteConversationEntity::getPendingProposalJson, c.getPendingProposalJson());
+            case ACCEPT -> update
+                    .set(DemoNoteConversationEntity::getNoteMd, c.getNoteMd())
+                    .set(DemoNoteConversationEntity::getNoteVersion, c.getNoteVersion())
+                    .set(DemoNoteConversationEntity::getPendingProposalJson, c.getPendingProposalJson())
+                    .set(DemoNoteConversationEntity::getStatus, c.getStatus());
+            case TITLE -> update
+                    .set(DemoNoteConversationEntity::getTitle, c.getTitle());
+            case NOTE -> update
+                    .set(DemoNoteConversationEntity::getNoteMd, c.getNoteMd())
+                    .set(DemoNoteConversationEntity::getNoteVersion, c.getNoteVersion())
+                    .set(DemoNoteConversationEntity::getStatus, c.getStatus());
+            case GUIDE -> update
+                    .set(DemoNoteConversationEntity::getStudyGuideMd, c.getStudyGuideMd());
+            case EXTRAS -> update
+                    .set(DemoNoteConversationEntity::getStudyGuideMd, c.getStudyGuideMd())
+                    .set(DemoNoteConversationEntity::getMindmapJson, c.getMindmapJson())
+                    .set(DemoNoteConversationEntity::getBlogMd, c.getBlogMd())
+                    .set(DemoNoteConversationEntity::getBlogAudioSourceHash, c.getBlogAudioSourceHash())
+                    .set(DemoNoteConversationEntity::getBlogAudioJson, c.getBlogAudioJson())
+                    .set(DemoNoteConversationEntity::getBlogAudioStatus, c.getBlogAudioStatus())
+                    .set(DemoNoteConversationEntity::getQuizJson, c.getQuizJson())
+                    .set(DemoNoteConversationEntity::getQuizAttemptJson, c.getQuizAttemptJson())
+                    .set(DemoNoteConversationEntity::getInfographicUrl, c.getInfographicUrl())
+                    .set(DemoNoteConversationEntity::getInfographicStatus, c.getInfographicStatus());
+            case QUIZ -> update
+                    .set(DemoNoteConversationEntity::getQuizJson, c.getQuizJson());
+            case ATTEMPT -> update
+                    .set(DemoNoteConversationEntity::getQuizAttemptJson, c.getQuizAttemptJson());
+            case INFOGRAPHIC -> update
+                    .set(DemoNoteConversationEntity::getInfographicUrl, c.getInfographicUrl())
+                    .set(DemoNoteConversationEntity::getInfographicStatus, c.getInfographicStatus());
+            case INFOGRAPHIC_STATUS -> update
+                    .set(DemoNoteConversationEntity::getInfographicStatus, c.getInfographicStatus());
+            case AUDIO -> update
+                    .set(DemoNoteConversationEntity::getBlogAudioStatus, c.getBlogAudioStatus())
+                    .set(DemoNoteConversationEntity::getBlogAudioJson, c.getBlogAudioJson());
+            case FINISH -> update
+                    .set(DemoNoteConversationEntity::getInfographicStatus, c.getInfographicStatus())
+                    .set(DemoNoteConversationEntity::getStatus, c.getStatus());
+            default -> throw new IllegalArgumentException("Unexpected Note update " + change);
+        }
+        convMapper.update(null, update);
         return c;
+    }
+
+    // Read the latest row before merging questions, checking the attempt or changing the note version.
+    private LambdaQueryWrapper<DemoNoteConversationEntity> conversationQuery() {
+        var query = new LambdaQueryWrapper<DemoNoteConversationEntity>();
+        if (TransactionSynchronizationManager.isActualTransactionActive()
+                && !TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
+            query.last("FOR UPDATE");
+        }
+        return query;
     }
 
     @Override
@@ -85,7 +153,7 @@ public class DemoNoteRepositoryImpl implements DemoNoteRepository {
 
     @Override
     public Optional<NoteConversation> getOwnedConversation(String clerkUserId, Long conversationId) {
-        DemoNoteConversationEntity e = convMapper.selectOne(new LambdaQueryWrapper<DemoNoteConversationEntity>()
+        DemoNoteConversationEntity e = convMapper.selectOne(conversationQuery()
                 .eq(DemoNoteConversationEntity::getId, conversationId)
                 .eq(DemoNoteConversationEntity::getClerkUserId, clerkUserId));
         return Optional.ofNullable(e).map(this::toDomain);
@@ -96,7 +164,7 @@ public class DemoNoteRepositoryImpl implements DemoNoteRepository {
         if (conversationId == null) {
             return Optional.empty();
         }
-        return Optional.ofNullable(convMapper.selectById(conversationId)).map(this::toDomain);
+        return Optional.ofNullable(convMapper.selectOne(conversationQuery().eq(DemoNoteConversationEntity::getId, conversationId))).map(this::toDomain);
     }
 
     @Override
@@ -104,7 +172,7 @@ public class DemoNoteRepositoryImpl implements DemoNoteRepository {
         if (verlaConversationId == null) {
             return Optional.empty();
         }
-        DemoNoteConversationEntity e = convMapper.selectOne(new LambdaQueryWrapper<DemoNoteConversationEntity>()
+        DemoNoteConversationEntity e = convMapper.selectOne(conversationQuery()
                 .eq(DemoNoteConversationEntity::getVerlaConversationId, verlaConversationId));
         return Optional.ofNullable(e).map(this::toDomain);
     }

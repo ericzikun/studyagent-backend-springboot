@@ -55,11 +55,14 @@ class VerlaSseGatewayConcurrencyTest {
                     return List.of(replayRow);
                 });
 
+        var leases = org.mockito.Mockito.mock(com.studyagent.api.sse.VerlaSseLeases.class);
+        org.mockito.Mockito.when(leases.open(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                .thenReturn("lease");
         VerlaSseGateway gateway = new VerlaSseGateway(
                 inboxRepository,
                 new ObjectMapper(),
                 new SimpleMeterRegistry(),
-                new VerlaSseProperties());
+                new VerlaSseProperties(), leases);
 
         SseEmitter emitter;
         ExecutorService executor = Executors.newSingleThreadExecutor();

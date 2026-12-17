@@ -126,7 +126,7 @@ class NoteVerlaCommandDispatcherTest {
         verify(conversationRepository).touchOnNewTurn(VERLA_CONVERSATION_ID, TURN_ID);
         // 首轮只预占 1 次知识图额度；笔记正文/其他 extras 不扣次
         verify(verlaQuotaService).reserveForNoteInfographic(any(VerlaQuotaContext.class));
-        org.mockito.Mockito.verify(noteRepository).saveConversation(any(NoteConversation.class));
+        org.mockito.Mockito.verify(noteRepository).saveConversation(any(NoteConversation.class), any());
         verify(analyticsService).capture(
                 eq("user_1"), eq(AnalyticsEvents.NOTE_GENERATION_STARTED), any());
 

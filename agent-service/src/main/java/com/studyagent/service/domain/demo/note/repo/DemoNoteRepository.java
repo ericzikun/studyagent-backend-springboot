@@ -9,7 +9,12 @@ import java.util.Optional;
 /** 笔记 demo 数据仓库端口（实现位于 agent-infra，保持 service 不依赖 infra）。 */
 public interface DemoNoteRepository {
 
-    NoteConversation saveConversation(NoteConversation c);
+    enum Change {
+        CREATE, LINK, FIRST_TURN, STATUS, PROPOSAL, ACCEPT, TITLE, NOTE, GUIDE, EXTRAS, QUIZ, ATTEMPT,
+        INFOGRAPHIC, INFOGRAPHIC_STATUS, AUDIO, FINISH
+    }
+
+    NoteConversation saveConversation(NoteConversation c, Change change);
 
     /** 追加一条回合消息；seq 由实现层取「会话内最大值 +1」。 */
     NoteMessage appendMessage(NoteMessage message);

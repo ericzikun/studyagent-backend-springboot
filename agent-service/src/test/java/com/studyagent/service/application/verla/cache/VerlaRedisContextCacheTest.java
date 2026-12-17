@@ -126,10 +126,11 @@ class VerlaRedisContextCacheTest {
                 new VerlaCacheJsonCodec(new ObjectMapper()),
                 properties);
 
-        cache.putConversationLatestVersion("verla:v1:conv:{101}:latest-version", 7L);
+        cache.putConversationLatestVersion(101L, 7L);
         Long latestVersion = cache.getConversationLatestVersion("verla:v1:conv:{101}:latest-version").orElse(null);
 
-        verify(valueOperations).set("verla:v1:conv:{101}:latest-version", "7");
+        verify(redisTemplate).execute(org.mockito.ArgumentMatchers.any(org.springframework.data.redis.core.script.RedisScript.class),
+                eq(java.util.List.of("verla:v1:conv:{101}:latest-version", "verla:v1:neg:conv:{101}")), eq("7"));
         verify(valueOperations, times(1)).get("verla:v1:conv:{101}:latest-version");
         assertThat(latestVersion).isEqualTo(7L);
     }

@@ -344,7 +344,7 @@ public interface VerlaConversationMapper extends BaseMapper<VerlaConversationEnt
     /**
      * 更新 AI 生成的对话标题（title）。
      */
-    @Update("UPDATE verla_conversations SET title = #{title}, updated_at = NOW() WHERE id = #{id}")
+    @Update("UPDATE verla_conversations SET title = #{title}, version = version + 1, updated_at = NOW() WHERE id = #{id}")
     int updateTitle(@Param("id") Long id, @Param("title") String title);
 
     /**

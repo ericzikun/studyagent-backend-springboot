@@ -150,6 +150,7 @@ class VerlaContextQueryServiceRedisLiveTest {
         VerlaMessage recentMessage = message(9001L, "帮我解释一下");
 
         String summaryKey = keyFactory.convSummaryKey(101L, 7L, 20);
+        redisContextCache.putConversationLatestVersion(101L, 7L);
         redisContextCache.putConversationSummary(
                 summaryKey,
                 7L,
@@ -223,6 +224,14 @@ class VerlaContextQueryServiceRedisLiveTest {
         assertThat(redisTemplate.opsForValue().get(summaryKey50)).isNotBlank();
         Set<String> keys = redisTemplate.keys(testKeyPrefix + ":conv:{101}:summary:v7:ml:*");
         assertThat(keys).containsExactlyInAnyOrder(summaryKey20, summaryKey50);
+
+        String latest = keyFactory.convLatestVersionKey(101L);
+        redisTemplate.delete(latest);
+        assertThat(service.getConversationContext(101L, 6L, null, null).getConversation().getVersion()).isEqualTo(7L);
+        assertThat(redisContextCache.getConversationLatestVersion(latest)).contains(7L);
+        assertThat(redisTemplate.getExpire(latest)).isBetween(3500L, 3600L);
+        redisContextCache.putConversationLatestVersion(101L, 6L);
+        assertThat(redisContextCache.getConversationLatestVersion(latest)).contains(7L);
 
         var summary20 = redisContextCache.getConversationSummary(summaryKey20).orElseThrow();
         var summary50 = redisContextCache.getConversationSummary(summaryKey50).orElseThrow();

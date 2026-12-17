@@ -31,7 +31,10 @@ class VerlaSsePublicIdTest {
                         .payloadJson("{\"payload\":{\"content\":\"Previous analysis\"}}")
                         .build()));
         var mapper = new ObjectMapper();
-        var gateway = new VerlaSseGateway(repository, mapper, new SimpleMeterRegistry(), new VerlaSseProperties());
+        var leases = org.mockito.Mockito.mock(com.studyagent.api.sse.VerlaSseLeases.class);
+        org.mockito.Mockito.when(leases.open(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                .thenReturn("lease");
+        var gateway = new VerlaSseGateway(repository, mapper, new SimpleMeterRegistry(), new VerlaSseProperties(), leases);
         var emitter = gateway.register(42L, 99L, "test-user");
         var live = VerlaSseEventPayload.builder().id(101L).conversationId(42L).turnId(7L)
                 .sessionId(12345L).type("ASSIGNMENT_INIT_COMPLETED")

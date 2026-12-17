@@ -45,6 +45,7 @@ public class VerlaSseGateway implements VerlaSsePublisher {
     private final ObjectMapper objectMapper;
     private final MeterRegistry meterRegistry;
     private final VerlaSseProperties sseProperties;
+    private final VerlaSseLeases leases;
 
     private final Map<Long, CopyOnWriteArrayList<EmitterRegistration>> emitters = new ConcurrentHashMap<>();
     private final AtomicLong registrationsTotal = new AtomicLong();
@@ -70,25 +71,30 @@ public class VerlaSseGateway implements VerlaSsePublisher {
         emitters.forEach((cid, list) -> {
             for (EmitterRegistration reg : list) {
                 completeQuietly(reg.emitter);
+                remove(cid, reg);
             }
         });
-        emitters.clear();
     }
 
     /**
      * 注册一个新的 SseEmitter；补发该 conv 中 inbox.id &gt; lastEventId（或 lastEventId 缺失时从 0）的已 PROCESSED 事件。
      */
     public SseEmitter register(Long conversationId, Long lastEventId, String clerkUserId) {
-        enforceUserConnectionLimit(clerkUserId);
+        String lease = leases.open(clerkUserId, conversationId);
+        if (lease == null) {
+            userLimitRejectedTotal.incrementAndGet();
+            throw new RateLimitExceededException("verla-sse-subscribe");
+        }
 
         long now = System.currentTimeMillis();
         SseEmitter em = new SseEmitter(sseProperties.getEmitterTimeoutMs());
         long replayAfter = (lastEventId != null && lastEventId > 0) ? lastEventId : 0L;
-        EmitterRegistration reg = new EmitterRegistration(em, clerkUserId, now, replayAfter);
-        CopyOnWriteArrayList<EmitterRegistration> list = emitters.computeIfAbsent(
-                conversationId, k -> new CopyOnWriteArrayList<>());
-        evictOldestIfNeeded(conversationId, list);
-        list.add(reg);
+        EmitterRegistration reg = new EmitterRegistration(em, clerkUserId, now, replayAfter, lease);
+        emitters.compute(conversationId, (id, current) -> {
+            var list = current == null ? new CopyOnWriteArrayList<EmitterRegistration>() : current;
+            list.add(reg);
+            return list;
+        });
         registrationsTotal.incrementAndGet();
 
         em.onCompletion(() -> remove(conversationId, reg));
@@ -151,8 +157,14 @@ public class VerlaSseGateway implements VerlaSsePublisher {
         emitters.forEach((cid, list) -> {
             for (EmitterRegistration reg : list) {
                 try {
+                    if (!leases.renew(reg.clerkUserId, cid, reg.lease)) {
+                        completeQuietly(reg.emitter);
+                        remove(cid, reg);
+                        continue;
+                    }
                     sendHeartbeat(reg);
                 } catch (Exception e) {
+                    completeQuietly(reg.emitter);
                     remove(cid, reg);
                 }
             }
@@ -178,46 +190,6 @@ public class VerlaSseGateway implements VerlaSsePublisher {
                 }
             }
         });
-    }
-
-    private void enforceUserConnectionLimit(String clerkUserId) {
-        int maxPerUser = sseProperties.getMaxEmittersPerUser();
-        if (maxPerUser <= 0 || clerkUserId == null || clerkUserId.isBlank()) {
-            return;
-        }
-        int active = countUserConnections(clerkUserId);
-        if (active >= maxPerUser) {
-            userLimitRejectedTotal.incrementAndGet();
-            log.warn("[Verla/sse] user connection limit reached user={} active={} max={}",
-                    clerkUserId, active, maxPerUser);
-            throw new RateLimitExceededException("verla-sse-subscribe");
-        }
-    }
-
-    private int countUserConnections(String clerkUserId) {
-        int count = 0;
-        for (CopyOnWriteArrayList<EmitterRegistration> list : emitters.values()) {
-            for (EmitterRegistration reg : list) {
-                if (clerkUserId.equals(reg.clerkUserId)) {
-                    count++;
-                }
-            }
-        }
-        return count;
-    }
-
-    private void evictOldestIfNeeded(Long conversationId, CopyOnWriteArrayList<EmitterRegistration> list) {
-        int maxPerConv = Math.max(1, sseProperties.getMaxEmittersPerConversation());
-        if (list.size() < maxPerConv) {
-            return;
-        }
-        try {
-            EmitterRegistration old = list.remove(0);
-            completeQuietly(old.emitter);
-            log.debug("[Verla/sse] evicted oldest emitter cid={} user={}", conversationId, old.clerkUserId);
-        } catch (Exception ignored) {
-            // ignored
-        }
     }
 
     private boolean replay(Long conversationId, long afterId, EmitterRegistration reg) {
@@ -358,13 +330,17 @@ public class VerlaSseGateway implements VerlaSsePublisher {
     }
 
     private void remove(Long conversationId, EmitterRegistration reg) {
-        CopyOnWriteArrayList<EmitterRegistration> list = emitters.get(conversationId);
-        if (list == null) {
+        if (!reg.closed.compareAndSet(false, true)) {
             return;
         }
-        list.remove(reg);
-        if (list.isEmpty()) {
-            emitters.remove(conversationId, list);
+        emitters.computeIfPresent(conversationId, (id, list) -> {
+            list.remove(reg);
+            return list.isEmpty() ? null : list;
+        });
+        try {
+            leases.close(reg.clerkUserId, conversationId, reg.lease);
+        } catch (RuntimeException ex) {
+            log.warn("SSE lease cleanup deferred to expiry cid={}", conversationId);
         }
     }
 
@@ -377,6 +353,8 @@ public class VerlaSseGateway implements VerlaSsePublisher {
     }
 
     private static final class EmitterRegistration {
+        private final String lease;
+        private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
         private final SseEmitter emitter;
         private final String clerkUserId;
         private final Object deliveryLock = new Object();
@@ -389,7 +367,8 @@ public class VerlaSseGateway implements VerlaSsePublisher {
                 SseEmitter emitter,
                 String clerkUserId,
                 long registeredAtMs,
-                long replayAfterEventId) {
+                long replayAfterEventId, String lease) {
+            this.lease = lease;
             this.emitter = emitter;
             this.clerkUserId = clerkUserId;
             this.lastSentEventId = replayAfterEventId;

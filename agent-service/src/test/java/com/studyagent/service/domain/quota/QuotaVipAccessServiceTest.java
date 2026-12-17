@@ -28,11 +28,18 @@ class QuotaVipAccessServiceTest {
     }
 
     @Test
-    void isQuotaVip_cachesRepositoryResult() {
+    void quotaCheckSeesRevocationImmediately() {
+        when(repository.existsActiveVip("user_vip")).thenReturn(true, false);
+        assertTrue(service.isQuotaVip("user_vip"));
+        assertFalse(service.isQuotaVip("user_vip"));
+    }
+
+    @Test
+    void isQuotaVipForDisplay_cachesRepositoryResult() {
         when(repository.existsActiveVip("user_vip")).thenReturn(true);
 
-        assertTrue(service.isQuotaVip("user_vip"));
-        assertTrue(service.isQuotaVip("user_vip"));
+        assertTrue(service.isQuotaVipForDisplay("user_vip"));
+        assertTrue(service.isQuotaVipForDisplay("user_vip"));
 
         verify(repository, times(1)).existsActiveVip("user_vip");
     }
@@ -41,9 +48,9 @@ class QuotaVipAccessServiceTest {
     void invalidate_forcesReload() {
         when(repository.existsActiveVip("user_vip")).thenReturn(true, false);
 
-        assertTrue(service.isQuotaVip("user_vip"));
+        assertTrue(service.isQuotaVipForDisplay("user_vip"));
         service.invalidate("user_vip");
-        assertFalse(service.isQuotaVip("user_vip"));
+        assertFalse(service.isQuotaVipForDisplay("user_vip"));
 
         verify(repository, times(2)).existsActiveVip("user_vip");
     }

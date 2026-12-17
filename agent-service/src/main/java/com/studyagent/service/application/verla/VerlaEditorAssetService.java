@@ -355,7 +355,7 @@ public class VerlaEditorAssetService {
             }
         }
         String uri = asset.getStorageUri();
-        if (uri != null && uri.startsWith("file:")) {
+        if (localFallbackEnabled && uri != null && uri.startsWith("file:")) {
             return Files.readAllBytes(Path.of(java.net.URI.create(uri)));
         }
         return null;

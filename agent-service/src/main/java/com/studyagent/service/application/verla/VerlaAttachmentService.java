@@ -657,7 +657,7 @@ public class VerlaAttachmentService {
             }
         }
         String uri = att.getStorageUri();
-        if (uri != null && uri.startsWith("file:")) {
+        if (localFallbackEnabled && uri != null && uri.startsWith("file:")) {
             return java.nio.file.Files.readAllBytes(java.nio.file.Path.of(java.net.URI.create(uri)));
         }
         log.warn("[Verla/attachment/V2] no readable path objectId={} ossKey={} storageUri={}",

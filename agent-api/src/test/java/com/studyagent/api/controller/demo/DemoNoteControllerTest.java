@@ -64,6 +64,24 @@ class DemoNoteControllerTest {
     }
 
     @Test
+    void audioChecksSignatureAndServesSingleRanges(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws Exception {
+        String file = "a".repeat(64) + ".wav";
+        String url = "/v1/demo/note/blog-audio/44/" + file + "?exp=123&sig=ok";
+        when(blogTtsService.verify(44L, file, 123L, "ok")).thenReturn(true);
+        mockMvc.perform(get(url + "x")).andExpect(status().isForbidden());
+        org.mockito.Mockito.verify(blogTtsService, org.mockito.Mockito.never()).resolveAudio(44L, file);
+        when(blogTtsService.resolveAudio(44L, file)).thenReturn(java.nio.file.Files.writeString(dir.resolve(file), "abcdef"));
+        mockMvc.perform(get(url).header("Range", "bytes=-2"))
+                .andExpect(status().isPartialContent())
+                .andExpect(header().string("Content-Range", "bytes 4-5/6"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content().bytes("ef".getBytes()));
+        mockMvc.perform(get(url).header("Range", "bytes=9-"))
+                .andExpect(status().isRequestedRangeNotSatisfiable())
+                .andExpect(header().string("Content-Range", "bytes */6"));
+    }
+
+    @Test
     void exportPdf_renders_editor_tiptap_json() throws Exception {
         when(service.resolveConversationId("user_1", "vc_abc")).thenReturn(NOTE_CONVERSATION_ID);
         when(service.getOwned("user_1", NOTE_CONVERSATION_ID)).thenReturn(conversation());

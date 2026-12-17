@@ -133,7 +133,7 @@ file:
 # 阿里云 OSS 配置
 aliyun:
   oss:
-    # 是否启用 OSS 备份（true: 上传文件同时备份到 OSS）
+    # 多实例上传和播客共享存储需要启用 OSS
     enabled: ${OSS_ENABLED:true}
     # OSS 访问域名，例如：oss-cn-hangzhou.aliyuncs.com
     # 需要注意服务器上要配置内网 https://help.aliyun.com/zh/oss/user-guide/regions-and-endpoints?spm=a2c4g.11186623.0.0.4a7411a2wEs7cr
@@ -390,6 +390,9 @@ studyagent:
 # 对应文档 docs/verla-Java侧MVP技术方案.md §16 / §23 / §24
 # ============================================================
 verla:
+  note:
+    blog-audio:
+      secret: ${VERLA_NOTE_BLOG_AUDIO_SECRET:}
   # 1.0 历史作业轻量兼容层（见 docs/02-架构稳定性分析/11-1.0到2.0轻量API兼容方案.md）。
   # enabled=true 时，1.0 已完成 task 实时适配为只读虚拟 conversation 合并进 Dashboard。
   # 默认开启：产品默认兼容展示 1.0 历史作业；如需临时关闭设 VERLA_LEGACY_COMPAT_ENABLED=false

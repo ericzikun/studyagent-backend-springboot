@@ -28,7 +28,6 @@ import java.nio.file.Paths;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
-import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.HexFormat;
@@ -75,13 +74,17 @@ public class VerlaEditorAssetService {
     private String allowedMimesRaw;
 
     private Set<String> allowedMimes;
-    private Cache<String, UploadTicket> uploadTickets;
+    private final VerlaUploadTickets tickets;
+    private final VerlaUploadTransaction uploads;
     private Cache<String, byte[]> uploadedContentCache;
 
     public VerlaEditorAssetService(VerlaConversationService conversationService,
                                     VerlaEditorAssetRepository assetRepository,
                                     VerlaArtifactRepository artifactRepository,
-                                    OssStorageService ossStorageService) {
+                                    OssStorageService ossStorageService,
+                                    VerlaUploadTickets tickets, VerlaUploadTransaction uploads) {
+        this.uploads = uploads;
+        this.tickets = tickets;
         this.conversationService = conversationService;
         this.assetRepository = assetRepository;
         this.artifactRepository = artifactRepository;
@@ -99,10 +102,6 @@ public class VerlaEditorAssetService {
         } else {
             allowedMimes = Set.of();
         }
-        uploadTickets = Caffeine.newBuilder()
-                .expireAfterWrite(Duration.ofSeconds(Math.max(60, signTtlSeconds)))
-                .maximumSize(20_000)
-                .build();
         uploadedContentCache = Caffeine.newBuilder()
                 .expireAfterWrite(Duration.ofMinutes(10))
                 .maximumSize(500)
@@ -167,8 +166,7 @@ public class VerlaEditorAssetService {
                 .build();
         assetRepository.save(row);
 
-        Instant exp = Instant.now().plusSeconds(signTtlSeconds);
-        uploadTickets.put(assetId, new UploadTicket(clerkUserId, uploadToken, exp));
+        tickets.issue("editorasset:" + assetId, clerkUserId, uploadToken, signTtlSeconds);
 
         log.info("[Verla/editorAsset] sign assetId={} conv={} kind={} role={} ossKey={}",
                 assetId, conversationId, editorKind, assetRole, ossKey);
@@ -182,6 +180,17 @@ public class VerlaEditorAssetService {
                 .build();
     }
 
+    private void requireTicket(String userId, String assetId, String token) {
+        try {
+            if (userId.equals(tickets.requireOwner("editorasset:" + assetId, token))) {
+                return;
+            }
+        } catch (BusinessException invalidTicket) {
+            // Keep the editor API's single validation error for all invalid tickets.
+        }
+        throw new BusinessException(ApiCode.PARAM_VALIDATION_FAILED, "invalid or expired upload token");
+    }
+
     public void uploadContent(String clerkUserId, String assetId, String uploadToken, InputStream rawIn)
             throws IOException {
         if (!ossStorageService.isEnabled() && !localFallbackEnabled) {
@@ -190,11 +199,7 @@ public class VerlaEditorAssetService {
         if (!StringUtils.hasText(clerkUserId)) {
             throw new BusinessException(ApiCode.USER_NOT_LOGGED_IN);
         }
-        UploadTicket ticket = uploadTickets.getIfPresent(assetId);
-        if (ticket == null || !ticket.clerkUserId().equals(clerkUserId)
-                || !ticket.token().equals(uploadToken)) {
-            throw new BusinessException(ApiCode.PARAM_VALIDATION_FAILED, "invalid or expired upload token");
-        }
+        requireTicket(clerkUserId, assetId, uploadToken);
 
         VerlaEditorAsset asset = assetRepository.findByAssetId(assetId);
         if (asset == null) {
@@ -203,12 +208,21 @@ public class VerlaEditorAssetService {
         if (!asset.getUserId().equals(clerkUserId)) {
             throw new BusinessException(ApiCode.NO_PERMISSION);
         }
+        byte[] body = readFullyLimited(rawIn, asset.getSizeBytes());
+        String checksum = sha256Hex(body);
+        uploads.execute(() -> storePendingUpload(clerkUserId, assetId, body, checksum));
+        uploadedContentCache.put(assetId, body);
+    }
+
+    private void storePendingUpload(String clerkUserId, String assetId, byte[] body, String checksum) throws IOException {
+        VerlaEditorAsset asset = assetRepository.findByAssetIdForUpdate(assetId);
+        if (asset == null || !clerkUserId.equals(asset.getUserId())) {
+            throw new BusinessException(ApiCode.TASK_NOT_FOUND, "editor asset");
+        }
         if (!VerlaEditorAsset.STATUS_PENDING.equals(asset.getStatus())) {
             throw new BusinessException(ApiCode.PARAM_ERROR, "asset not in PENDING state");
         }
 
-        byte[] body = readFullyLimited(rawIn, asset.getSizeBytes());
-        String checksum = sha256Hex(body);
         long actualSize = body.length;
 
         String storageUri;
@@ -235,8 +249,6 @@ public class VerlaEditorAssetService {
                 .status(VerlaEditorAsset.STATUS_UPLOADED)
                 .build());
 
-        uploadedContentCache.put(assetId, body);
-        uploadTickets.put(assetId, ticket);
         log.info("[Verla/editorAsset] content stored assetId={} bytes={} uri={}", assetId, actualSize, storageUri);
     }
 
@@ -246,13 +258,9 @@ public class VerlaEditorAssetService {
         if (!StringUtils.hasText(clerkUserId)) {
             throw new BusinessException(ApiCode.USER_NOT_LOGGED_IN);
         }
-        UploadTicket ticket = uploadTickets.getIfPresent(assetId);
-        if (ticket == null || !ticket.clerkUserId().equals(clerkUserId)
-                || !ticket.token().equals(uploadToken)) {
-            throw new BusinessException(ApiCode.PARAM_VALIDATION_FAILED, "invalid or expired upload token");
-        }
+        requireTicket(clerkUserId, assetId, uploadToken);
 
-        VerlaEditorAsset asset = assetRepository.findByAssetId(assetId);
+        VerlaEditorAsset asset = assetRepository.findByAssetIdForUpdate(assetId);
         if (asset == null) {
             throw new BusinessException(ApiCode.TASK_NOT_FOUND, "editor asset");
         }
@@ -260,7 +268,8 @@ public class VerlaEditorAssetService {
         if (!asset.getUserId().equals(clerkUserId)) {
             throw new BusinessException(ApiCode.NO_PERMISSION);
         }
-        if (!VerlaEditorAsset.STATUS_UPLOADED.equals(asset.getStatus())) {
+        if (!VerlaEditorAsset.STATUS_UPLOADED.equals(asset.getStatus())
+                && !VerlaEditorAsset.STATUS_FINALIZED.equals(asset.getStatus())) {
             throw new BusinessException(ApiCode.PARAM_ERROR, "finalize requires UPLOADED status");
         }
         if (asset.getStorageUri() == null || asset.getStorageUri().startsWith("pending://")) {
@@ -272,12 +281,15 @@ public class VerlaEditorAssetService {
             throw new BusinessException(ApiCode.PARAM_ERROR, "checksum mismatch");
         }
 
+        if (VerlaEditorAsset.STATUS_FINALIZED.equals(asset.getStatus())) {
+            return asset;
+        }
         assetRepository.updateByAssetIdSelective(VerlaEditorAsset.builder()
                 .assetId(assetId)
                 .status(VerlaEditorAsset.STATUS_FINALIZED)
                 .build());
 
-        uploadTickets.invalidate(assetId);
+        tickets.deleteAfterCommit("editorasset:" + assetId);
         log.info("[Verla/editorAsset] finalize assetId={}", assetId);
         return assetRepository.findByAssetId(assetId);
     }
@@ -388,5 +400,4 @@ public class VerlaEditorAssetService {
         return target.toUri().toString();
     }
 
-    private record UploadTicket(String clerkUserId, String token, Instant expiresAt) {}
 }

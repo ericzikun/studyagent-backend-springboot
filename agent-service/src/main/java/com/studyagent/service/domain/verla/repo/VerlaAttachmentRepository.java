@@ -20,6 +20,10 @@ public interface VerlaAttachmentRepository {
 
     VerlaAttachment findByObjectId(String objectId);
 
+    default VerlaAttachment findByObjectIdForUpdate(String objectId) {
+        throw new UnsupportedOperationException("upload row lock required");
+    }
+
     default VerlaAttachment findActiveUserUploadForUpdate(String userId, String objectId) {
         return findByObjectId(objectId);
     }

@@ -10,6 +10,9 @@ import java.util.List;
 
 public interface VerlaAttachmentMapper extends BaseMapper<VerlaAttachmentEntity> {
 
+    @Select("SELECT * FROM verla_attachments WHERE object_id = #{objectId} AND deleted_at IS NULL LIMIT 1 FOR UPDATE")
+    VerlaAttachmentEntity selectByObjectIdForUpdate(@Param("objectId") String objectId);
+
     @Select("SELECT * FROM verla_attachments WHERE object_id = #{oid} LIMIT 1")
     VerlaAttachmentEntity selectByObjectId(@Param("oid") String objectId);
 
@@ -60,6 +63,7 @@ public interface VerlaAttachmentMapper extends BaseMapper<VerlaAttachmentEntity>
     @Select("""
             SELECT * FROM verla_attachments
             WHERE status = 'UPLOADED' AND attachment_origin = 'USER_UPLOAD'
+              AND upload_parse_skipped IS NULL
               AND deleted_at IS NULL AND turn_id IS NULL AND session_id IS NULL
               AND storage_uri LIKE 'oss://%' AND checksum_sha256 IS NOT NULL
               AND JSON_UNQUOTE(JSON_EXTRACT(meta_json, '$.assignmentFirstSubmit')) = 'true'

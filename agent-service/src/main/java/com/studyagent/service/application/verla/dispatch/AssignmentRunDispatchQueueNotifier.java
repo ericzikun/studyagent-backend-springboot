@@ -152,7 +152,7 @@ public class AssignmentRunDispatchQueueNotifier implements AssignmentRunDispatch
                 .conversationId(message.getConversationId())
                 .turnId(message.getTurnId())
                 .sessionId(message.getSessionId())
-                .eventSeq(0L)
+                // Java queue signals do not consume Python session sequence numbers.
                 .eventType(eventType.name())
                 .payloadJson(serializeEnvelope(envelope))
                 .status(VerlaEventInbox.STATUS_PROCESSED)
@@ -165,7 +165,7 @@ public class AssignmentRunDispatchQueueNotifier implements AssignmentRunDispatch
         }
 
         VerlaSseEventPayload ssePayload = VerlaSseEventPayload.builder()
-                .id(row.getId())
+                .id(inboxRepository.assignDelivery(row.getConversationId(), java.util.List.of(row)))
                 .type(row.getEventType())
                 .conversationId(row.getConversationId())
                 .turnId(row.getTurnId())

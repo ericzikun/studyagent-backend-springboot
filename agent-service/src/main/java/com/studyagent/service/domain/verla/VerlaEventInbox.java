@@ -25,6 +25,8 @@ public class VerlaEventInbox {
     public static final String STATUS_FAILED = "FAILED";
 
     private Long id;
+    private Long deliverySeq;
+    private String deliveryProgress;
     private String messageId;
     private String correlationId;
     private Long conversationId;

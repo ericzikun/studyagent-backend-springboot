@@ -64,6 +64,17 @@ class VerlaSsePublicIdTest {
     }
 
     @Test
+    void preTurnAttachmentKeepsCursorAndSessionWithoutInventingATurn() {
+        var event = VerlaSseEventPayload.builder().id(1L).conversationId(42L).turnId(0L)
+                .sessionId(4173584294800724505L).type("ATTACHMENT_PARSED").build();
+        var json = new ObjectMapper().valueToTree(VerlaSseEventVO.from(event));
+        assertFalse(json.has("turnId"));
+        assertEquals(1L, json.get("id").asLong());
+        assertEquals(VerlaPublicIdMapper.session(event.getSessionId()), json.get("sessionId").asText());
+        assertEquals(0L, event.getTurnId());
+    }
+
+    @Test
     void missingSessionIsNotInvented() throws Exception {
         var json = new ObjectMapper().valueToTree(VerlaSseEventVO.from(
                 VerlaSseEventPayload.builder().id(100L).conversationId(42L).build()));

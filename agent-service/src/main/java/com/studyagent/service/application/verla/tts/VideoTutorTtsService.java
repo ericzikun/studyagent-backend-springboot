@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
@@ -54,6 +55,44 @@ public class VideoTutorTtsService {
     private final HttpClient http;
     private final Semaphore slots;
     private final String apiKey;
+    // Only unassigned sockets are shared. A task and its PCM stream always own a fresh listener.
+    private final AtomicReference<Session> standby = new AtomicReference<>();
+
+    private void connect(Session session) {
+        session.connection = connectSocket(session);
+    }
+
+    CompletableFuture<WebSocket> connectSocket(WebSocket.Listener session) {
+        return http.newWebSocketBuilder()
+                .header("Authorization", "bearer " + apiKey)
+                .header("X-DashScope-DataInspection", props.getDataInspection())
+                .connectTimeout(Duration.ofSeconds(Math.max(1, props.getConnectTimeoutSeconds())))
+                .buildAsync(URI.create(props.getWsUrl()), session);
+    }
+
+    /** Hide the TLS handshake behind lesson planning. No task, audio or synthesis slot until claimed. */
+    public synchronized void warmUp() {
+        if (!isReady() || standby.get() != null) return;
+        Session next = new Session();
+        try {
+            connect(next);
+            standby.set(next);
+            next.connection.whenComplete((ws, error) -> {
+                if (error != null) standby.compareAndSet(next, null);
+            });
+            CompletableFuture.delayedExecutor(12, TimeUnit.SECONDS).execute(() -> {
+                if (standby.compareAndSet(next, null)) next.abort();
+            });
+        } catch (RuntimeException e) {
+            standby.compareAndSet(next, null);
+            next.abort();
+            log.debug("[video-tutor/tts] preconnect unavailable: {}", e.getClass().getSimpleName());
+        }
+    }
+
+    private static long elapsed(long start) {
+        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+    }
 
     public VideoTutorTtsService(VideoTutorTtsProperties props) {
         this.props = props;
@@ -104,7 +143,7 @@ public class VideoTutorTtsService {
     }
 
     public Stream open(String rawText, Double rawSpeed, String tutorId) {
-        return openWithVoice(rawText, rawSpeed, voiceFor(tutorId));
+        return openStream(rawText, rawSpeed, voiceFor(tutorId), true);
     }
 
     /**
@@ -112,6 +151,11 @@ public class VideoTutorTtsService {
      * tutorId 那套映射保持不变，避免影响 video-tutor。
      */
     public Stream openWithVoice(String rawText, Double rawSpeed, String voice) {
+        return openStream(rawText, rawSpeed, voice, false);
+    }
+
+    private Stream openStream(String rawText, Double rawSpeed, String voice, boolean board) {
+        long startedAt = System.nanoTime();
         if (voice == null || voice.isBlank()) {
             voice = props.getVoice();
         }
@@ -132,32 +176,39 @@ public class VideoTutorTtsService {
             if (!acquire) {
                 throw new TtsUnavailableException("tts busy");
             }
+            long queueMs = elapsed(startedAt);
             TtsUnavailableException last = null;
             for (int attempt = 0; attempt < 2; attempt += 1) {
-                Session session = new Session();
+                Session idle = board && attempt == 0 ? standby.getAndSet(null) : null;
+                boolean warm = idle != null && !idle.closed.get();
+                Session session = warm ? idle : new Session();
                 try {
-                    WebSocket ws = http.newWebSocketBuilder()
-                            .header("Authorization", "bearer " + apiKey)
-                            .header("X-DashScope-DataInspection", props.getDataInspection())
-                            .connectTimeout(Duration.ofSeconds(Math.max(1, props.getConnectTimeoutSeconds())))
-                            .buildAsync(URI.create(props.getWsUrl()), session)
-                            .get(Math.max(1, props.getConnectTimeoutSeconds()), TimeUnit.SECONDS);
-                    session.attach(ws);
+                    long connecting = System.nanoTime();
+                    if (!warm) connect(session);
+                    WebSocket ws = session.connection.get(Math.max(1, props.getConnectTimeoutSeconds()), TimeUnit.SECONDS);
+                    long connectMs = elapsed(connecting);
+                    if (board) warmUp();
+                    long starting = System.nanoTime();
                     String taskId = UUID.randomUUID().toString().replace("-", "");
                     ws.sendText(runTask(taskId, speed, voice), true).join();
                     if (!session.awaitStarted(props.getConnectTimeoutSeconds())) {
                         session.abort();
                         throw new TtsUnavailableException("task not started: " + session.failure());
                     }
+                    long initMs = elapsed(starting);
+                    long synthesizing = System.nanoTime();
                     ws.sendText(continueTask(taskId, text), true).join();
                     ws.sendText(finishTask(taskId), true).join();
                     byte[] first = session.awaitFirst(props.getFirstAudioTimeoutSeconds());
-                    log.info("[video-tutor/tts] stream open chars={} bytes={} voice={}",
-                            text.length(), first.length, voice);
-                    Stream stream = new Stream(first, session, slots, props.getReadTimeoutSeconds());
+                    long synthMs = elapsed(synthesizing);
+                    String timing = "queue;dur=" + queueMs + ", connect;dur=" + connectMs
+                            + ", init;dur=" + initMs + ", synth;dur=" + synthMs + ", tts;dur=" + elapsed(startedAt);
+                    log.info("[video-tutor/tts] chars={} warm={} retry={} {}", text.length(), warm, attempt, timing);
+                    Stream stream = new Stream(first, session, slots, props.getReadTimeoutSeconds(), timing);
                     acquire = false;
                     return stream;
                 } catch (TtsUnavailableException e) {
+                    session.abort();
                     last = e;
                 } catch (Exception e) {
                     session.abort();
@@ -322,7 +373,11 @@ public class VideoTutorTtsService {
         private final int readTimeoutSeconds;
         private final AtomicBoolean closed = new AtomicBoolean(false);
 
-        private Stream(byte[] first, Session session, Semaphore slots, int readTimeoutSeconds) {
+        private final String timing;
+        public String serverTiming() { return timing; }
+
+        private Stream(byte[] first, Session session, Semaphore slots, int readTimeoutSeconds, String timing) {
+            this.timing = timing;
             this.first = first;
             this.session = session;
             this.slots = slots;
@@ -387,13 +442,13 @@ public class VideoTutorTtsService {
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private volatile WebSocket socket;
 
-        void attach(WebSocket socket) {
-            this.socket = socket;
-        }
+        private CompletableFuture<WebSocket> connection;
+        private final AtomicBoolean abandoned = new AtomicBoolean();
 
         @Override
         public void onOpen(WebSocket webSocket) {
             this.socket = webSocket;
+            if (abandoned.get()) { webSocket.abort(); return; }
             webSocket.request(1);
         }
 
@@ -453,7 +508,7 @@ public class VideoTutorTtsService {
         }
 
         boolean awaitStarted(int seconds) throws InterruptedException {
-            return started.await(Math.max(1, seconds), TimeUnit.SECONDS) && failure.get().isEmpty();
+            return started.await(Math.max(1, seconds), TimeUnit.SECONDS) && failure.get().isEmpty() && !closed.get();
         }
 
         byte[] awaitFirst(int seconds) throws InterruptedException, TtsUnavailableException {
@@ -488,6 +543,7 @@ public class VideoTutorTtsService {
         }
 
         void abort() {
+            abandoned.set(true);
             WebSocket ws = socket;
             if (ws != null) {
                 try {

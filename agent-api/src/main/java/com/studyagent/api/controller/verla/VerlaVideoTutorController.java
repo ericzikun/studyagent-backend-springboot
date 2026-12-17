@@ -182,6 +182,7 @@ public class VerlaVideoTutorController {
         };
         return ResponseEntity.ok()
                 .contentType(MediaType.APPLICATION_OCTET_STREAM)
+                .header("Server-Timing", stream.serverTiming())
                 .header("x-audio-format", "pcm")
                 .header("x-tts-sample-rate", String.valueOf(ttsService.sampleRate()))
                 .header("x-tts-provider", "cosyvoice-java")
@@ -262,6 +263,7 @@ public class VerlaVideoTutorController {
             BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(out, StandardCharsets.UTF_8));
             Object lock = new Object();
             try {
+                ttsService.warmUp();
                 VideoTutorCloneAgentService.TurnResult result = cloneAgent.run(input, line -> {
                     try {
                         synchronized (lock) {

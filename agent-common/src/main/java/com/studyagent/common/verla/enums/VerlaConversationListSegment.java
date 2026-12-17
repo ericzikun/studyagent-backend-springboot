@@ -27,7 +27,8 @@ public enum VerlaConversationListSegment {
     AI_HUMANIZER("ai_humanizer"),
     SIMULATION("simulation"),
     NOTE("note"),
-    EXAM_PREP("exam_prep");
+    EXAM_PREP("exam_prep"),
+    VIDEO_TUTOR("video_tutor");
 
     private final String queryKey;
 

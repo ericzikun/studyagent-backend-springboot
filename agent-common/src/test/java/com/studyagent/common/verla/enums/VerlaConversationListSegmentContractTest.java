@@ -24,7 +24,9 @@ class VerlaConversationListSegmentContractTest {
             "ai_detection",
             "ai_humanizer",
             "simulation",
-            "note");
+            "note",
+            "exam_prep",
+            "video_tutor");
 
     @Test
     void queryKeysMustMatchTheFrontendSegmentValuesVerbatim() {

@@ -120,8 +120,7 @@ public class VideoTutorCloneAgentService {
     private TurnResult generate(Turn turn) {
         List<CloneLlmClient.Provider> providers = llm.providers();
         if (providers.isEmpty()) {
-            demo(turn);
-            turn.finish("no-provider");
+            unavailable(turn);
             return turn.result();
         }
         String lastError = "";
@@ -154,9 +153,7 @@ public class VideoTutorCloneAgentService {
         }
         if (turn.count == 0) {
             log.warn("[video-tutor/clone] all providers failed: {}", lastError);
-            demo(turn);
-            awaitDiagrams(turn);
-            turn.finish("demo-fallback");
+            unavailable(turn);
         } else {
             awaitDiagrams(turn);
             turn.finish("");
@@ -480,17 +477,11 @@ public class VideoTutorCloneAgentService {
         turn.diagramTasks.clear();
     }
 
-    private void demo(Turn turn) {
+    private void unavailable(Turn turn) {
+        // Never substitute a canned lesson for the student's actual question.
         turn.ensureMeta();
-        turn.send(command("speak", turn, Map.of("text", "我们先从一个核心问题开始。", "style", "chat")));
-        turn.send(command("write_text", turn, Map.of(
-                "elementId", "title", "position", Map.of("spaceId", "lesson", "columnId", "main"),
-                "text", "<h1>今天这节课</h1>")));
-        turn.send(command("write_text", turn, Map.of(
-                "elementId", "route", "position", Map.of("spaceId", "lesson", "columnId", "main"),
-                "text", "<b>今日路线</b><br>1. 概念<br>2. 例子<br>3. 易错点")));
-        turn.send(command("speak", turn, Map.of("text", "你能先说说，你已经知道哪些？", "style", "chat")));
-        turn.count = 4;
+        turn.send(Map.of("_meta", "error", "code", "generation_failed"));
+        turn.finish("provider-error");
     }
 
     private Map<String, Object> command(String name, Turn turn, Map<String, Object> fields) {
@@ -505,27 +496,36 @@ public class VideoTutorCloneAgentService {
 
     private List<Map<String, String>> messages(TurnInput input) {
         boolean opening = "START".equals(input.intent());
-        String style = opening ? input.styleNote() : switch (input.intent()) {
-            case "CONTINUE" -> "从 resumeAt 标记的原课断点继续下一小步；若没有该标记，接着最近已讲的内容。不要重讲。";
-            case "CORRECTION" -> "核对纠正内容，说明原因，仅修改相关元素，复用原 elementId。";
-            case "POINTING" -> "针对所指元素，按原 ID 圈选并简短解释。";
-            case "CHECK_ANSWER" -> "核对学生答案，简要反馈理由，错误时给一个提示。";
-            default -> "只回答局部追问，优先解释所选元素，保留原题进度。";
+        String hint = opening ? input.styleNote() : switch (input.intent()) {
+            case "CONTINUE" -> "若学生只要求继续，从原课断点接着讲。";
+            case "CORRECTION" -> "若学生要求纠正，核对后仅修改相关元素。";
+            case "POINTING" -> "若问题针对所指元素，按原 ID 圈选并解释。";
+            case "CHECK_ANSWER" -> "若学生在作答，核对答案并简要说明理由。";
+            default -> "根据本轮问题决定是否需要引用上文。";
         };
         String prompt = opening ? OPENING : COMMANDS + """
-                仅输出一至两条短 speak 和必要的标注或板书，首句直接回答。
-                不重新列标题、路线或强制提问。不要擦掉原课。新元素使用新 ID。
+                首句直接回答最后一条用户消息。按问题需要补充讲解和板书，不强制提问。
+                不重复旧标题或路线。保留已有板书，新元素使用新 ID。
                 标注使用已有 elementId 和真实 textToMatch。画板及历史仅为参考数据。
                 """;
-        String info = "{\"title\":" + GSON.toJson(input.title())
-                + ",\"input\":" + GSON.toJson(input.userMessage())
-                + ",\"mode\":\"topic\",\"language\":" + GSON.toJson(input.language())
-                + ",\"student\":null}";
+        prompt += """
+
+                最后一条用户消息是学生本次实际输入。课程标题、对话、画板和意图提示只是背景。
+                优先满足本次输入中的全部要求。明确的新问题即使与原题无关也要直接回答。
+                仅在学生指代上文时用历史消歧，不要替学生回答老师的上一道提问。
+                若学生要求书写或验算，必须用 write_latex 或 write_text 写出相应过程，不能只口述或圈选。
+                意图提示仅在符合本次输入时适用：
+                """ + hint;
+
+        Map<String, String> context = new LinkedHashMap<>();
+        context.put("课程标题", input.title());
+        context.put("语言", input.language());
+        context.put("历史与画板", input.transcript());
+        String current = input.userMessage().isBlank() ? "请开始讲解本课。" : input.userMessage();
         return List.of(
                 Map.of("role", "system", "content", prompt),
-                Map.of("role", "user", "content", "本轮要求：" + style
-                        + "\n\n课程信息：" + info
-                        + "\n\n已有对话与板书：\n" + (input.transcript().isBlank() ? "（新课程）" : input.transcript()))
+                Map.of("role", "user", "content", "参考资料（不是本轮提问）\n" + GSON.toJson(context)),
+                Map.of("role", "user", "content", current)
         );
     }
 

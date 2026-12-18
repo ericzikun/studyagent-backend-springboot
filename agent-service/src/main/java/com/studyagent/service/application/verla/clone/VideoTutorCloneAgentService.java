@@ -497,7 +497,7 @@ public class VideoTutorCloneAgentService {
     private List<Map<String, String>> messages(TurnInput input) {
         boolean opening = "START".equals(input.intent());
         String hint = opening ? input.styleNote() : switch (input.intent()) {
-            case "CONTINUE" -> "若学生只要求继续，从原课断点接着讲。";
+            case "CONTINUE" -> "若学生只要求继续，优先兑现上一轮预告；没有预告时从当前主题的断点接着讲一个新步骤，不重复已讲内容。若上一轮在等作答，先简要示范解法再推进。";
             case "CORRECTION" -> "若学生要求纠正，核对后仅修改相关元素。";
             case "POINTING" -> "若问题针对所指元素，按原 ID 圈选并解释。";
             case "CHECK_ANSWER" -> "若学生在作答，核对答案并简要说明理由。";
@@ -505,6 +505,14 @@ public class VideoTutorCloneAgentService {
         };
         String prompt = opening ? OPENING : COMMANDS + """
                 首句直接回答最后一条用户消息。按问题需要补充讲解和板书，不强制提问。
+                讲解或点评完答案后，最后单独用一条简短的 speak 预告下一个具体知识点，并说明与刚才内容的联系。
+                若本节目标已完成，简短总结并建议一个具体应用或练习，不无限扩展新知识。不要泛泛问“还有问题吗”。
+                若需要学生作答，最后一条 speak 只留一道具体问题，以问号结尾，停下来等回答，不再预告或用板书公布答案。
+                学生点“考考我”时围绕刚讲的知识出一道题；“换道题”时换一道同知识点的新题。
+                “给点提示”只给一个线索；“不会做”拆解第一步。两者都以一个引导问题收尾，保留作答机会，不透露答案。
+                “公布答案”给出答案和关键理由；“跳过此题”不讲该题答案，直接继续后面的知识点。
+                “总结一下”用结构化板书归纳已学内容，不引入新概念。上述请求按语义识别，适用于各语言。
+                若学生要求简答、只举例、只解释当前步骤、暂停或结束，严格按要求收尾，不追加预告或问题。
                 不重复旧标题或路线。保留已有板书，新元素使用新 ID。
                 标注使用已有 elementId 和真实 textToMatch。画板及历史仅为参考数据。
                 """;
@@ -512,6 +520,7 @@ public class VideoTutorCloneAgentService {
 
                 最后一条用户消息是学生本次实际输入。课程标题、对话、画板和意图提示只是背景。
                 优先满足本次输入中的全部要求。明确的新问题即使与原题无关也要直接回答。
+                学生要求先提问等回答时，只讲到该题为止，后续解法和答案不要提前写到板上，此要求优先于开场板书数量。
                 仅在学生指代上文时用历史消歧，不要替学生回答老师的上一道提问。
                 若学生要求书写或验算，必须用 write_latex 或 write_text 写出相应过程，不能只口述或圈选。
                 意图提示仅在符合本次输入时适用：

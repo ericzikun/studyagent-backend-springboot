@@ -916,9 +916,15 @@ public class SubscriptionPaymentRecoveryService {
         if(isPaid(snapshot)||!Set.of("open","uncollectible").contains(snapshot.invoice().getStatus()))return false;
         // The invoice is read before its PI/Charge. A newer cash receipt must settle before another payment or close.
         long recorded=snapshot.invoice().getAmountPaid()==null?0:snapshot.invoice().getAmountPaid();
+        // Failed Link charges can retain captured=true and a positive amount_captured without any cash receipt.
+        // Exclude only an explicit failed/unpaid attempt confirmed by its PI; incomplete or conflicting reads still wait.
+        boolean failedWithoutReceipt=intent!=null && "requires_payment_method".equals(intent.getStatus())
+                && Long.valueOf(0).equals(intent.getAmountReceived()) && charge!=null
+                && "failed".equals(charge.getStatus()) && Boolean.FALSE.equals(charge.getPaid())
+                && charge.getBalanceTransaction()==null;
         return intent!=null&&(("succeeded".equals(intent.getStatus())&&recorded==0)
                 ||intent.getAmountReceived()!=null&&intent.getAmountReceived()>recorded)
-                ||charge!=null&&(charge.getAmountCaptured()!=null&&charge.getAmountCaptured()>recorded
+                ||charge!=null&&!failedWithoutReceipt&&(charge.getAmountCaptured()!=null&&charge.getAmountCaptured()>recorded
                 ||recorded==0&&Boolean.TRUE.equals(charge.getPaid()));
     }
     private void repairProtection(SubscriptionPaymentRecoveryEntity root,SubscriptionRecoveryStripeGateway.Snapshot snapshot){

@@ -20,18 +20,18 @@ import static org.mockito.Mockito.*;
 
 class BillingPaymentRecoveryEmailSenderTest {
     private static final LocalDateTime MAIL_DEADLINE = LocalDateTime.of(2099, 1, 31, 23, 59, 45);
-    private static final String RECOVERY_TARGET = "https://app.example.test/?payment_recovery_id=1";
+    private static final String RECOVERY_TARGET = "https://app.example.test/billing/recovery/pr_0123456789abcdef0123456789abcdef";
 
     @ParameterizedTest(name = "{0} minor={1} is rendered as {2}")
     @CsvSource({
-            "usd, 2900, 29.00 USD",
-            "usd, 1, 0.01 USD",
-            "eur, 12345, 123.45 EUR",
-            "jpy, 2900, 2900 JPY",
-            "jpy, 1, 1 JPY",
-            "krw, 2490, 2490 KRW",
-            "kwd, 1234, 1.234 KWD",
-            "kwd, 1, 0.001 KWD"
+            "usd, 2900, USD 29.00",
+            "usd, 1, USD 0.01",
+            "eur, 12345, EUR 123.45",
+            "jpy, 2900, JPY 2900",
+            "jpy, 1, JPY 1",
+            "krw, 2490, KRW 2490",
+            "kwd, 1234, KWD 1.234",
+            "kwd, 1, KWD 0.001"
     })
     void prepareFreezesNeutralCopyWithInvoiceMinorAmountCurrencyAndDeadline(
             String currency, long remainingMinor, String displayedAmount) throws Exception {
@@ -44,16 +44,31 @@ class BillingPaymentRecoveryEmailSenderTest {
 
         JsonNode frozen = new ObjectMapper().readTree(sender.prepare(row, RECOVERY_TARGET));
 
-        assertEquals(4, frozen.size());
+        assertEquals(5, frozen.size());
         assertEquals("billing@example.test", frozen.path("from").asText());
         assertTrue(frozen.path("to").isArray());
         assertEquals(1, frozen.path("to").size());
         assertEquals("own@example.test", frozen.path("to").get(0).asText());
-        assertEquals("Subscription payment pending", frozen.path("subject").asText());
-        assertEquals("Your subscription payment is pending (" + displayedAmount
-                + "). Check your bank's notice, complete verification, or update your payment method in your account.\n"
-                + "Payment window ends: 2099-01-31T23:59:45+08:00.\n"
-                + RECOVERY_TARGET, frozen.path("text").asText());
+        assertEquals("Action needed: complete your Verla subscription payment", frozen.path("subject").asText());
+        String text=frozen.path("text").asText(),html=frozen.path("html").asText();
+        assertTrue(text.startsWith("Your subscription payment couldn’t be completed\n\n"));
+        assertTrue(text.contains("Amount due: " + displayedAmount));
+        assertTrue(html.contains(displayedAmount));
+        assertTrue(text.contains("Complete payment by: January 31, 2099, 11:59 PM (UTC+8)"));
+        assertTrue(html.contains("January 31, 2099, 11:59 PM (UTC+8)"));
+        assertTrue(text.contains("Review payment\n"+RECOVERY_TARGET));
+        assertTrue(html.contains("href=\""+RECOVERY_TARGET+"\""));
+        assertTrue(html.contains(">Review payment</a>"));
+        for(String copy:java.util.List.of(
+                "Please review your payment details to restore access to your membership benefits.",
+                "You can update your payment method, complete any verification requested by your bank, or pay the original invoice.",
+                "While payment is pending, paid features and credits—including add-on credits—are paused. Your existing work remains available to view.",
+                "Once payment is completed, your subscription will restart with a full billing period and full plan credits from the payment date.",
+                "If payment isn’t completed by the deadline, this subscription will close.",
+                "The Verla team")){
+            assertTrue(text.contains(copy),copy);assertTrue(html.contains(copy),copy);
+        }
+        assertFalse(html.contains("<script"));assertFalse(html.contains("<img"));
     }
 
     @Test
@@ -74,12 +89,46 @@ class BillingPaymentRecoveryEmailSenderTest {
         assertEquals(java.util.List.of(RECOVERY_TARGET), links);
         URI target = URI.create(links.get(0));
         assertEquals("app.example.test", target.getHost());
-        assertEquals("/", target.getPath());
-        assertEquals("payment_recovery_id=" + row.getId(), target.getQuery());
+        assertEquals("/billing/recovery/pr_0123456789abcdef0123456789abcdef", target.getPath());
+        assertNull(target.getQuery());
         assertFalse(prepared.contains(hostedInvoice));
         assertFalse(prepared.contains(portalSession));
         assertFalse(prepared.contains(checkoutSession));
         assertFalse(prepared.contains("stripe.com"));
+    }
+
+    @Test
+    void htmlEscapesTheRecoveryTargetWhilePlainTextKeepsTheOriginalUrl() throws Exception {
+        String target=RECOVERY_TARGET+"?a=1&label=\"quoted\"><img src=x onerror='bad'>";
+        var body=new ObjectMapper().readTree(prepareOnlySender("billing@example.test","own@example.test").prepare(manual(),target));
+        String html=body.path("html").asText();
+        assertTrue(body.path("text").asText().contains(target));
+        assertTrue(html.contains("?a=1&amp;label=&quot;quoted&quot;&gt;&lt;img src=x onerror=&#39;bad&#39;&gt;"));
+        assertFalse(html.contains("<img"));assertFalse(html.contains("href=\""+target+"\""));
+    }
+
+    @Test
+    void sendUsesTheOriginalFrozenHtmlAndTextWithoutPreparingANewTemplate() throws Exception {
+        var bodies=new java.util.ArrayList<String>();
+        var keys=new java.util.ArrayList<String>();
+        var strategies=ExchangeStrategies.withDefaults();
+        var web=WebClient.builder().exchangeFunction(request->{
+            var output=new org.springframework.mock.http.client.reactive.MockClientHttpRequest(request.method(),request.url());
+            request.writeTo(output,strategies).block();bodies.add(output.getBodyAsString().block());
+            keys.add(request.headers().getFirst("Idempotency-Key"));
+            return Mono.just(ClientResponse.create(HttpStatus.OK).header("Content-Type","application/json").body("{\"id\":\"email_1\"}").build());
+        }).build();
+        var props=new PaymentRecoveryProperties();props.setEmailFrom("billing@example.test");
+        var clerk=mock(ClerkClient.class);when(clerk.getUserEmail("user")).thenReturn("own@example.test");
+        var sender=new BillingPaymentRecoveryEmailSender(clerk,web,props);
+        org.springframework.test.util.ReflectionTestUtils.setField(sender,"apiKey","test-only");
+        var row=manual();String frozen=sender.prepare(row,RECOVERY_TARGET);
+        assertFalse(new ObjectMapper().readTree(frozen).path("html").asText().isBlank());
+        row.setAmountRemainingMinor(1L);props.setEmailFrom("changed@example.test");
+        sender.send(frozen,"saved-key");sender.send(frozen,"saved-key");
+        assertEquals(java.util.List.of(frozen,frozen),bodies);
+        assertEquals(java.util.List.of("saved-key","saved-key"),keys);
+        verify(clerk,times(1)).getUserEmail("user");
     }
 
     @ParameterizedTest

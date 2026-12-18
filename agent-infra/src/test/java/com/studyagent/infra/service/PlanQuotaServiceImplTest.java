@@ -65,15 +65,15 @@ class PlanQuotaServiceImplTest {
         var service=org.mockito.Mockito.spy(new PlanQuotaServiceImpl(subscriptionPlanMapper,aiFeatureDefsMapper,userAiQuotaMapper,quotaLedgerMapper,userSubscriptionMapper));
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(plan("basic_monthly",3L,3L,2L));
         when(userAiQuotaMapper.selectOne(any(Wrapper.class))).thenReturn(
-                quota(11L,"task_create",0L,0L,0L),quota(12L,"ai_detection",0L,0L,0L),quota(13L,"humanizer",0L,0L,0L),quota(14L,"note_infographic",0L,0L,0L));
+                quota(11L,"task_create",0L,0L,0L),quota(12L,"ai_detection",0L,0L,0L),quota(13L,"humanizer",0L,0L,0L),quota(14L,"note_infographic",0L,0L,0L),quota(15L,"exam_prep_infographic",0L,0L,0L));
         when(userAiQuotaMapper.updateById(any(UserAiQuotaEntity.class))).thenReturn(1);
         var business=Instant.parse("2026-12-09T02:00:00Z");
         service.resetFromPaidInvoiceAt("user","sub","basic_monthly",business,business.plusSeconds(86400),"in",business);
         service.clearPlanQuotaAt("user","sub","basic_monthly","clear",business);
         verify(service,never()).resolveRefreshTime(any(String.class),any());
         var ledgers=ArgumentCaptor.forClass(QuotaLedgerEntity.class);
-        verify(quotaLedgerMapper,times(4)).insert(ledgers.capture());
-        assertEquals(java.util.Set.of("task_create","ai_detection","humanizer","note_infographic"),
+        verify(quotaLedgerMapper,times(5)).insert(ledgers.capture());
+        assertEquals(java.util.Set.of("task_create","ai_detection","humanizer","note_infographic","exam_prep_infographic"),
                 ledgers.getAllValues().stream().map(QuotaLedgerEntity::getFeatureCode).collect(java.util.stream.Collectors.toSet()));
         for(var ledger:ledgers.getAllValues())assertEquals(DateTimeFormats.fromInstant(business),ledger.getCreatedAt());
         org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,()->service.resetFromPaidInvoiceAt("user","sub","basic_monthly",business,business,"in",null));
@@ -234,11 +234,12 @@ class PlanQuotaServiceImplTest {
         UserAiQuotaEntity detection = quota(12L, "ai_detection", 1L, 1L, 0L);
         UserAiQuotaEntity humanizer = quota(13L, "humanizer", 1L, 0L, 0L);
         UserAiQuotaEntity noteInfographic = quota(14L, "note_infographic", 0L, 0L, 0L);
+        UserAiQuotaEntity examPrepInfographic = quota(15L, "exam_prep_infographic", 0L, 0L, 0L);
 
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(plan);
         when(quotaLedgerMapper.selectOne(any(Wrapper.class))).thenReturn(null);
         when(userAiQuotaMapper.selectOne(any(Wrapper.class)))
-                .thenReturn(assignment, detection, humanizer, noteInfographic);
+                .thenReturn(assignment, detection, humanizer, noteInfographic, examPrepInfographic);
         when(userAiQuotaMapper.updateById(any(UserAiQuotaEntity.class))).thenReturn(1);
         when(quotaLedgerMapper.insert(any(QuotaLedgerEntity.class))).thenReturn(1);
 
@@ -259,13 +260,13 @@ class PlanQuotaServiceImplTest {
                 "in_upgrade_1");
 
         ArgumentCaptor<UserAiQuotaEntity> quotaCaptor = ArgumentCaptor.forClass(UserAiQuotaEntity.class);
-        verify(userAiQuotaMapper, times(4)).updateById(quotaCaptor.capture());
+        verify(userAiQuotaMapper, times(5)).updateById(quotaCaptor.capture());
         List<UserAiQuotaEntity> updated = quotaCaptor.getAllValues();
         assertEquals(5L, updated.get(0).getPlanBalance());
         assertEquals(4L, updated.get(1).getPlanBalance());
         assertEquals(2L, updated.get(2).getPlanBalance());
         ArgumentCaptor<QuotaGrantAnalyticsEvent> analyticsCaptor = ArgumentCaptor.forClass(QuotaGrantAnalyticsEvent.class);
-        verify(quotaGrantAnalyticsPublisher, times(4)).publishAfterCommit(analyticsCaptor.capture());
+        verify(quotaGrantAnalyticsPublisher, times(5)).publishAfterCommit(analyticsCaptor.capture());
         assertTrue(analyticsCaptor.getAllValues().stream()
                 .allMatch(event -> "subscription_upgrade".equals(event.grantType())));
     }
@@ -277,11 +278,12 @@ class PlanQuotaServiceImplTest {
         UserAiQuotaEntity detection = quota(12L, "ai_detection", 1L, 1L, 0L);
         UserAiQuotaEntity humanizer = quota(13L, "humanizer", 1L, 0L, 0L);
         UserAiQuotaEntity noteInfographic = quota(14L, "note_infographic", 0L, 0L, 0L);
+        UserAiQuotaEntity examPrepInfographic = quota(15L, "exam_prep_infographic", 0L, 0L, 0L);
 
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(plan);
         when(quotaLedgerMapper.selectOne(any(Wrapper.class))).thenReturn(null);
         when(userAiQuotaMapper.selectOne(any(Wrapper.class)))
-                .thenReturn(assignment, detection, humanizer, noteInfographic);
+                .thenReturn(assignment, detection, humanizer, noteInfographic, examPrepInfographic);
         when(userAiQuotaMapper.updateById(any(UserAiQuotaEntity.class))).thenReturn(1);
         when(quotaLedgerMapper.insert(any(QuotaLedgerEntity.class))).thenReturn(1);
 
@@ -301,7 +303,7 @@ class PlanQuotaServiceImplTest {
                 "upgrade_ord_1");
 
         ArgumentCaptor<UserAiQuotaEntity> quotaCaptor = ArgumentCaptor.forClass(UserAiQuotaEntity.class);
-        verify(userAiQuotaMapper, times(4)).updateById(quotaCaptor.capture());
+        verify(userAiQuotaMapper, times(5)).updateById(quotaCaptor.capture());
         List<UserAiQuotaEntity> updated = quotaCaptor.getAllValues();
         assertEquals(5L, updated.get(0).getPlanBalance());
         assertEquals(4L, updated.get(1).getPlanBalance());
@@ -315,11 +317,12 @@ class PlanQuotaServiceImplTest {
         UserAiQuotaEntity detection = quota(12L, "ai_detection", 1L, 1L, 0L);
         UserAiQuotaEntity humanizer = quota(13L, "humanizer", 1L, 5L, 0L);
         UserAiQuotaEntity noteInfographic = quota(14L, "note_infographic", 0L, 0L, 0L);
+        UserAiQuotaEntity examPrepInfographic = quota(15L, "exam_prep_infographic", 0L, 0L, 0L);
 
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(plan);
         when(quotaLedgerMapper.selectOne(any(Wrapper.class))).thenReturn(null);
         when(userAiQuotaMapper.selectOne(any(Wrapper.class)))
-                .thenReturn(assignment, detection, humanizer, noteInfographic);
+                .thenReturn(assignment, detection, humanizer, noteInfographic, examPrepInfographic);
         when(userAiQuotaMapper.updateById(any(UserAiQuotaEntity.class))).thenReturn(1);
         when(quotaLedgerMapper.insert(any(QuotaLedgerEntity.class))).thenReturn(1);
 
@@ -344,7 +347,7 @@ class PlanQuotaServiceImplTest {
                 "in_1");
 
         ArgumentCaptor<QuotaLedgerEntity> ledgerCaptor = ArgumentCaptor.forClass(QuotaLedgerEntity.class);
-        verify(quotaLedgerMapper, times(4)).insert(ledgerCaptor.capture());
+        verify(quotaLedgerMapper, times(5)).insert(ledgerCaptor.capture());
         List<QuotaLedgerEntity> ledgers = ledgerCaptor.getAllValues();
         assertEquals(LocalDateTime.parse("2026-08-25T12:00:00"), ledgers.get(0).getCreatedAt());
         assertEquals(LocalDateTime.parse("2026-08-25T12:00:00"), ledgers.get(1).getCreatedAt());
@@ -881,8 +884,8 @@ class PlanQuotaServiceImplTest {
         when(userSubscriptionMapper.update(any(), any(Wrapper.class))).thenReturn(1);
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(plan);
         when(userAiQuotaMapper.selectList(any(Wrapper.class)))
-                .thenReturn(List.of(taskQuota, detectionQuota, humanizerQuota, quota(14L, "note_infographic", 1L, 0L, 0L)))
-                .thenReturn(List.of(taskQuota, detectionQuota, humanizerQuota, quota(14L, "note_infographic", 1L, 0L, 0L)));
+                .thenReturn(List.of(taskQuota, detectionQuota, humanizerQuota, quota(14L, "note_infographic", 1L, 0L, 0L), quota(15L, "exam_prep_infographic", 1L, 0L, 0L)))
+                .thenReturn(List.of(taskQuota, detectionQuota, humanizerQuota, quota(14L, "note_infographic", 1L, 0L, 0L), quota(15L, "exam_prep_infographic", 1L, 0L, 0L)));
         when(quotaLedgerMapper.selectOne(any(Wrapper.class))).thenReturn(null);
         when(userAiQuotaMapper.updateById(any(UserAiQuotaEntity.class))).thenReturn(1);
         when(quotaLedgerMapper.insert(any(QuotaLedgerEntity.class))).thenReturn(1);
@@ -900,8 +903,8 @@ class PlanQuotaServiceImplTest {
         verify(userSubscriptionMapper, times(1)).selectByUserForUpdate("user_1");
         verify(subscriptionPlanMapper, times(1)).selectOne(any(Wrapper.class));
         verify(userAiQuotaMapper, times(2)).selectList(any(Wrapper.class));
-        verify(userAiQuotaMapper, times(4)).updateById(any(UserAiQuotaEntity.class));
-        verify(quotaLedgerMapper, times(4)).insert(any(QuotaLedgerEntity.class));
+        verify(userAiQuotaMapper, times(5)).updateById(any(UserAiQuotaEntity.class));
+        verify(quotaLedgerMapper, times(5)).insert(any(QuotaLedgerEntity.class));
     }
 
     @Test
@@ -929,7 +932,10 @@ class PlanQuotaServiceImplTest {
         UserAiQuotaEntity noteQuota = quota(14L, "note_infographic", 1L, 5L, 0L);
         noteQuota.setPlanPeriodStart(LocalDateTime.parse("2026-06-15T00:00:00"));
         noteQuota.setPlanPeriodEnd(LocalDateTime.parse("2026-07-15T00:00:00"));
-        when(userAiQuotaMapper.selectList(any(Wrapper.class))).thenReturn(List.of(taskQuota, detectionQuota, humanizerQuota, noteQuota));
+        UserAiQuotaEntity examPrepQuota = quota(15L, "exam_prep_infographic", 1L, 5L, 0L);
+        examPrepQuota.setPlanPeriodStart(LocalDateTime.parse("2026-06-15T00:00:00"));
+        examPrepQuota.setPlanPeriodEnd(LocalDateTime.parse("2026-07-15T00:00:00"));
+        when(userAiQuotaMapper.selectList(any(Wrapper.class))).thenReturn(List.of(taskQuota, detectionQuota, humanizerQuota, noteQuota, examPrepQuota));
 
         PlanQuotaServiceImpl service = new PlanQuotaServiceImpl(
                 subscriptionPlanMapper,
@@ -964,7 +970,7 @@ class PlanQuotaServiceImplTest {
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(plan);
         when(userAiQuotaMapper.selectList(any(Wrapper.class))).thenReturn(List.of(), List.of());
         when(aiFeatureDefsMapper.selectOne(any(Wrapper.class)))
-                .thenReturn(featureDef("task_create", 1L), featureDef("ai_detection", 3000L), featureDef("humanizer", 1000L), featureDef("note_infographic", 0L));
+                .thenReturn(featureDef("task_create", 1L), featureDef("ai_detection", 3000L), featureDef("humanizer", 1000L), featureDef("note_infographic", 0L), featureDef("exam_prep_infographic", 0L));
         AtomicInteger quotaIds = new AtomicInteger(100);
         when(userAiQuotaMapper.insert(any(UserAiQuotaEntity.class))).thenAnswer(invocation -> {
             UserAiQuotaEntity quota = invocation.getArgument(0);
@@ -992,9 +998,9 @@ class PlanQuotaServiceImplTest {
         verify(userSubscriptionMapper).selectByUser("user_1");
         verify(userSubscriptionMapper).selectByUserForUpdate("user_1");
         verify(subscriptionPlanMapper).selectOne(any(Wrapper.class));
-        verify(userAiQuotaMapper, times(4)).insert(any(UserAiQuotaEntity.class));
-        verify(userAiQuotaMapper, times(4)).updateById(any(UserAiQuotaEntity.class));
-        verify(quotaLedgerMapper, times(4)).insert(any(QuotaLedgerEntity.class));
+        verify(userAiQuotaMapper, times(5)).insert(any(UserAiQuotaEntity.class));
+        verify(userAiQuotaMapper, times(5)).updateById(any(UserAiQuotaEntity.class));
+        verify(quotaLedgerMapper, times(5)).insert(any(QuotaLedgerEntity.class));
     }
 
     private SubscriptionPlanEntity plan(String code, long assignment, long detection, long humanizer) {
@@ -1004,6 +1010,7 @@ class PlanQuotaServiceImplTest {
         plan.setDetectionQuota(detection);
         plan.setHumanizerQuota(humanizer);
         plan.setNoteInfographicQuota(5L);
+        plan.setExamPrepInfographicQuota(5L);
         plan.setIsActive(true);
         return plan;
     }

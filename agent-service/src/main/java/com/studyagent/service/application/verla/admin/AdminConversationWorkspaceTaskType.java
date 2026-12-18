@@ -13,6 +13,8 @@ public enum AdminConversationWorkspaceTaskType {
     AI_DETECTION("ai-detection"),
     AI_HUMANIZER("humanizer"),
     SIMULATION("simulation"),
+    NOTE("note"),
+    EXAM_PREP("exam-prep"),
     UNKNOWN("unknown");
 
     private final String routeKey;
@@ -26,6 +28,11 @@ public enum AdminConversationWorkspaceTaskType {
     }
 
     public static AdminConversationWorkspaceTaskType fromConversation(VerlaConversation conversation) {
+        return fromConversation(conversation, false);
+    }
+
+    public static AdminConversationWorkspaceTaskType fromConversation(
+            VerlaConversation conversation, boolean isExamPrep) {
         if (conversation == null) {
             return UNKNOWN;
         }
@@ -39,6 +46,7 @@ public enum AdminConversationWorkspaceTaskType {
             case "AI_DETECTION" -> AI_DETECTION;
             case "AI_HUMANIZER" -> AI_HUMANIZER;
             case "SIMULATION" -> SIMULATION;
+            case "NOTE_MAKER" -> isExamPrep ? EXAM_PREP : NOTE;
             default -> UNKNOWN;
         };
     }

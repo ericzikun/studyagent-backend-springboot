@@ -35,6 +35,8 @@ public class SubscriptionPlanEntity extends BaseEntity {
     private Long humanizerQuota;
     @TableField("note_infographic_quota")
     private Long noteInfographicQuota;
+    @TableField("exam_prep_infographic_quota")
+    private Long examPrepInfographicQuota;
     @TableField("max_files")
     private Integer maxFiles;
     @TableField("max_followup_edits")

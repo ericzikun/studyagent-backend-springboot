@@ -9,6 +9,7 @@ import com.studyagent.api.dto.demo.note.NoteDraftRequest;
 import com.studyagent.api.dto.demo.note.NoteGenerateRequest;
 import com.studyagent.api.dto.demo.note.NoteGenerateResponseVO;
 import com.studyagent.api.dto.demo.note.NoteProposalCommitRequest;
+import com.studyagent.api.dto.demo.note.NoteQuizSubmitRequest;
 import com.studyagent.service.application.demo.DemoNoteService;
 import com.studyagent.service.application.demo.NoteAccessService;
 import com.studyagent.service.application.demo.note.NoteBlogTtsService;
@@ -23,6 +24,7 @@ import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -274,6 +276,22 @@ public class DemoNoteController {
     }
 
     /**
+     * 右侧编辑器保存复习大纲（手动/防抖自动保存共用）。
+     */
+    @PatchMapping("/conversations/{id}/study-guide")
+    public Result<NoteConversationVO> saveStudyGuide(
+            @RequestAttribute("clerkUserId") String clerkUserId,
+            @PathVariable Long id,
+            @RequestBody NoteDocumentPatchRequest req) {
+        if (req == null) {
+            throw new com.studyagent.common.exception.BusinessException(
+                    com.studyagent.common.api.ApiCode.PARAM_ERROR.getCode(), "request body is required");
+        }
+        NoteConversation conv = service.saveUserStudyGuide(clerkUserId, id, req.getContentMd());
+        return Result.success(NoteConversationVO.from(conv));
+    }
+
+    /**
      * 重命名笔记标题（面包屑当前项直接编辑）。
      * <p>demo 标题与主线 title 同步更新；不涉及正文/版本。
      */
@@ -336,8 +354,12 @@ public class DemoNoteController {
                 clerkUserId, service.resolveConversationId(clerkUserId, id));
         Object rawRequestId = body == null ? null : body.get("requestId");
         String requestId = rawRequestId == null ? null : String.valueOf(rawRequestId);
+        String infographicStyle = body == null || body.get("infographicStyle") == null
+                ? null : String.valueOf(body.get("infographicStyle"));
+        String query = body == null || body.get("query") == null
+                ? null : String.valueOf(body.get("query"));
         return Result.success(NoteGenerateResponseVO.from(
-                commandDispatcher.dispatchInfographicRetry(conv, requestId)));
+                commandDispatcher.dispatchInfographicRetry(conv, requestId, infographicStyle, query)));
     }
 
     /**
@@ -357,17 +379,28 @@ public class DemoNoteController {
         String requestId = body == null || body.get("requestId") == null
                 ? null : String.valueOf(body.get("requestId"));
         boolean force = body != null && Boolean.TRUE.equals(body.get("force"));
-        Map<String, Object> podcastOptions = null;
-        if (body != null && body.get("podcastOptions") instanceof Map<?, ?> rawOpts) {
-            podcastOptions = new java.util.LinkedHashMap<>();
-            for (Map.Entry<?, ?> entry : rawOpts.entrySet()) {
-                if (entry.getKey() != null && entry.getValue() != null) {
-                    podcastOptions.put(String.valueOf(entry.getKey()), entry.getValue());
-                }
+        String infographicStyle = body == null || body.get("infographicStyle") == null
+                ? null : String.valueOf(body.get("infographicStyle"));
+        String query = body == null || body.get("query") == null
+                ? null : String.valueOf(body.get("query"));
+        Map<String, Object> podcastOptions = toStringObjectMap(body == null ? null : body.get("podcastOptions"));
+        Map<String, Object> quizOptions = toStringObjectMap(body == null ? null : body.get("quizOptions"));
+        return Result.success(NoteGenerateResponseVO.from(
+                commandDispatcher.dispatchExtraGeneration(
+                        conv, feature, requestId, podcastOptions, quizOptions, infographicStyle, query, force)));
+    }
+
+    private static Map<String, Object> toStringObjectMap(Object raw) {
+        if (!(raw instanceof Map<?, ?> rawMap)) {
+            return null;
+        }
+        Map<String, Object> out = new java.util.LinkedHashMap<>();
+        for (Map.Entry<?, ?> entry : rawMap.entrySet()) {
+            if (entry.getKey() != null && entry.getValue() != null) {
+                out.put(String.valueOf(entry.getKey()), entry.getValue());
             }
         }
-        return Result.success(NoteGenerateResponseVO.from(
-                commandDispatcher.dispatchExtraGeneration(conv, feature, requestId, podcastOptions, force)));
+        return out.isEmpty() ? null : out;
     }
 
     /** 预览 YouTube 视频元信息（标题/作者/缩略图），供上传表单即时校验与展示。 */
@@ -380,8 +413,88 @@ public class DemoNoteController {
     }
 
     /**
+     * 提交模拟试卷作答并触发批改：客观题即时判分，含简答题时置 GRADING 并通过 MQ 主线异步批改。
+     */
+    @PostMapping("/conversations/{id}/quiz/submit")
+    public Result<NoteConversationVO> submitQuiz(
+            @RequestAttribute("clerkUserId") String clerkUserId,
+            @PathVariable String id,
+            @RequestBody(required = false) NoteQuizSubmitRequest req) {
+        Long resolvedId = service.resolveConversationId(clerkUserId, id);
+        DemoNoteService.QuizSubmissionResult submitted = service.submitQuizAttempt(
+                clerkUserId,
+                resolvedId,
+                req == null ? null : req.getAnswers(),
+                req == null ? null : req.getDurationSec());
+        if (submitted.needsAiGrading()) {
+            commandDispatcher.dispatchQuizGrading(submitted.conversation(), submitted.attemptId());
+        }
+        NoteConversation conv = submitted.conversation();
+        return Result.success(NoteConversationVO.from(
+                conv, service.listMessages(conv.getId()), service.parsePendingProposal(conv)));
+    }
+
+    /**
+     * 清空持久化的模拟试卷作答与批改记录（用于整卷重做）。
+     */
+    @DeleteMapping("/conversations/{id}/quiz/attempt")
+    public Result<NoteConversationVO> clearQuizAttempt(
+            @RequestAttribute("clerkUserId") String clerkUserId,
+            @PathVariable String id) {
+        Long resolvedId = service.resolveConversationId(clerkUserId, id);
+        NoteConversation conv = service.clearQuizAttempt(clerkUserId, resolvedId);
+        return Result.success(NoteConversationVO.from(
+                conv, service.listMessages(conv.getId()), service.parsePendingProposal(conv)));
+    }
+
+    /**
+     * 基于现有笔记与错题/用户追问继续生成并追加新的模拟题（走 MQ 主线）。
+     */
+    @PostMapping("/conversations/{id}/quiz/append")
+    public Result<NoteGenerateResponseVO> appendQuiz(
+            @RequestAttribute("clerkUserId") String clerkUserId,
+            @PathVariable String id,
+            @RequestBody(required = false) Map<String, Object> body) {
+        noteAccessService.assertCanUseNotes(clerkUserId);
+        NoteConversation conv = service.getOwned(
+                clerkUserId, service.resolveConversationId(clerkUserId, id));
+        String requestId = body == null || body.get("requestId") == null
+                ? null : String.valueOf(body.get("requestId"));
+        String query = body == null || body.get("query") == null
+                ? null : String.valueOf(body.get("query"));
+        Map<String, Object> quizOptions = null;
+        if (body != null && body.get("quizOptions") instanceof Map<?, ?> rawOpts) {
+            quizOptions = new java.util.LinkedHashMap<>();
+            for (Map.Entry<?, ?> entry : rawOpts.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    quizOptions.put(String.valueOf(entry.getKey()), entry.getValue());
+                }
+            }
+        }
+        java.util.List<Map<String, Object>> wrongQuestions = null;
+        if (body != null && body.get("wrongQuestions") instanceof java.util.List<?> rawWrong) {
+            wrongQuestions = new java.util.ArrayList<>();
+            for (Object item : rawWrong) {
+                if (item instanceof Map<?, ?> itemMap) {
+                    Map<String, Object> row = new java.util.LinkedHashMap<>();
+                    for (Map.Entry<?, ?> entry : itemMap.entrySet()) {
+                        if (entry.getKey() != null && entry.getValue() != null) {
+                            row.put(String.valueOf(entry.getKey()), entry.getValue());
+                        }
+                    }
+                    if (!row.isEmpty()) {
+                        wrongQuestions.add(row);
+                    }
+                }
+            }
+        }
+        return Result.success(NoteGenerateResponseVO.from(
+                commandDispatcher.dispatchQuizAppend(conv, quizOptions, query, wrongQuestions, requestId)));
+    }
+
+    /**
      * 派发一轮笔记回合。
-     * <p>首轮（带 {@code objectId}/{@code text}）：落素材 + 把 query 落成第 1 条用户消息 →
+     * <p>首轮（带 {@code objectId}/{@code text}/{@code youtubeUrl}）：落素材 + 把 query 落成第 1 条用户消息 →
      * 解析 → 归纳 → 写整篇笔记。<br>
      * 后续轮（只有 {@code message}）：落用户消息 + 带上编辑器基线（{@code documentContentMd} /
      * {@code documentBaseVersion}）与会话历史，agent 自行判断要不要改文档。
@@ -396,12 +509,19 @@ public class DemoNoteController {
                     com.studyagent.common.api.ApiCode.PARAM_ERROR.getCode(), "request body is required");
         }
         noteAccessService.assertCanUseNotes(clerkUserId);
-        boolean firstTurn = DemoNoteService.isFirstTurnInput(req.getSourceType(), req.getObjectId(), req.getText());
+        boolean firstTurn = DemoNoteService.isFirstTurnInput(
+                req.getSourceType(), req.getObjectId(), req.getText(), req.getYoutubeUrl());
 
+        boolean hasExtendedFirstTurnFields = req.getYoutubeUrl() != null || req.getExamReferences() != null;
         NoteTurnPreparation prepared = firstTurn
-                ? service.prepareFirstTurn(clerkUserId, id, req.getSourceType(), req.getObjectId(), req.getText(),
-                        req.getFilename(), req.getCourseName(), req.getLearningGoal(),
-                        req.getOutputLanguage(), req.getMessage(), req.getInfographicStyle(), req.getFeatures())
+                ? (hasExtendedFirstTurnFields
+                        ? service.prepareFirstTurn(clerkUserId, id, req.getSourceType(), req.getObjectId(), req.getText(),
+                                req.getFilename(), req.getCourseName(), req.getLearningGoal(),
+                                req.getOutputLanguage(), req.getMessage(), req.getInfographicStyle(), req.getFeatures(),
+                                req.getYoutubeUrl(), req.getExamReferences())
+                        : service.prepareFirstTurn(clerkUserId, id, req.getSourceType(), req.getObjectId(), req.getText(),
+                                req.getFilename(), req.getCourseName(), req.getLearningGoal(),
+                                req.getOutputLanguage(), req.getMessage(), req.getInfographicStyle(), req.getFeatures()))
                 : service.prepareFollowUpTurn(clerkUserId, id, req.getMessage());
 
         NoteTurnContext turn = NoteTurnContext.builder()
@@ -414,10 +534,15 @@ public class DemoNoteController {
                 .history(prepared.getHistory())
                 // 引用历史笔记：归属校验 + 双预算裁剪都在 service 里做，前端只传 id
                 .referencedNotes(service.resolveReferencedNotes(clerkUserId, id, req.getReferencedNoteIds()))
+                .referencedViews(service.resolveReferencedViews(
+                        prepared.getConversation(),
+                        req.getReferencedViews(),
+                        firstTurn ? null : req.getDocumentContentMd()))
                 .webSearch(Boolean.TRUE.equals(req.getWebSearch()))
                 .features(req.getFeatures())
                 .podcastOptions(req.getPodcastOptions())
                 .quizOptions(req.getQuizOptions())
+                .examReferences(firstTurn ? service.parseExamReferences(prepared.getConversation()) : null)
                 .build();
 
         return Result.success(NoteGenerateResponseVO.from(

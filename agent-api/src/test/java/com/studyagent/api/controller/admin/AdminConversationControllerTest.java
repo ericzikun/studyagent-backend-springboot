@@ -35,6 +35,8 @@ class AdminConversationControllerTest {
     private AdminOwnerProfileEnricher ownerProfileEnricher;
     private VerlaConversationDashboardStatusService dashboardStatusService;
     private com.studyagent.service.domain.verla.repo.VerlaArtifactRepository artifactRepository;
+    private com.studyagent.service.application.demo.DemoNoteService demoNoteService;
+    private com.studyagent.service.application.demo.note.NoteBlogTtsService blogTtsService;
     private AdminConversationController controller;
 
     @BeforeEach
@@ -44,6 +46,8 @@ class AdminConversationControllerTest {
         ownerProfileEnricher = mock(AdminOwnerProfileEnricher.class);
         dashboardStatusService = mock(VerlaConversationDashboardStatusService.class);
         artifactRepository = mock(com.studyagent.service.domain.verla.repo.VerlaArtifactRepository.class);
+        demoNoteService = mock(com.studyagent.service.application.demo.DemoNoteService.class);
+        blogTtsService = mock(com.studyagent.service.application.demo.note.NoteBlogTtsService.class);
         controller = new AdminConversationController(
                 adminAccessService,
                 browseService,
@@ -57,7 +61,9 @@ class AdminConversationControllerTest {
                 mock(com.studyagent.service.application.verla.AssignmentRuntimeSnapshotService.class),
                 mock(com.studyagent.service.application.verla.AiWritingRuntimeSnapshotService.class),
                 mock(com.studyagent.service.application.verla.VerlaCodeProjectService.class),
-                mock(com.studyagent.service.domain.file.OssStorageService.class));
+                mock(com.studyagent.service.domain.file.OssStorageService.class),
+                demoNoteService,
+                blogTtsService);
     }
 
     @Test
@@ -166,6 +172,58 @@ class AdminConversationControllerTest {
         assertThat(result.getData().isReadOnly()).isTrue();
         assertThat(result.getData().getOwnerDisplayName()).isEqualTo("Bob");
         assertThat(result.getData().getRemainingQuota()).isEqualTo(3L);
+    }
+
+    @Test
+    void get_shouldDistinguishNoteAndExamPrepWorkspaceTaskType() {
+        VerlaConversation conversation = baseConversation("NOTE_MAKER");
+        when(browseService.requireReadable(101L)).thenReturn(conversation);
+        when(dashboardStatusService.resolve(conversation)).thenReturn("completed");
+        when(ownerProfileEnricher.resolveProfiles(anyList())).thenReturn(Map.of());
+        when(ownerProfileEnricher.resolveFeatureCode(conversation)).thenReturn(FeatureCode.DEMO_NOTE_MAKER);
+        com.studyagent.service.domain.demo.note.NoteConversation examNote =
+                new com.studyagent.service.domain.demo.note.NoteConversation();
+        examNote.setId(55L);
+        examNote.setVerlaConversationId(101L);
+        examNote.setFeatures("mindmap,quiz,exam_prep");
+        when(demoNoteService.findByVerlaConversationId(101L)).thenReturn(examNote);
+
+        Result<AdminConversationRowVO> examResult = controller.get("admin_user", 101L);
+        assertThat(examResult.getData().getWorkspaceTaskType()).isEqualTo("exam-prep");
+
+        com.studyagent.service.domain.demo.note.NoteConversation plainNote =
+                new com.studyagent.service.domain.demo.note.NoteConversation();
+        plainNote.setId(56L);
+        plainNote.setVerlaConversationId(101L);
+        plainNote.setFeatures("mindmap,quiz");
+        plainNote.setNoteMd("# Notes");
+        when(demoNoteService.findByVerlaConversationId(101L)).thenReturn(plainNote);
+
+        Result<AdminConversationRowVO> noteResult = controller.get("admin_user", 101L);
+        assertThat(noteResult.getData().getWorkspaceTaskType()).isEqualTo("note");
+    }
+
+    @Test
+    void getNoteSnapshot_shouldReturnNoteConversationWithoutOwnershipCheck() {
+        VerlaConversation conversation = baseConversation("NOTE_MAKER");
+        when(browseService.requireReadable(101L)).thenReturn(conversation);
+        com.studyagent.service.domain.demo.note.NoteConversation noteConv =
+                new com.studyagent.service.domain.demo.note.NoteConversation();
+        noteConv.setId(88L);
+        noteConv.setVerlaConversationId(101L);
+        noteConv.setClerkUserId("user_owner");
+        noteConv.setTitle("Exam Prep");
+        noteConv.setNoteMd("# Study");
+        when(demoNoteService.findByVerlaConversationId(101L)).thenReturn(noteConv);
+        when(demoNoteService.listMessages(88L)).thenReturn(List.of());
+        when(demoNoteService.parsePendingProposal(noteConv)).thenReturn(null);
+
+        var result = controller.getNoteSnapshot("admin_user", 101L);
+
+        verify(adminAccessService).assertAdmin("admin_user");
+        assertThat(result.getData().getId()).isEqualTo(88L);
+        assertThat(result.getData().getTitle()).isEqualTo("Exam Prep");
+        assertThat(result.getData().getNoteMd()).isEqualTo("# Study");
     }
 
     private static VerlaConversation assignmentConversation() {

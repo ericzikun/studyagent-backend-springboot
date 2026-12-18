@@ -3,6 +3,8 @@ package com.studyagent.api.controller.admin;
 import com.studyagent.api.common.Result;
 import com.studyagent.api.dto.admin.response.AdminConversationPageVO;
 import com.studyagent.api.dto.admin.response.AdminConversationRowVO;
+import com.studyagent.api.dto.demo.note.NoteBlogTtsVO;
+import com.studyagent.api.dto.demo.note.NoteConversationVO;
 import com.studyagent.api.dto.verla.response.AssignmentRuntimeSnapshotVO;
 import com.studyagent.api.dto.verla.response.AiWritingRuntimeSnapshotVO;
 import com.studyagent.api.dto.verla.response.FileChatPanelResponseVO;
@@ -16,6 +18,8 @@ import com.studyagent.common.api.ApiCode;
 import com.studyagent.common.exception.BusinessException;
 import com.studyagent.common.verla.enums.VerlaConversationListSegment;
 import com.studyagent.common.verla.id.VerlaPublicIdType;
+import com.studyagent.service.application.demo.DemoNoteService;
+import com.studyagent.service.application.demo.note.NoteBlogTtsService;
 import com.studyagent.service.application.verla.AiWritingRuntimeSnapshotService;
 import com.studyagent.service.application.verla.AssignmentRuntimeSnapshotService;
 import com.studyagent.service.application.verla.VerlaAttachmentService;
@@ -24,11 +28,13 @@ import com.studyagent.service.application.verla.VerlaConversationDashboardStatus
 import com.studyagent.service.application.verla.VerlaConversationService;
 import com.studyagent.service.application.verla.VerlaFileChatService;
 import com.studyagent.service.application.verla.admin.AdminConversationBrowseService;
+import com.studyagent.service.application.verla.admin.AdminConversationWorkspaceTaskType;
 import com.studyagent.service.application.verla.admin.AdminOwnerProfile;
 import com.studyagent.service.application.verla.admin.VerlaAdminAccessService;
 import com.studyagent.service.application.verla.dto.VerlaConversationListSlice;
 import com.studyagent.infra.service.admin.AdminOwnerProfileEnricher;
 import com.studyagent.common.quota.FeatureCode;
+import com.studyagent.service.domain.demo.note.NoteConversation;
 import com.studyagent.service.domain.file.OssStorageService;
 import com.studyagent.service.domain.verla.VerlaArtifact;
 import com.studyagent.service.domain.verla.VerlaConversation;
@@ -46,6 +52,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -89,6 +96,8 @@ public class AdminConversationController {
     private final AiWritingRuntimeSnapshotService aiWritingRuntimeSnapshotService;
     private final VerlaCodeProjectService codeProjectService;
     private final OssStorageService ossStorageService;
+    private final DemoNoteService demoNoteService;
+    private final NoteBlogTtsService blogTtsService;
 
     @GetMapping("/access")
     public Result<Boolean> checkAccess(@RequestAttribute("clerkUserId") String clerkUserId) {
@@ -144,8 +153,9 @@ public class AdminConversationController {
         boolean unlimited = profile != null && (profile.isQuotaVip() || profile.isAdmin());
         Long remaining = ownerProfileEnricher.resolveRemainingQuota(
                 conversation.getUserId(), featureCode, unlimited);
+        AdminConversationWorkspaceTaskType taskType = resolveWorkspaceTaskType(conversation);
         return Result.success(AdminConversationRowVO.from(
-                conversation, dashboardStatus, profile, remaining, unlimited, featureCode));
+                conversation, dashboardStatus, profile, remaining, unlimited, featureCode, taskType));
     }
 
     @GetMapping("/{cid}/messages")
@@ -225,6 +235,60 @@ public class AdminConversationController {
                 .filter(VerlaArtifactVO::isListVisible)
                 .map(VerlaArtifactVO::from)
                 .collect(Collectors.toList()));
+    }
+
+    /** Admin read-only snapshot for AI Note / Exam Prep conversations. */
+    @GetMapping("/{cid}/note-snapshot")
+    public Result<NoteConversationVO> getNoteSnapshot(
+            @RequestAttribute("clerkUserId") String clerkUserId,
+            @VerlaPublicId(VerlaPublicIdType.CONVERSATION) @PathVariable Long cid) {
+        adminAccessService.assertAdmin(clerkUserId);
+        browseService.requireReadable(cid);
+        NoteConversation conv = demoNoteService.findByVerlaConversationId(cid);
+        if (conv == null) {
+            throw new BusinessException(ApiCode.TASK_NOT_FOUND.getCode(),
+                    "note conversation not found");
+        }
+        return Result.success(NoteConversationVO.from(
+                conv, demoNoteService.listMessages(conv.getId()), demoNoteService.parsePendingProposal(conv)));
+    }
+
+    /** Admin read-only podcast TTS synthesis / cache lookup for AI Note / Exam Prep. */
+    @PostMapping("/{cid}/note-blog-tts")
+    public Result<NoteBlogTtsVO> getNoteBlogTts(
+            @RequestAttribute("clerkUserId") String clerkUserId,
+            @VerlaPublicId(VerlaPublicIdType.CONVERSATION) @PathVariable Long cid) {
+        adminAccessService.assertAdmin(clerkUserId);
+        browseService.requireReadable(cid);
+        NoteConversation conv = demoNoteService.findByVerlaConversationId(cid);
+        if (conv == null) {
+            throw new BusinessException(ApiCode.TASK_NOT_FOUND.getCode(),
+                    "note conversation not found");
+        }
+        String blogMd = conv.getBlogMd();
+        if (blogMd == null || blogMd.isBlank()) {
+            throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "博客尚未生成");
+        }
+        try {
+            NoteBlogTtsService.Payload payload = blogTtsService.synthesize(
+                    conv.getId(), blogMd, conv.getClerkUserId());
+            return Result.success(NoteBlogTtsVO.builder()
+                    .segments(payload.segments().stream()
+                            .map(segment -> NoteBlogTtsVO.Segment.builder()
+                                    .index(segment.index())
+                                    .paragraphIndex(segment.paragraphIndex())
+                                    .text(segment.text())
+                                    .url(segment.url())
+                                    .durationMs(segment.durationMs())
+                                    .build())
+                            .toList())
+                    .totalDurationMs(payload.totalDurationMs())
+                    .voice(payload.voice())
+                    .fullUrl(payload.fullUrl())
+                    .build());
+        } catch (NoteBlogTtsService.TtsUnavailable e) {
+            throw new BusinessException(ApiCode.INTERNAL_ERROR.getCode(), e.getMessage());
+        }
     }
 
     /** Admin read-only preview of a generated simulation lab (sandboxed iframe on the frontend). */
@@ -364,15 +428,41 @@ public class AdminConversationController {
         List<VerlaConversation> conversations = slice.records();
         List<AdminConversationRowVO> rows = page.getRecords();
         for (int i = 0; i < rows.size() && i < conversations.size(); i++) {
-            Long conversationId = conversations.get(i).getId();
+            VerlaConversation conversation = conversations.get(i);
+            Long conversationId = conversation.getId();
             if (conversationId == null) {
                 continue;
             }
             AdminConversationRowVO row = rows.get(i);
+            if ("NOTE_MAKER".equalsIgnoreCase(conversation.getPrimaryIntent())) {
+                row.setWorkspaceTaskType(resolveWorkspaceTaskType(conversation).getRouteKey());
+            }
             row.setUserQuery(userQueries.get(conversationId));
             row.setUploadedFileUrls(uploadUrls.get(conversationId));
         }
         return page;
+    }
+
+    private AdminConversationWorkspaceTaskType resolveWorkspaceTaskType(VerlaConversation conversation) {
+        if (conversation == null || !"NOTE_MAKER".equalsIgnoreCase(conversation.getPrimaryIntent())) {
+            return AdminConversationWorkspaceTaskType.fromConversation(conversation);
+        }
+        NoteConversation noteConv = conversation.getId() == null
+                ? null
+                : demoNoteService.findByVerlaConversationId(conversation.getId());
+        return AdminConversationWorkspaceTaskType.fromConversation(conversation, isExamPrepNote(noteConv));
+    }
+
+    private static boolean isExamPrepNote(NoteConversation noteConv) {
+        if (noteConv == null) {
+            return false;
+        }
+        if (noteConv.getFeatures() != null
+                && noteConv.getFeatures().toLowerCase(Locale.ROOT).contains("exam_prep")) {
+            return true;
+        }
+        return (noteConv.getNoteMd() == null || noteConv.getNoteMd().isBlank())
+                && noteConv.getQuizJson() != null && !noteConv.getQuizJson().isBlank();
     }
 
     private void writeArchive(VerlaCodeProjectService.CodeProject project, OutputStream outputStream)

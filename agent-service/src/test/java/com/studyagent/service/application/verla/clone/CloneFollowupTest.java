@@ -15,7 +15,9 @@ class CloneFollowupTest {
         when(llm.streamChat(eq(provider),any(),any())).thenAnswer(invocation -> {
             List<Map<String,String>> messages = invocation.getArgument(1);
             assertThat(messages.get(0).get("content")).doesNotContain("8-10").contains("首句直接回答");
-            assertThat(messages.get(1).get("content")).contains("针对所指元素","eq1");
+            assertThat(messages.get(0).get("content")).contains("针对所指元素");
+            assertThat(messages.get(1).get("content")).contains("eq1");
+            assertThat(messages.get(messages.size()-1)).isEqualTo(Map.of("role","user","content","为什么"));
             Consumer<String> stream = invocation.getArgument(2);
             stream.accept("""
                     {"commandName":"speak","text":"因为系数是二"}
@@ -28,5 +30,44 @@ class CloneFollowupTest {
         var result = agent.run(input, e -> {});
         assertThat(result.commands()).hasSize(2);
         assertThat(result.commands().get(1)).containsEntry("anchor","系数");
+    }
+
+    @Test void latestQuestionStaysLastEvenWithAnOldQuestionAndASelectedFormula() throws Exception {
+        var llm = mock(CloneLlmClient.class);
+        var provider = new CloneLlmClient.Provider("test", "", "", "");
+        when(llm.providers()).thenReturn(List.of(provider));
+        String typed = "不要继续原题，改讲一下什么是光合作用";
+        when(llm.streamChat(eq(provider),any(),any())).thenAnswer(invocation -> {
+            List<Map<String,String>> messages = invocation.getArgument(1);
+            assertThat(messages.get(1).get("content")).contains("方程","eq2","等于几").doesNotContain(typed);
+            assertThat(messages.get(messages.size()-1)).isEqualTo(Map.of("role","user","content",typed));
+            Consumer<String> stream = invocation.getArgument(2);
+            stream.accept("""
+                    {"commandName":"speak","text":"光合作用是植物利用光能制造有机物的过程。"}
+                    """);
+            return provider;
+        });
+        var agent = new VideoTutorCloneAgentService(new VideoTutorCloneProperties(),llm,mock(CloneAssetStore.class));
+        var input = new VideoTutorCloneAgentService.TurnInput(1L,"方程",typed,"zh","guided",
+                "老师：十减四等于几？ 选中 eq2","CONTINUE");
+        assertThat(agent.run(input, e -> {}).assistantText()).startsWith("光合作用");
+    }
+
+    @Test void invalidModelOutputNeverStartsUnrelatedDemoLesson() throws Exception {
+        var llm = mock(CloneLlmClient.class);
+        var provider = new CloneLlmClient.Provider("test", "", "", "");
+        when(llm.providers()).thenReturn(List.of(provider));
+        when(llm.streamChat(eq(provider),any(),any())).thenAnswer(invocation -> {
+            Consumer<String> stream = invocation.getArgument(2);
+            stream.accept("invalid output");
+            return provider;
+        });
+        var agent = new VideoTutorCloneAgentService(new VideoTutorCloneProperties(),llm,mock(CloneAssetStore.class));
+        var lines = new java.util.ArrayList<Map<String,Object>>();
+        var input = new VideoTutorCloneAgentService.TurnInput(1L,"方程","新问题","zh","guided","","FOLLOW_UP");
+        var result = agent.run(input, lines::add);
+        assertThat(result.commands()).isEmpty();
+        assertThat(result.assistantText()).isEmpty();
+        assertThat(lines).anyMatch(line -> "error".equals(line.get("_meta")));
     }
 }

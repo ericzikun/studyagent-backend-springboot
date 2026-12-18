@@ -66,6 +66,14 @@ class VerlaVideoTutorHttpBindingTest {
         ttsService = mock(VideoTutorTtsService.class);
         cloneAgent = mock(VideoTutorCloneAgentService.class);
         cloneStore = mock(CloneLessonStore.class);
+        Mockito.lenient().when(cloneStore.update(any(), any())).thenAnswer(invocation -> {
+            Long id = invocation.getArgument(0);
+            java.util.function.UnaryOperator<CloneLessonStore.State> op = invocation.getArgument(1);
+            var before = cloneStore.read(id);
+            var next = op.apply(before);
+            if (before != next) cloneStore.save(id, next);
+            return before;
+        });
         mockMvc = MockMvcBuilders.standaloneSetup(new VerlaVideoTutorController(
                         turnOrchestrator, conversationService, snapshotService, messageRepository, ttsService,
                         cloneAgent, cloneStore))
@@ -405,5 +413,73 @@ class VerlaVideoTutorHttpBindingTest {
             this.lastCancelledSessionId = sessionId;
             return result;
         }
+    }
+
+    @Test
+    void cloneInterrupt_bindsNumericCharacterOffsetsAndChecksOwnership() throws Exception {
+        when(conversationService.getOwned("user_1", 24L)).thenReturn(mock(VerlaConversation.class));
+        when(cloneStore.read(24L)).thenReturn(new CloneLessonStore.State(
+                List.of(Map.of("turnId","turn-1234","role","user","text","hi")),
+                List.of(Map.of("turnId","turn-1234","seq",0,"commandName","speak","text","hello"))));
+        mockMvc.perform(post("/v1/verla/conversations/24/video-tutor/clone/interrupt")
+                .requestAttr("clerkUserId","user_1").contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {"turnId":"turn-1234","applied":[],"spoken":{"0":2}}
+                        """)).andExpect(status().isNoContent());
+        verify(conversationService).getOwned("user_1",24L);
+        verify(cloneStore).save(eq(24L),Mockito.argThat(s -> "he".equals(s.events().get(0).get("text"))));
+    }
+
+    @Test
+    void interruptStopsInflightWorkerAndAcceptsAnotherTurn() throws Exception {
+        when(conversationService.getOwned("user_1", 24L)).thenReturn(mock(VerlaConversation.class));
+        when(cloneAgent.isReady()).thenReturn(true);
+        var state = new java.util.concurrent.atomic.AtomicReference<>(CloneLessonStore.State.empty());
+        when(cloneStore.read(24L)).thenAnswer(invocation -> state.get());
+        Mockito.doAnswer(invocation -> {
+            state.set(invocation.getArgument(1));
+            return null;
+        }).when(cloneStore).save(eq(24L), any());
+        var started = new java.util.concurrent.CountDownLatch(1);
+        var stopped = new java.util.concurrent.CountDownLatch(1);
+        when(cloneAgent.run(any(),any())).thenAnswer(invocation -> {
+            var input = invocation.getArgument(0,VideoTutorCloneAgentService.TurnInput.class);
+            var emit = invocation.getArgument(1,VideoTutorCloneAgentService.CloneEmitter.class);
+            if ("START".equals(input.intent())) {
+                emit.emit(Map.of("commandName","speak","text","abcdef"));
+                started.countDown();
+                try {
+                    Thread.sleep(5000);
+                } catch (InterruptedException e) {
+                    stopped.countDown();
+                    throw new java.util.concurrent.CancellationException();
+                }
+            } else {
+                assertThat(input.intent()).isEqualTo("POINTING");
+                assertThat(input.transcript()).contains("abc","eq1").doesNotContain("abcdef");
+                emit.emit(Map.of("commandName","speak","text","next"));
+            }
+            return new VideoTutorCloneAgentService.TurnResult(List.of(),"next","stub");
+        });
+        var first = mockMvc.perform(post("/v1/verla/conversations/24/video-tutor/clone/turn")
+                .requestAttr("clerkUserId","user_1").contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {"turnId":"turn-first","message":"lesson"}
+                        """)).andReturn();
+        assertThat(started.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        mockMvc.perform(post("/v1/verla/conversations/24/video-tutor/clone/interrupt")
+                .requestAttr("clerkUserId","user_1").contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {"turnId":"turn-first","applied":[],"spoken":{"0":3}}
+                        """)).andExpect(status().isNoContent());
+        assertThat(stopped.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        var second = mockMvc.perform(post("/v1/verla/conversations/24/video-tutor/clone/turn")
+                .requestAttr("clerkUserId","user_1").contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {"turnId":"turn-next","message":"why","intent":"POINTING","boardContext":"eq1"}
+                        """)).andExpect(status().isOk()).andReturn();
+        first.getAsyncResult(3000);
+        second.getAsyncResult(3000);
+        assertThat(state.get().events()).extracting(e -> e.get("text")).containsExactly("abc","next");
     }
 }

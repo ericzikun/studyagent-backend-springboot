@@ -47,8 +47,6 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Video Tutor：交互式白板教学（左栏对话 + 右栏白板）。
@@ -73,7 +71,7 @@ public class VerlaVideoTutorController {
     private final VideoTutorTtsService ttsService;
     private final VideoTutorCloneAgentService cloneAgent;
     private final CloneLessonStore cloneStore;
-    private final Set<Long> cloneRunning = ConcurrentHashMap.newKeySet();
+    private final CloneRuns runs = new CloneRuns();
     private static final Gson GSON = new Gson();
 
     /**
@@ -221,35 +219,76 @@ public class VerlaVideoTutorController {
             log.warn("[video-tutor/clone] agent not ready cid={}", cid);
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).build();
         }
-        if (!cloneRunning.add(cid)) {
-            return ResponseEntity.status(HttpStatus.CONFLICT).build();
-        }
-        try {
-            return prepareCloneTurn(cid, conversation, req);
-        } catch (RuntimeException e) {
-            // 快照读写失败时流尚未启动，不能依赖流的 finally 释放本轮占用。
-            cloneRunning.remove(cid);
-            throw e;
+        String id = req.getTurnId();
+        if (id != null && !id.matches("[A-Za-z0-9_-]{8,80}")) return ResponseEntity.badRequest().build();
+        synchronized (runs.lock(cid)) {
+            var run = runs.begin(cid, id);
+            if (run == null) return ResponseEntity.status(HttpStatus.CONFLICT).build();
+            try {
+                return prepareCloneTurn(cid, conversation, req, run);
+            } catch (RuntimeException e) {
+                runs.end(cid, run);
+                throw e;
+            }
         }
     }
 
+    @PostMapping("/{cid}/video-tutor/clone/interrupt")
+    public ResponseEntity<Void> interrupt(
+            @RequestAttribute("clerkUserId") String clerkUserId,
+            @VerlaPublicId(VerlaPublicIdType.CONVERSATION) @PathVariable Long cid,
+            @RequestBody ClonePlayback.Checkpoint point) {
+        ensureLogin(clerkUserId);
+        conversationService.getOwned(clerkUserId, cid);
+        if (!point.valid()) return ResponseEntity.badRequest().build();
+        synchronized (runs.lock(cid)) {
+            var active = runs.get(cid);
+            if (active != null && !point.turnId().equals(active.id)) return ResponseEntity.noContent().build();
+            var pending = active == null ? List.<Map<String,Object>>of() : active.stop();
+            if (active != null) runs.end(cid, active);
+            cloneStore.update(cid, state -> {
+                if (!ClonePlayback.latest(state, point.turnId())) return state;
+                return ClonePlayback.cut(state.append(List.of(), pending), point);
+            });
+        }
+        return ResponseEntity.noContent().build();
+    }
+
     private ResponseEntity<StreamingResponseBody> prepareCloneTurn(
-            Long cid, VerlaConversation conversation, VideoTutorCloneTurnRequest req) {
+            Long cid, VerlaConversation conversation, VideoTutorCloneTurnRequest req, CloneRuns.Run run) {
         String message = req.getMessage() == null ? "" : req.getMessage().trim();
         if (message.length() > 2000) {
             message = message.substring(0, 2000);
         }
-        CloneLessonStore.State before = cloneStore.read(cid);
+        CloneLessonStore.State before;
         List<Map<String, Object>> userMessages = new ArrayList<>();
-        if (!message.isEmpty()) {
+        if (!message.isEmpty() || run.id != null) {
             Map<String, Object> user = new LinkedHashMap<>();
             user.put("role", "user");
+            if (run.id != null) user.put("turnId", run.id);
             user.put("text", message);
             user.put("at", Instant.now().toString());
             userMessages.add(user);
-            cloneStore.save(cid, before.append(userMessages, List.of()));
         }
-        String transcript = transcript(before, message);
+        if (run.id == null) {
+            before = cloneStore.read(cid);
+            if (!userMessages.isEmpty()) cloneStore.save(cid, before.append(userMessages, List.of()));
+        } else {
+            before = cloneStore.update(cid, state -> {
+                if (state.messages().stream().anyMatch(m -> run.id.equals(m.get("turnId")))) return state;
+                return state.append(userMessages, List.of());
+            });
+            if (before.messages().stream().anyMatch(m -> run.id.equals(m.get("turnId")))) {
+                runs.end(cid, run);
+                return ResponseEntity.status(HttpStatus.CONFLICT).build();
+            }
+        }
+        String transcript = ClonePlayback.context(before, req.getBoardContext());
+        String intent = before.events().isEmpty() && before.messages().isEmpty() ? "START"
+                : switch (String.valueOf(req.getIntent())) {
+                    case "CONTINUE", "CORRECTION", "CHECK_ANSWER", "POINTING" -> req.getIntent();
+                    default -> "FOLLOW_UP";
+                };
         VideoTutorCloneAgentService.TurnInput input = new VideoTutorCloneAgentService.TurnInput(
                 cid,
                 conversation.getTitle() == null || conversation.getTitle().isBlank()
@@ -257,17 +296,18 @@ public class VerlaVideoTutorController {
                 message,
                 req.getLanguage() == null || req.getLanguage().isBlank() ? "zh-CN" : req.getLanguage(),
                 req.getTeachingStyle(),
-                transcript
+                transcript, intent
         );
         StreamingResponseBody body = out -> {
             BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(out, StandardCharsets.UTF_8));
             Object lock = new Object();
             try {
+                run.start();
                 ttsService.warmUp();
                 VideoTutorCloneAgentService.TurnResult result = cloneAgent.run(input, line -> {
                     try {
                         synchronized (lock) {
-                            writer.write(GSON.toJson(line));
+                            writer.write(GSON.toJson(run.record(line)));
                             writer.newLine();
                             writer.flush();
                         }
@@ -279,12 +319,28 @@ public class VerlaVideoTutorController {
                 if (!result.assistantText().isBlank()) {
                     Map<String, Object> assistant = new LinkedHashMap<>();
                     assistant.put("role", "assistant");
+                    if (run.id != null) assistant.put("turnId", run.id);
                     assistant.put("text", result.assistantText());
                     assistant.put("at", Instant.now().toString());
                     messages.add(assistant);
                 }
-                cloneStore.save(cid, before.append(messages, result.commands()));
+                synchronized (runs.lock(cid)) {
+                    if (runs.get(cid) == run) {
+                        if (run.id == null) {
+                            cloneStore.save(cid, before.append(messages, result.commands()));
+                        } else {
+                            cloneStore.update(cid, state -> {
+                                if (!ClonePlayback.latest(state, run.id)) return state;
+                                var last = state.messages().get(state.messages().size()-1);
+                                if (Boolean.TRUE.equals(last.get("interrupted"))) return state;
+                                return before.append(messages, run.snapshot());
+                            });
+                        }
+                        runs.end(cid, run);
+                    }
+                }
             } catch (Exception e) {
+                if (e instanceof java.util.concurrent.CancellationException || Thread.currentThread().isInterrupted()) return;
                 log.warn("[video-tutor/clone] turn aborted cid={}: {}", cid, e.getMessage());
                 try {
                     synchronized (lock) {
@@ -297,7 +353,8 @@ public class VerlaVideoTutorController {
                     // 客户端已断开
                 }
             } finally {
-                cloneRunning.remove(cid);
+                run.finish();
+                synchronized (runs.lock(cid)) { runs.end(cid, run); }
                 try {
                     writer.flush();
                 } catch (Exception ignored) {
@@ -310,54 +367,6 @@ public class VerlaVideoTutorController {
                 .header("Cache-Control", "no-store, no-transform")
                 .header("X-Accel-Buffering", "no")
                 .body(body);
-    }
-
-    private static String transcript(CloneLessonStore.State state, String currentMessage) {
-        List<String> lines = new ArrayList<>();
-        List<Map<String, Object>> events = state.events();
-        int start = Math.max(0, events.size() - 50);
-        for (int i = start; i < events.size(); i += 1) {
-            Map<String, Object> event = events.get(i);
-            Object nameValue = event.get("commandName");
-            if (!(nameValue instanceof String name)) {
-                continue;
-            }
-            switch (name) {
-                case "speak" -> lines.add("老师：" + string(event.get("text")));
-                case "write_text" -> lines.add("[板书] " + plain(string(event.get("text"))).substring(
-                        0, Math.min(80, plain(string(event.get("text"))).length())));
-                case "write_latex" -> {
-                    String latex = string(event.get("latex"));
-                    lines.add("[公式] " + (latex.isBlank() ? string(event.get("text")) : latex));
-                }
-                case "draw" -> lines.add("[画图] " + string(event.get("kind")) + ": "
-                        + string(event.get("prompt")).substring(0,
-                        Math.min(80, string(event.get("prompt")).length())));
-                default -> {
-                    // 其他命令不进口述转录
-                }
-            }
-        }
-        for (Map<String, Object> message : state.messages()) {
-            if ("user".equals(string(message.get("role")))) {
-                lines.add("学生：" + string(message.get("text")));
-            }
-        }
-        if (!currentMessage.isBlank()) {
-            lines.add("学生：" + currentMessage);
-        }
-        if (lines.size() > 36) {
-            lines = lines.subList(lines.size() - 36, lines.size());
-        }
-        return String.join("\n", lines);
-    }
-
-    private static String string(Object value) {
-        return value == null ? "" : String.valueOf(value);
-    }
-
-    private static String plain(String html) {
-        return html == null ? "" : html.replaceAll("<[^>]+>", " ").replaceAll("\\s+", " ").trim();
     }
 
     private static void ensureLogin(String clerkUserId) {

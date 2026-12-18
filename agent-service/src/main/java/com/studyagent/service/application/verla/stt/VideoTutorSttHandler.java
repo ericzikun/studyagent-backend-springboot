@@ -325,7 +325,7 @@ public class VideoTutorSttHandler extends AbstractWebSocketHandler {
             parameters.add("language_hints", new com.google.gson.Gson().toJsonTree(hints));
             parameters.addProperty("punctuation_prediction_enabled", true);
             parameters.addProperty("inverse_text_normalization_enabled", true);
-            parameters.addProperty("max_sentence_silence", 600);
+            parameters.addProperty("max_sentence_silence", Math.max(200, Math.min(2000, props.getSentenceSilenceMs())));
             JsonObject payload = new JsonObject();
             payload.addProperty("task_group", "audio");
             payload.addProperty("task", "asr");

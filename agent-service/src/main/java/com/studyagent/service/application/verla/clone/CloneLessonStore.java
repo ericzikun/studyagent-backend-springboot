@@ -4,6 +4,9 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studyagent.service.domain.verla.VerlaArtifact;
 import com.studyagent.service.domain.verla.repo.VerlaArtifactRepository;
+import com.studyagent.service.domain.verla.repo.VerlaConversationRepository;
+import java.util.function.UnaryOperator;
+import org.springframework.transaction.annotation.Transactional;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -28,6 +31,17 @@ public class CloneLessonStore {
 
     private final VerlaArtifactRepository artifactRepository;
     private final ObjectMapper objectMapper;
+    private final VerlaConversationRepository conversations;
+
+    /** Serialize short read/modify/write sections across instances. Never run generation inside this transaction. */
+    @Transactional
+    public State update(Long conversationId, UnaryOperator<State> change) {
+        conversations.findByIdForUpdate(conversationId);
+        State before = read(conversationId);
+        State after = change.apply(before);
+        if (after != before) save(conversationId, after);
+        return before;
+    }
 
     public static String uid(Long conversationId) {
         return "clone_lesson_" + conversationId;
@@ -70,8 +84,7 @@ public class CloneLessonStore {
             artifact.setBodyOrRef(json);
             artifact.setSizeBytes((long) json.getBytes(java.nio.charset.StandardCharsets.UTF_8).length);
         } catch (Exception e) {
-            log.warn("[video-tutor/clone] lesson serialize failed cid={}: {}", conversationId, e.getMessage());
-            return;
+            throw new IllegalStateException("Could not serialize lesson", e);
         }
         artifactRepository.upsertByUid(artifact);
     }

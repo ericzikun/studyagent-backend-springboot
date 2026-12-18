@@ -92,6 +92,7 @@ public class CloneLlmClient {
                 new InputStreamReader(response.body(), StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
+                if (Thread.currentThread().isInterrupted()) throw new java.util.concurrent.CancellationException();
                 if (line.isEmpty() || line.startsWith(":")) {
                     continue;
                 }
@@ -116,6 +117,8 @@ public class CloneLlmClient {
                             onDelta.accept(text);
                         }
                     }
+                } catch (java.io.UncheckedIOException | java.util.concurrent.CancellationException e) {
+                    throw e;
                 } catch (Exception e) {
                     log.debug("[video-tutor/clone] bad sse chunk: {}", e.getMessage());
                 }

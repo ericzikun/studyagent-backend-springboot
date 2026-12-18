@@ -11,4 +11,7 @@ public class VideoTutorCloneTurnRequest {
     private String language;
 
     private String teachingStyle;
+    private String turnId;
+    private String boardContext;
+    private String intent;
 }

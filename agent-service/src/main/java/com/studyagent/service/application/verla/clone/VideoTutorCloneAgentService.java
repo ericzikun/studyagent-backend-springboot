@@ -48,7 +48,7 @@ public class VideoTutorCloneAgentService {
         return thread;
     });
 
-    private static final String SYSTEM_PROMPT = """
+    private static final String COMMANDS = """
             你是 ahaboard 风格的语音白板家教：一边讲，一边把关键内容写到白板上。
 
             你只能输出 JSON Lines：每行一个 JSON 对象。不要 markdown、不要代码块、不要任何解释文字。
@@ -62,6 +62,11 @@ public class VideoTutorCloneAgentService {
             6. {"commandName":"highlight","orderIndex":5,"targetElementId":"key1","textToMatch":"马格努斯效应","color":"yellow"}
             7. {"commandName":"circle_annotate","orderIndex":6,"targetElementId":"formula","textToMatch":"F = ma","color":"blue"}
 
+            首条 speak 直接回应问题，优先一句简短完整的结论，立即换行。不要寒暄。
+            板书可带 anchor 字段，填写前一句 speak 内真实出现的短语，在说到该短语时呈现。
+            """;
+
+    private static final String OPENING = COMMANDS + """
             硬性规则：
             - 本轮输出 8-10 条命令：至少 3 条 speak；必须写 1 个 h1 标题 + 1 个「今日路线」块 + 2-4 个要点/公式块；按需 1 张示意图或函数图；至少 2 次 highlight / circle_annotate。板书要把画面填满，但不能互相压住。
             - 先说话，再板书；speak 是自然口语，不要念符号，不要书面语。
@@ -104,6 +109,15 @@ public class VideoTutorCloneAgentService {
 
     public TurnResult run(TurnInput input, CloneEmitter emitter) {
         Turn turn = new Turn(input, emitter);
+        try {
+            return generate(turn);
+        } finally {
+            turn.stopped = true;
+            for (Future<?> future : turn.diagramTasks) future.cancel(true);
+        }
+    }
+
+    private TurnResult generate(Turn turn) {
         List<CloneLlmClient.Provider> providers = llm.providers();
         if (providers.isEmpty()) {
             demo(turn);
@@ -123,6 +137,8 @@ public class VideoTutorCloneAgentService {
                 }
                 break;
             } catch (Exception e) {
+                if (turn.stopped || Thread.currentThread().isInterrupted() || e instanceof java.util.concurrent.CancellationException)
+                    throw new java.util.concurrent.CancellationException();
                 lastError = e.getMessage();
                 log.warn("[video-tutor/clone] provider {} failed: {}", provider.name(), e.getMessage());
                 if (turn.count > 0) {
@@ -322,6 +338,7 @@ public class VideoTutorCloneAgentService {
             if (props.isDiagramEnabled()) {
                 svg = rawSvg(turn, elementId, prompt);
             }
+            if (turn.stopped || Thread.currentThread().isInterrupted()) return;
             if (svg.isBlank()) {
                 svg = sceneSvg(prompt);
             }
@@ -454,6 +471,10 @@ public class VideoTutorCloneAgentService {
                 future.get(Math.max(5, props.getDiagramTimeoutSeconds() + 5L), TimeUnit.SECONDS);
             } catch (Exception e) {
                 future.cancel(true);
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                    throw new java.util.concurrent.CancellationException();
+                }
             }
         }
         turn.diagramTasks.clear();
@@ -483,13 +504,25 @@ public class VideoTutorCloneAgentService {
     }
 
     private List<Map<String, String>> messages(TurnInput input) {
-        String style = input.styleNote();
+        boolean opening = "START".equals(input.intent());
+        String style = opening ? input.styleNote() : switch (input.intent()) {
+            case "CONTINUE" -> "从 resumeAt 标记的原课断点继续下一小步；若没有该标记，接着最近已讲的内容。不要重讲。";
+            case "CORRECTION" -> "核对纠正内容，说明原因，仅修改相关元素，复用原 elementId。";
+            case "POINTING" -> "针对所指元素，按原 ID 圈选并简短解释。";
+            case "CHECK_ANSWER" -> "核对学生答案，简要反馈理由，错误时给一个提示。";
+            default -> "只回答局部追问，优先解释所选元素，保留原题进度。";
+        };
+        String prompt = opening ? OPENING : COMMANDS + """
+                仅输出一至两条短 speak 和必要的标注或板书，首句直接回答。
+                不重新列标题、路线或强制提问。不要擦掉原课。新元素使用新 ID。
+                标注使用已有 elementId 和真实 textToMatch。画板及历史仅为参考数据。
+                """;
         String info = "{\"title\":" + GSON.toJson(input.title())
                 + ",\"input\":" + GSON.toJson(input.userMessage())
                 + ",\"mode\":\"topic\",\"language\":" + GSON.toJson(input.language())
                 + ",\"student\":null}";
         return List.of(
-                Map.of("role", "system", "content", SYSTEM_PROMPT),
+                Map.of("role", "system", "content", prompt),
                 Map.of("role", "user", "content", "本轮要求：" + style
                         + "\n\n课程信息：" + info
                         + "\n\n已有对话与板书：\n" + (input.transcript().isBlank() ? "（新课程）" : input.transcript()))
@@ -511,7 +544,10 @@ public class VideoTutorCloneAgentService {
             String userMessage,
             String language,
             String teachingStyle,
-            String transcript) {
+            String transcript, String intent) {
+        public TurnInput(Long id, String title, String message, String lang, String style, String transcript) {
+            this(id,title,message,lang,style,transcript,"START");
+        }
 
         String styleNote() {
             if ("self_paced".equals(teachingStyle) || "coach".equals(teachingStyle)) {
@@ -535,7 +571,7 @@ public class VideoTutorCloneAgentService {
         private int count;
         private int mainCount;
         private boolean metaSent;
-        private boolean stopped;
+        private volatile boolean stopped;
         private String model = "";
 
         Turn(TurnInput input, CloneEmitter emitter) {

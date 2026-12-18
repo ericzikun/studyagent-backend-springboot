@@ -10,6 +10,8 @@ import org.springframework.stereotype.Component;
 @ConfigurationProperties(prefix = "verla.video-tutor.stt")
 public class VideoTutorSttProperties {
 
+    private int sentenceSilenceMs = 450;
+
     private boolean enabled = true;
 
     /** 留空时复用 TTS 的阿里云 key（同一把百炼 key）。 */

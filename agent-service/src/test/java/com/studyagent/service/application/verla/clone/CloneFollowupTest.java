@@ -53,6 +53,28 @@ class CloneFollowupTest {
         assertThat(agent.run(input, e -> {}).assistantText()).startsWith("光合作用");
     }
 
+    @Test void continueUsesPreviousPreviewAndKeepsClosingGuidanceConditional() throws Exception {
+        var llm = mock(CloneLlmClient.class);
+        var provider = new CloneLlmClient.Provider("test", "", "", "");
+        when(llm.providers()).thenReturn(List.of(provider));
+        when(llm.streamChat(eq(provider),any(),any())).thenAnswer(invocation -> {
+            List<Map<String,String>> messages = invocation.getArgument(1);
+            assertThat(messages.get(0).get("content")).contains("兑现上一轮预告", "具体知识点",
+                    "停下来等回答", "不追加预告", "本节目标已完成", "不透露答案", "跳过此题", "结构化板书");
+            assertThat(messages.get(1).get("content")).contains("下一步看观察结果");
+            assertThat(messages.get(2).get("content")).isEqualTo("继续讲下一步。");
+            Consumer<String> stream = invocation.getArgument(2);
+            stream.accept("""
+                    {"commandName":"speak","text":"观察结果会进入下一轮的上下文。"}
+                    """);
+            return provider;
+        });
+        var agent = new VideoTutorCloneAgentService(new VideoTutorCloneProperties(),llm,mock(CloneAssetStore.class));
+        var input = new VideoTutorCloneAgentService.TurnInput(1L,"Agent","继续讲下一步。","zh","guided",
+                "老师：下一步看观察结果。","CONTINUE");
+        assertThat(agent.run(input, e -> {}).assistantText()).contains("观察结果");
+    }
+
     @Test void invalidModelOutputNeverStartsUnrelatedDemoLesson() throws Exception {
         var llm = mock(CloneLlmClient.class);
         var provider = new CloneLlmClient.Provider("test", "", "", "");

@@ -281,6 +281,35 @@ class UpgradeCreditBasisResolverTest {
         assertEquals("in_basic_paid", basis.sourceInvoiceId());
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"prior", "unrelated", "wrongPeriod", "samePrice", "foreign", "disputed"})
+    void consecutiveAnnualUpgradeOnlyExcludesProvenPreviousInvoice(String scenario) throws Exception {
+        addManualOrder("RO_UP", 12017, 12017, "hkd", "cs_up", "pi_up", "in_up");
+        RechargeOrderEntity order = manualOrder("RO_UP", 12017, 12017, "hkd", "cs_up", "pi_up", "in_up");
+        order.setBizContext("""
+                {"snapshot_version":2,"source_invoice_id":"in_prior","subscription_latest_invoice_id":"in_prior"}
+                """);
+        when(orders.selectList(any())).thenReturn(List.of(order));
+        String latest = scenario.equals("unrelated") ? "in_other" : "in_prior";
+        subscriptions.get("sub_annual").setLatestInvoice(latest);
+        addInvoice(latest, 10999, 10999, "hkd", "sub_annual", "cus_123", "ch_prior");
+        addCharge("ch_prior", 10999, 0, false, "hkd");
+        Invoice old = invoices.get(latest);
+        var line = old.getLines().getData().get(0);
+        if (!scenario.equals("samePrice")) line.getPrice().setId("price_previous");
+        if (scenario.equals("wrongPeriod")) line.getPeriod().setEnd(endEpoch - 1);
+        if (scenario.equals("foreign")) old.setCustomer("cus_other");
+        if (scenario.equals("disputed")) charges.get("ch_in_up").setDisputed(true);
+        if (!scenario.equals("prior")) {
+            assertThrows(BillingDomainException.class, () -> resolver().resolve("user_1", current, plan, null));
+            return;
+        }
+        var basis = resolver().resolve("user_1", current, plan, null);
+        assertEquals("in_up", basis.sourceInvoiceId());
+        assertEquals(12017, basis.netPaidCents());
+        assertEquals(30973, 41988 - basis.netPaidCents() * 11 / 12);
+    }
+
     @Test
     void renewalInvoiceWithOldPriceLineFailsClosed() throws Exception {
         when(orders.selectList(any())).thenReturn(List.of());

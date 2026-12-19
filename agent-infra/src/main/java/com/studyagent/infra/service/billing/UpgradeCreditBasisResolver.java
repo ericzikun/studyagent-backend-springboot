@@ -175,14 +175,14 @@ final class UpgradeCreditBasisResolver {
         if (recovery != null) {
             candidates.add(recovery);
         }
-        Basis manual = resolveManualUpgradeSource(
+        ManualSource manual = resolveManualUpgradeSource(
                 userId, current, currentPlan, subscription, customerId, planCurrency,
                 periodStart, periodEnd, latestInvoiceId, excludeOrderNo);
         if (manual != null) {
-            candidates.add(manual);
+            candidates.add(manual.basis());
         }
         Basis renewal = resolveRenewalInvoiceSource(
-                currentPlan, subscription, customerId, planCurrency,
+                manual, currentPlan, subscription, customerId, planCurrency,
                 periodStart, periodEnd, periodStartEpoch, periodEndEpoch, latestInvoiceId);
         if (renewal != null) {
             candidates.add(renewal);
@@ -284,7 +284,9 @@ final class UpgradeCreditBasisResolver {
                 latestInvoiceId, currency, periodStart, periodEnd);
     }
 
-    private Basis resolveManualUpgradeSource(
+    private record ManualSource(Basis basis, boolean latestWasCredited) {}
+
+    private ManualSource resolveManualUpgradeSource(
             String userId,
             UserSubscriptionEntity current,
             SubscriptionPlanEntity currentPlan,
@@ -331,9 +333,15 @@ final class UpgradeCreditBasisResolver {
         if (matching.size() > 1) {
             throw unavailable("Multiple manual upgrade orders match the current entitlement");
         }
-        return resolveManualUpgradePayment(
-                matching.get(0), userId, current, currentPlan, customerId, currency,
-                periodStart, periodEnd, latestInvoiceId);
+        RechargeOrderEntity order = matching.get(0);
+        Basis paid = resolveManualUpgradePayment(order, userId, current, currentPlan, customerId,
+                currency, periodStart, periodEnd, latestInvoiceId);
+        JsonObject snapshot = parseObject(order.getBizContext());
+        boolean credited = "annual_diff".equals(order.getUpgradeChargeType())
+                && hasText(latestInvoiceId) && !latestInvoiceId.equals(paid.sourceInvoiceId())
+                && latestInvoiceId.equals(readString(snapshot, "source_invoice_id"))
+                && latestInvoiceId.equals(readString(snapshot, "subscription_latest_invoice_id"));
+        return new ManualSource(paid, credited);
     }
 
     private boolean matchesCurrentEntitlementPeriod(
@@ -510,6 +518,7 @@ final class UpgradeCreditBasisResolver {
     }
 
     private Basis resolveRenewalInvoiceSource(
+            ManualSource manual,
             SubscriptionPlanEntity currentPlan,
             Subscription subscription,
             String customerId,
@@ -551,6 +560,24 @@ final class UpgradeCreditBasisResolver {
         }
         if (!isPaid(invoice)) {
             throw unavailable("Subscription latest invoice is not settled");
+        }
+        // A same-cycle upgrade is paid separately. Stripe can still point to the
+        // original subscription invoice already credited by the completed upgrade.
+        if (manual != null && manual.latestWasCredited()
+                && latestInvoiceId.equals(invoice.getId()) && customerId.equals(invoice.getCustomer())
+                && currency.equals(normalize(invoice.getCurrency()))
+                && invoice.getLines() != null && !Boolean.TRUE.equals(invoice.getLines().getHasMore())
+                && invoice.getLines().getData() != null && invoice.getLines().getData().size() == 1) {
+            var line = invoice.getLines().getData().get(0);
+            if (line != null && line.getPeriod() != null
+                    && Objects.equals(line.getPeriod().getStart(), periodStartEpoch)
+                    && Objects.equals(line.getPeriod().getEnd(), periodEndEpoch)
+                    && currency.equals(normalize(line.getCurrency()))
+                    && line.getPrice() != null && hasText(line.getPrice().getId())
+                    && hasText(currentPlan.getStripePriceId())
+                    && !currentPlan.getStripePriceId().equals(line.getPrice().getId())) {
+                return null;
+            }
         }
         validateRenewalInvoiceCycle(
                 invoice, currentPlan, currency, periodStartEpoch, periodEndEpoch);

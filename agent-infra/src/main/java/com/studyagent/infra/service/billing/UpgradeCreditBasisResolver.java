@@ -284,7 +284,7 @@ final class UpgradeCreditBasisResolver {
                 latestInvoiceId, currency, periodStart, periodEnd);
     }
 
-    private record ManualSource(Basis basis, boolean latestWasCredited) {}
+    private record ManualSource(Basis basis, RechargeOrderEntity order) {}
 
     private ManualSource resolveManualUpgradeSource(
             String userId,
@@ -336,12 +336,69 @@ final class UpgradeCreditBasisResolver {
         RechargeOrderEntity order = matching.get(0);
         Basis paid = resolveManualUpgradePayment(order, userId, current, currentPlan, customerId,
                 currency, periodStart, periodEnd, latestInvoiceId);
-        JsonObject snapshot = parseObject(order.getBizContext());
-        boolean credited = "annual_diff".equals(order.getUpgradeChargeType())
-                && hasText(latestInvoiceId) && !latestInvoiceId.equals(paid.sourceInvoiceId())
-                && latestInvoiceId.equals(readString(snapshot, "source_invoice_id"))
-                && latestInvoiceId.equals(readString(snapshot, "subscription_latest_invoice_id"));
-        return new ManualSource(paid, credited);
+        return new ManualSource(paid, order);
+    }
+
+    // A payment-mode Checkout pays a separate invoice. The subscription can still point
+    // at a much earlier receipt. Walk only completed, linked upgrades, never a SKU guess.
+    private boolean provenPriorInvoice(ManualSource manual, Invoice invoice, String currency,
+            String customerId, long start, long end) throws StripeException {
+        var order = manual.order();
+        var line = invoice.getLines().getData().get(0);
+        var seen = new java.util.HashSet<String>();
+        while (order != null && seen.add(order.getOrderNo())) {
+            var context = parseObject(order.getBizContext());
+            String latest = readString(context, "subscription_latest_invoice_id");
+            if (!hasText(latest) || "null".equals(latest)) {
+                throw unavailable("upgrade_source_legacy_snapshot: missing subscription invoice");
+            }
+            if (!invoice.getId().equals(latest)) return false;
+            if ("annual_full".equals(order.getUpgradeChargeType())) {
+                // The switch reset the anchor. The old invoice must match the pre-switch
+                // price and period, not the newly purchased year.
+                var zone = BillingPeriodTimes.zoneOrNull(readString(context, "old_period_time_zone"));
+                var from = parseTime(readString(context, "old_period_start"));
+                var to = parseTime(readString(context, "old_period_end"));
+                if (zone == null || from == null || to == null || !from.isBefore(to)
+                        || !hasText(readString(context, "old_price_id"))) {
+                    throw unavailable("upgrade_source_legacy_snapshot: missing pre-switch contract");
+                }
+                return line.getPrice().getId().equals(readString(context, "old_price_id"))
+                        && Objects.equals(line.getPeriod().getStart(), BillingPeriodTimes.epoch(from, zone))
+                        && Objects.equals(line.getPeriod().getEnd(), BillingPeriodTimes.epoch(to, zone))
+                        && BillingPeriodTimes.epoch(from, zone) <= start && BillingPeriodTimes.epoch(to, zone) >= start;
+            }
+            if (!"annual_diff".equals(order.getUpgradeChargeType())) return false;
+            String source = readString(context, "source_invoice_id");
+            if (latest.equals(source)) {
+                return Objects.equals(line.getPeriod().getStart(), start)
+                        && Objects.equals(line.getPeriod().getEnd(), end);
+            }
+            String number = readString(context, "source_order_no");
+            String intent = readString(context, "source_payment_intent_id");
+            if (!"manual_upgrade".equals(readString(context, "source_type"))
+                    || !hasText(number) || !hasText(source) || !hasText(intent) || seen.contains(number)) return false;
+            var previous = rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                    .eq(RechargeOrderEntity::getOrderNo, number)
+                    .eq(RechargeOrderEntity::getClerkUserId, order.getClerkUserId())
+                    .eq(RechargeOrderEntity::getStripeSubscriptionId, order.getStripeSubscriptionId()));
+            if (previous == null || !number.equals(previous.getOrderNo())
+                    || !order.getClerkUserId().equals(previous.getClerkUserId())
+                    || !order.getStripeSubscriptionId().equals(previous.getStripeSubscriptionId())
+                    || !"completed".equals(previous.getStatus())
+                    || !"subscription_upgrade_manual".equals(previous.getOrderType())
+                    || !hasText(order.getPlanCode()) || !order.getPlanCode().equals(previous.getTargetPlanCode())
+                    || !currency.equals(normalize(previous.getCurrency()))
+                    || !intent.equals(previous.getStripePaymentIntentId())
+                    || !matchesCurrentEntitlementPeriod(previous, fromEpoch(start), fromEpoch(end))) return false;
+            var payment = gateway.retrievePaymentIntent(intent);
+            validatePaymentIntent(payment, intent, currency, customerId);
+            if (!intent.equals(payment.getId()) || !source.equals(payment.getInvoice())
+                    || !customerId.equals(payment.getCustomer()) || !currency.equals(normalize(payment.getCurrency()))
+                    || !"succeeded".equals(payment.getStatus())) return false;
+            order = previous;
+        }
+        return false;
     }
 
     private boolean matchesCurrentEntitlementPeriod(
@@ -411,6 +468,10 @@ final class UpgradeCreditBasisResolver {
         }
         Invoice invoice = gateway.retrieveInvoice(invoiceId);
         validateInvoiceBasics(invoice, currency, customerId);
+        if (!invoiceId.equals(invoice.getId()) || !customerId.equals(invoice.getCustomer())
+                || !currency.equals(normalize(invoice.getCurrency()))) {
+            throw unavailable("Manual upgrade invoice identity mismatch");
+        }
         if (hasText(invoice.getSubscription())
                 && !invoice.getSubscription().equals(current.getStripeSubscriptionId())) {
             throw unavailable("Manual upgrade invoice belongs to another subscription");
@@ -531,6 +592,8 @@ final class UpgradeCreditBasisResolver {
         if (!hasText(latestInvoiceId)) {
             return null;
         }
+        // The manual payment has already been independently verified, including ownership.
+        if (manual != null && latestInvoiceId.equals(manual.basis().sourceInvoiceId())) return null;
         Invoice invoice = gateway.retrieveInvoice(latestInvoiceId);
         if (invoice == null) {
             throw unavailable("Subscription latest invoice is unavailable");
@@ -563,19 +626,19 @@ final class UpgradeCreditBasisResolver {
         }
         // A same-cycle upgrade is paid separately. Stripe can still point to the
         // original subscription invoice already credited by the completed upgrade.
-        if (manual != null && manual.latestWasCredited()
+        if (manual != null
                 && latestInvoiceId.equals(invoice.getId()) && customerId.equals(invoice.getCustomer())
                 && currency.equals(normalize(invoice.getCurrency()))
                 && invoice.getLines() != null && !Boolean.TRUE.equals(invoice.getLines().getHasMore())
                 && invoice.getLines().getData() != null && invoice.getLines().getData().size() == 1) {
             var line = invoice.getLines().getData().get(0);
             if (line != null && line.getPeriod() != null
-                    && Objects.equals(line.getPeriod().getStart(), periodStartEpoch)
-                    && Objects.equals(line.getPeriod().getEnd(), periodEndEpoch)
+                    && !Boolean.TRUE.equals(line.getProration())
                     && currency.equals(normalize(line.getCurrency()))
                     && line.getPrice() != null && hasText(line.getPrice().getId())
                     && hasText(currentPlan.getStripePriceId())
-                    && !currentPlan.getStripePriceId().equals(line.getPrice().getId())) {
+                    && !currentPlan.getStripePriceId().equals(line.getPrice().getId())
+                    && provenPriorInvoice(manual, invoice, currency, customerId, periodStartEpoch, periodEndEpoch)) {
                 return null;
             }
         }

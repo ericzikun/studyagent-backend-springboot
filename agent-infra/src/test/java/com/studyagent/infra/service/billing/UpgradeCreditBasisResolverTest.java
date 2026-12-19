@@ -310,6 +310,50 @@ class UpgradeCreditBasisResolverTest {
         assertEquals(30973, 41988 - basis.netPaidCents() * 11 / 12);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"chain","foreign","resetYear","resetMonth","wrongOldPeriod","self","legacy"})
+    void verifiesHistoryBeforeIgnoringStaleSubscriptionInvoice(String scenario) throws Exception {
+        addManualOrder("new",12017,12017,"hkd","cs_new","pi_new","in_new");
+        var order=manualOrder("new",12017,12017,"hkd","cs_new","pi_new","in_new");
+        when(orders.selectList(any())).thenReturn(List.of(order));
+        subscriptions.get("sub_annual").setLatestInvoice("self".equals(scenario)?"in_new":"in_first");
+        addInvoice("in_first",10999,10999,"hkd","sub_annual","cus_123","ch_first");
+        var line=invoices.get("in_first").getLines().getData().get(0);
+        line.getPrice().setId("price_first");
+        if(scenario.startsWith("reset") || "wrongOldPeriod".equals(scenario)){
+            order.setUpgradeChargeType("annual_full");
+            var start="resetMonth".equals(scenario)?periodStart.minusDays(12):periodStart.minusMonths(11);
+            var end=start.plusMonths("resetMonth".equals(scenario)?1:12);
+            line.getPeriod().setStart(start.toEpochSecond(ZoneOffset.UTC));
+            line.getPeriod().setEnd(end.toEpochSecond(ZoneOffset.UTC));
+            order.setBizContext("""
+                    {"subscription_latest_invoice_id":"in_first","old_price_id":"price_first",
+                     "old_period_start":"%s","old_period_end":"%s","old_period_time_zone":"UTC"}
+                    """.formatted(start,"wrongOldPeriod".equals(scenario)?end.plusDays(1):end));
+        }else if(!"legacy".equals(scenario)){
+            order.setBizContext("""
+                    {"source_type":"manual_upgrade","source_order_no":"prev","source_payment_intent_id":"pi_prev",
+                     "source_invoice_id":"in_prev","subscription_latest_invoice_id":"in_first"}
+                    """);
+            addManualOrder("prev",1000,1000,"hkd","cs_prev","pi_prev","in_prev");
+            var prior=manualOrder("prev",1000,1000,"hkd","cs_prev","pi_prev","in_prev");
+            prior.setPlanCode("first_yearly");prior.setTargetPlanCode(order.getPlanCode());
+            prior.setStripePaymentIntentId("pi_prev");
+            prior.setBizContext("""
+                    {"source_invoice_id":"in_first","subscription_latest_invoice_id":"in_first"}
+                    """);
+            if("foreign".equals(scenario))prior.setClerkUserId("other");
+            when(orders.selectOne(any())).thenReturn(prior);
+        }
+        if(List.of("legacy","foreign","wrongOldPeriod").contains(scenario)){
+            var ex=assertThrows(BillingDomainException.class,()->resolver().resolve("user_1",current,plan,null));
+            if("legacy".equals(scenario))org.junit.jupiter.api.Assertions.assertTrue(ex.getMessage().contains("upgrade_source_legacy_snapshot"));
+        }else{
+            var basis=resolver().resolve("user_1",current,plan,null);
+            assertEquals("in_new",basis.sourceInvoiceId());assertEquals(12017,basis.netPaidCents());
+        }
+    }
+
     @Test
     void renewalInvoiceWithOldPriceLineFailsClosed() throws Exception {
         when(orders.selectList(any())).thenReturn(List.of());

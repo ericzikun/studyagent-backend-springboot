@@ -975,6 +975,19 @@ public class StripeBillingWebhookService {
                 order.getStripePaymentIntentId());
     }
 
+    String annualResetEvidence(RechargeOrderEntity order, Subscription subscription, SubscriptionItem item) {
+        if (!"annual_full".equals(order.getUpgradeChargeType()) || !hasText(order.getBizContext())
+                || item.getPrice() == null || !hasText(item.getPrice().getId())
+                || !hasText(subscription.getLatestInvoice())) return null;
+        var snapshot = com.stripe.net.ApiResource.GSON.fromJson(order.getBizContext(), JsonObject.class);
+        if (snapshot == null || !snapshot.has("old_period_time_zone")) return null;
+        String quoted = readString(snapshot, "subscription_latest_invoice_id");
+        if (hasText(quoted) && !"null".equals(quoted) && !quoted.equals(subscription.getLatestInvoice())) return null;
+        snapshot.addProperty("subscription_latest_invoice_id", subscription.getLatestInvoice());
+        snapshot.addProperty("old_price_id", item.getPrice().getId());
+        return snapshot.toString();
+    }
+
     boolean attemptManualUpgradeSwitch(
             RechargeOrderEntity order,
             String clerkUserId,
@@ -1045,6 +1058,8 @@ public class StripeBillingWebhookService {
                     currentPlan,
                     targetPlan,
                     resolveStripeSubscriptionNow(subscription, LocalDateTime.now(ZoneOffset.UTC)));
+            // Freeze the actual pre-switch invoice even for non-credit monthly to yearly orders.
+            String resetEvidence = annualResetEvidence(order, subscription, item);
             Subscription updated = updateStripeSubscription(
                     subscription,
                     buildManualUpgradeUpdateParams(item, targetPlan, clerkUserId, strategy),
@@ -1062,6 +1077,7 @@ public class StripeBillingWebhookService {
             rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
                     .eq(RechargeOrderEntity::getId, order.getId())
                     .set(RechargeOrderEntity::getStatus, "switched")
+                    .set(resetEvidence != null, RechargeOrderEntity::getBizContext, resetEvidence)
                     .set(RechargeOrderEntity::getUpgradeEffectiveAt, fromEpoch(periodStartEpoch))
                     .set(RechargeOrderEntity::getUpdatedAt, LocalDateTime.now()));
             // The checkout upgrade grant is additive. That preserves leftover quota when moving

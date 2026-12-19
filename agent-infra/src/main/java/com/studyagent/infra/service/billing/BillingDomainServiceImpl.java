@@ -4800,7 +4800,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         snapshot.put("remaining_annual_months_excluding_current", quote.getRemainingAnnualMonthsExcludingCurrent());
         snapshot.put("pricing_formula", quote.getPricingFormula());
         snapshot.put("source_invoice_id", String.valueOf(quote.getSourceInvoiceId()));
-        snapshot.put("subscription_latest_invoice_id", String.valueOf(quote.getSubscriptionLatestInvoiceId()));
+        snapshot.put("subscription_latest_invoice_id", quote.getSubscriptionLatestInvoiceId());
         snapshot.put("current_net_paid_cents", quote.getCurrentNetPaidCents());
         snapshot.put("credit_cents", quote.getCreditCents());
         snapshot.put("switch_strategy", quote.getSwitchStrategy());

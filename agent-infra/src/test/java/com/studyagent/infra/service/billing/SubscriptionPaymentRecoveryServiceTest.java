@@ -932,6 +932,164 @@ class SubscriptionPaymentRecoveryServiceTest {
         service.reconcile(1L);
         assertEquals("REVIEW",root.getAnchorSyncState());assertEquals("ACTIVE",root.getProtectionState());assertEquals("GRANTED",root.getGrantState());
     }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"valid","amount","price","metadata","time","version","quantity","trial","binding",
+            "tax","discount","newDiscount","retry","released","legacy","single","failed","balance","proration","inactive","cancel","paused","void","excluded","assigned"})
+    void deferredAnnualChangeAfterRepaymentRequiresMatchingScheduleAndPrice(String scenario) {
+        var old=paidSnapshot();
+        var root=confirmedPaidRoot(old);
+        root.setAnchorSyncState("CONFIRMED");
+        root.setProtectionState("RELEASED");
+        long end=old.subscription().getTrialEnd();
+        long annualEnd=end+365L*86400;
+        var schedule=ApiResource.GSON.fromJson("""
+                {"id":"sched","customer":"cus_old","subscription":"sub_old","status":"active","end_behavior":"release",
+                 "metadata":{"change_type":"downgrade","clerk_user_id":"user","pending_plan_code":"basic_yearly"},
+                 "phases":[{"end_date":%d,"trial_end":%d,"items":[{"price":"price_old","quantity":1}]},
+                           {"start_date":%d,"end_date":%d,"items":[{"price":"price_year","quantity":1}]}]}
+                """.formatted(end,end,end,annualEnd),SubscriptionSchedule.class);
+        old.subscription().setSchedule("sched");
+        var snap=new SubscriptionRecoveryStripeGateway.Snapshot(old.invoice(),old.subscription(),schedule,old.lines(),old.paymentIntent(),old.charge(),now);
+        ownedFixture(root,snap);
+        var u=users.selectByUser("user");
+        u.setStripeCustomerId("cus_old");u.setStripeScheduleId("sched");u.setPendingPlanCode("basic_yearly");
+        u.setPricingZone("Z090");u.setPriceVersion("v1");
+        u.setPendingEffectiveAt(java.time.LocalDateTime.ofEpochSecond(end,0,java.time.ZoneOffset.UTC));
+        var pricing=mock(ZonePricingSelectionService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"zonePricing",pricing);
+        when(pricing.contractSelectionByPriceId("price_year","usd")).thenReturn(Optional.of(
+                new ZonePricingSelectionService.PricingSelection("Z090","v1","basic_yearly","subscription_plan",
+                        "recurring","year",1,"price_year","product","usd",10999,null,null,null)));
+        stubConfirmedShift(root,snap,10999);
+        var preview=stripe.preview("sub_old");
+        var line=preview.lines().get(0);
+        line.getPrice().setId("price_year");line.getPrice().getRecurring().setInterval("year");
+        line.setAmount(10999L);line.getPeriod().setEnd(annualEnd);
+        switch(scenario){
+            case "amount" -> preview.invoice().setAmountDue(11000L);
+            case "price" -> line.getPrice().setId("other");
+            case "metadata" -> schedule.getMetadata().put("clerk_user_id","other");
+            case "time" -> u.setPendingEffectiveAt(u.getPendingEffectiveAt().minusHours(8));
+            case "version" -> u.setPriceVersion("v2");
+            case "quantity" -> line.setQuantity(2L);
+            case "trial" -> schedule.getPhases().get(0).setTrialEnd(end-1);
+            case "binding" -> schedule.setSubscription("other");
+            case "inactive" -> schedule.setStatus("released");
+            case "cancel" -> schedule.setEndBehavior("cancel");
+            case "balance" -> preview.invoice().setStartingBalance(1L);
+            case "proration" -> line.setProration(true);
+            case "released" -> {
+                old.subscription().setSchedule((String)null);
+                when(stripe.readInvoice("in_old")).thenReturn(old);
+                stubConfirmedShift(root,old,2900);
+            }
+            case "legacy" -> {
+                u.setPricingZone(null);u.setPriceVersion(null);
+                var plan=new SubscriptionPlanEntity();plan.setPlanCode("basic_yearly");plan.setBillingInterval("year");
+                plan.setStripePriceId("price_year");plan.setCurrency("usd");plan.setPriceCents(10999);
+                when(plans.selectList(any())).thenReturn(List.of(plan));
+            }
+            case "retry","paused","assigned" -> {
+                root.setReviewState("OPEN");root.setReviewReason("NEXT_INVOICE_CONTRACT_OR_AMOUNT_MISMATCH");
+                root.setAnchorSyncState("REVIEW");
+                when(recoveries.update(isNull(),any(com.baomidou.mybatisplus.core.conditions.Wrapper.class))).thenReturn(1);
+                if("assigned".equals(scenario))root.setReviewState("IN_PROGRESS");
+                if("paused".equals(scenario))old.subscription().setPauseCollection(new Subscription.PauseCollection());
+            }
+            case "tax","discount","newDiscount" -> {
+                boolean tax="tax".equals(scenario);
+                var adjustments=ApiResource.GSON.fromJson(tax?
+                        """
+                        {"tax_amounts":[{"tax_rate":"tx","inclusive":false,"amount":50},{"tax_rate":"tx2","inclusive":true,"amount":15}]}
+                        """:
+                        """
+                        {"discount_amounts":[{"discount":"di","amount":50}]}
+                        """,InvoiceLineItem.class);
+                line.setDiscountAmounts(adjustments.getDiscountAmounts());line.setTaxAmounts(adjustments.getTaxAmounts());
+                if(!"newDiscount".equals(scenario)){
+                    old.lines().get(0).setDiscountAmounts(line.getDiscountAmounts());
+                    old.lines().get(0).setTaxAmounts(line.getTaxAmounts());
+                    var saved=com.google.gson.JsonParser.parseString(root.getContractSnapshot()).getAsJsonObject();
+                    var json=new com.google.gson.Gson();
+                    saved.add("discounts",json.toJsonTree(line.getDiscountAmounts()));
+                    saved.add("taxes",json.toJsonTree(line.getTaxAmounts()));
+                    root.setContractSnapshot(saved.toString());
+                }
+                preview.invoice().setAmountDue(tax?11049L:10949L);
+            }
+        }
+        service.reconcile(1L);
+        if(!Set.of("valid","discount","tax","retry","released","legacy","single","failed","void","excluded").contains(scenario)){
+            assertEquals("REVIEW",root.getAnchorSyncState());
+            assertEquals("NEXT_INVOICE_CONTRACT_OR_AMOUNT_MISMATCH",root.getReviewReason());
+            return;
+        }
+        assertEquals("CONFIRMED",root.getAnchorSyncState());
+        verify(actions,never()).insert(any(SubscriptionRecoveryActionEntity.class));
+        assertNull(root.getReviewReason());
+        if("released".equals(scenario)){assertNull(u.getPendingPlanCode());return;}
+        if("single".equals(scenario))schedule.setPhases(List.of(schedule.getPhases().get(1)));
+        var bill=preview.invoice();
+        bill.setId("in_year");bill.setSubscription("sub_old");bill.setCustomer("cus_old");
+        bill.setCreated(end);bill.setBillingReason("subscription_update");bill.setStatus("paid");bill.setAmountPaid(10999L);bill.setAmountRemaining(0L);
+        old.subscription().getItems().getData().get(0).setPrice(line.getPrice());
+        var next=new SubscriptionRecoveryStripeGateway.Snapshot(bill,old.subscription(),schedule,preview.lines(),null,null,Instant.ofEpochSecond(end));
+        when(users.selectByStripeSubscriptionId("sub_old")).thenReturn(u);
+        when(stripe.readInvoice("in_year")).thenReturn(next);
+        var event=ApiResource.GSON.fromJson("""
+                {"id":"evt_year","type":"invoice.paid","data":{"object":{"id":"in_year","object":"invoice","subscription":"sub_old"}}}
+                """,Event.class);
+        bill.setStatus("open");bill.setAmountPaid(0L);bill.setAmountRemaining(bill.getAmountDue());
+        event.setType("invoice.finalized");
+        assertTrue(service.tryProcessEvent(event));
+        assertEquals(1L,u.getPaymentRecoveryId());
+        if("void".equals(scenario)){
+            bill.setStatus("void");event.setType("invoice.voided");
+            assertTrue(service.tryProcessEvent(event));assertEquals(1L,u.getPaymentRecoveryId());
+            verify(recoveries,never()).insert(any(SubscriptionPaymentRecoveryEntity.class));return;
+        }
+        if("failed".equals(scenario) || "excluded".equals(scenario)){
+            enable();when(users.selectByStripeSubscriptionId("sub_old")).thenReturn(u);
+            if("failed".equals(scenario))properties.setVerifiedCohorts(Set.of("formal:basic_yearly:year_1:EQUIVALENT_SCHEDULE:RENEW"));
+            var plan=new SubscriptionPlanEntity();plan.setPlanCode("basic_yearly");plan.setTier("basic");plan.setBillingInterval("year");
+            when(plans.selectList(any())).thenReturn(List.of(plan));
+            schedule.getPhases().get(0).setStartDate(now.getEpochSecond());
+            schedule.setDefaultSettings(new SubscriptionSchedule.DefaultSettings());
+            var phase=new SubscriptionSchedule.CurrentPhase();phase.setStartDate(end);phase.setEndDate(annualEnd);schedule.setCurrentPhase(phase);
+            event.setType("invoice.payment_failed");event.setCreated(end);bill.setLivemode(false);
+            var failure=snapshot();
+            when(stripe.readInvoice("in_year")).thenReturn(new SubscriptionRecoveryStripeGateway.Snapshot(
+                    bill,old.subscription(),schedule,preview.lines(),failure.paymentIntent(),failure.charge(),Instant.ofEpochSecond(end)));
+            if("excluded".equals(scenario)){
+                assertFalse(service.tryProcessEvent(event));assertNull(u.getPaymentRecoveryId());
+                verify(recoveries,never()).insert(any(SubscriptionPaymentRecoveryEntity.class));return;
+            }
+            when(recoveries.insert(any(SubscriptionPaymentRecoveryEntity.class))).thenAnswer(call->{
+                SubscriptionPaymentRecoveryEntity row=call.getArgument(0);row.setId(2L);assertNull(row.getOwnerRecoveryId());
+                assertEquals("basic_yearly",row.getPlanCode());return 1;});
+            assertTrue(service.tryProcessEvent(event));assertEquals(2L,u.getPaymentRecoveryId());return;
+        }
+        event.setType("invoice.paid");bill.setStatus("paid");bill.setAmountPaid(bill.getAmountDue());bill.setAmountRemaining(0L);
+        assertFalse(service.tryProcessEvent(event));
+        assertNull(u.getPaymentRecoveryId());assertEquals("basic_yearly",u.getPendingPlanCode());
+        verify(recoveries,never()).insert(any(SubscriptionPaymentRecoveryEntity.class));
+        verify(stripe,never()).execute(any());
+    }
+    @Test void staleRecoveryReadCannotEraseOrPauseConcurrentReservation() {
+        var snap=paidSnapshot();var root=confirmedPaidRoot(snap);
+        root.setAnchorSyncState("CONFIRMED");root.setProtectionState("RELEASED");
+        ownedFixture(root,snap);stubConfirmedShift(root,snap,10999);
+        var user=users.selectByUser("user");
+        when(stripe.readInvoice("in_old")).thenAnswer(call->{
+            user.setStripeScheduleId("sched_new");user.setPendingPlanCode("basic_yearly");
+            user.setPendingEffectiveAt(java.time.LocalDateTime.ofEpochSecond(snap.subscription().getTrialEnd(),0,java.time.ZoneOffset.UTC));
+            return snap;
+        });
+        service.reconcile(1L);
+        assertEquals("sched_new",user.getStripeScheduleId());
+        assertEquals("CONFIRMED",root.getAnchorSyncState());
+        verify(actions,never()).insert(any(SubscriptionRecoveryActionEntity.class));
+    }
     @Test void completedRenewalChecksFormalPriceCurrencyAndExpectedInvoice() {
         var snap=paidSnapshot();var root=confirmedPaidRoot(snap);ownedFixture(root,snap);stubConfirmedShift(root,snap,2900L);service.reconcile(1L);
         verify(stripe).preview("sub_old");assertEquals("CONFIRMED",root.getAnchorSyncState());

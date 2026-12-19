@@ -14,6 +14,7 @@ import com.stripe.model.Dispute;
 import com.stripe.model.CreditNote;
 import com.stripe.model.Invoice;
 import com.stripe.model.InvoiceLineItem;
+import com.stripe.model.PaymentIntent;
 import com.stripe.model.Refund;
 import com.stripe.model.StripeObject;
 import com.stripe.model.Subscription;
@@ -33,9 +34,11 @@ import com.studyagent.infra.entity.UserSubscriptionEntity;
 import com.studyagent.infra.mapper.AddonPackageDefMapper;
 import com.studyagent.infra.mapper.RechargeOrderMapper;
 import com.studyagent.infra.mapper.StripeWebhookEventMapper;
+import com.studyagent.infra.mapper.SubscriptionPaymentRecoveryMapper;
 import com.studyagent.infra.mapper.SubscriptionPlanMapper;
 import com.studyagent.infra.mapper.UserSubscriptionMapper;
 import com.studyagent.service.domain.billing.BillingCheckoutNotifyRequest;
+import com.studyagent.service.domain.billing.BillingDomainException;
 import com.studyagent.service.domain.billing.BillingDomainService;
 import com.studyagent.service.domain.billing.BillingPaymentFailedNotifyRequest;
 import com.studyagent.service.domain.billing.BillingReviewNotifyRequest;
@@ -80,11 +83,48 @@ public class StripeBillingWebhookService {
     }
 
     record ManualUpgradeQuoteSnapshot(
+            int snapshotVersion,
+            String sourceType,
             String sourceInvoiceId,
+            String sourceOrderNo,
+            String sourcePaymentIntentId,
+            String subscriptionLatestInvoiceId,
             Integer currentNetPaidCents,
+            Integer creditCents,
+            String switchStrategy,
+            Integer remainingAnnualMonthsExcludingCurrent,
+            String oldPeriodTimeZone,
             LocalDateTime oldPeriodStart,
             LocalDateTime oldPeriodEnd
     ) {
+        boolean legacy() {
+            return snapshotVersion < 2;
+        }
+    }
+
+    enum ManualUpgradeValidationKind {
+        CONSISTENT,
+        CONFIRMED_CHANGED,
+        RETRYABLE,
+        REVIEW_REQUIRED
+    }
+
+    record ManualUpgradeValidation(ManualUpgradeValidationKind kind, String reason) {
+        static ManualUpgradeValidation consistent() {
+            return new ManualUpgradeValidation(ManualUpgradeValidationKind.CONSISTENT, null);
+        }
+
+        static ManualUpgradeValidation changed(String reason) {
+            return new ManualUpgradeValidation(ManualUpgradeValidationKind.CONFIRMED_CHANGED, reason);
+        }
+
+        static ManualUpgradeValidation retryable(String reason) {
+            return new ManualUpgradeValidation(ManualUpgradeValidationKind.RETRYABLE, reason);
+        }
+
+        static ManualUpgradeValidation review(String reason) {
+            return new ManualUpgradeValidation(ManualUpgradeValidationKind.REVIEW_REQUIRED, reason);
+        }
     }
 
     private static final Set<String> SUBSCRIPTION_EVENTS = Set.of(
@@ -128,6 +168,9 @@ public class StripeBillingWebhookService {
 
     @org.springframework.beans.factory.annotation.Autowired
     private SubscriptionPaymentRecoveryService paymentRecoveryService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private SubscriptionPaymentRecoveryMapper subscriptionPaymentRecoveryMapper;
 
     private final StripeWebhookEventMapper webhookEventMapper;
     private final UserSubscriptionMapper userSubscriptionMapper;
@@ -948,14 +991,23 @@ public class StripeBillingWebhookService {
         Subscription subscription;
         try {
             subscription = retrieveStripeSubscription(order.getStripeSubscriptionId());
-            String staleReason = resolveManualUpgradeStaleReason(order, current, subscription);
-            if (staleReason != null) {
+            ManualUpgradeValidation validation =
+                    validateManualUpgradeForSwitch(order, current, subscription);
+            if (validation.kind() == ManualUpgradeValidationKind.REVIEW_REQUIRED) {
+                markManualUpgradeReviewRequired(order, validation.reason());
+                clearPendingUpgradeCheckoutByOrderNo(order.getOrderNo());
+                return false;
+            }
+            if (validation.kind() == ManualUpgradeValidationKind.RETRYABLE) {
+                throw new IllegalStateException(validation.reason());
+            }
+            if (validation.kind() == ManualUpgradeValidationKind.CONFIRMED_CHANGED) {
                 refundCheckoutPayment(
                         firstNonBlank(stripePaymentIntentId, order.getStripePaymentIntentId()),
                         firstNonBlank(stripeSessionId, order.getStripeSessionId()),
-                        staleReason,
+                        validation.reason(),
                         "manual-upgrade-refund");
-                markManualUpgradeRefunded(order, staleReason);
+                markManualUpgradeRefunded(order, validation.reason());
                 clearPendingUpgradeCheckoutByOrderNo(order.getOrderNo());
                 return false;
             }
@@ -1051,7 +1103,7 @@ public class StripeBillingWebhookService {
         }
     }
 
-    private String resolveManualUpgradeStaleReason(
+    private ManualUpgradeValidation validateManualUpgradeForSwitch(
             RechargeOrderEntity order,
             UserSubscriptionEntity current,
             Subscription subscription) throws StripeException {
@@ -1060,51 +1112,44 @@ public class StripeBillingWebhookService {
         try {
             snapshot = parseManualUpgradeQuoteSnapshot(bizContext);
         } catch (IllegalStateException e) {
-            return "upgrade_quote_snapshot_invalid";
+            return ManualUpgradeValidation.changed("upgrade_quote_snapshot_invalid");
         }
         if (snapshot == null && hasText(bizContext)) {
-            return "upgrade_quote_snapshot_invalid";
+            return ManualUpgradeValidation.changed("upgrade_quote_snapshot_invalid");
         }
         if (current == null
                 || !Objects.equals(order.getClerkUserId(), current.getClerkUserId())) {
-            return "upgrade_source_owner_changed";
+            return ManualUpgradeValidation.changed("upgrade_source_owner_changed");
         }
         if (!BillingEntitlementPolicy.allowsPlanRefresh(current.getStatus())) {
-            return "upgrade_source_subscription_ineligible";
+            return ManualUpgradeValidation.changed("upgrade_source_subscription_ineligible");
         }
         if (!Objects.equals(order.getStripeSubscriptionId(), current.getStripeSubscriptionId())
                 || subscription == null
                 || !Objects.equals(order.getStripeSubscriptionId(), subscription.getId())) {
-            return "upgrade_source_subscription_changed";
+            return ManualUpgradeValidation.changed("upgrade_source_subscription_changed");
         }
         if (!Objects.equals(order.getPlanCode(), current.getPlanCode())) {
-            return "upgrade_source_plan_changed";
+            return ManualUpgradeValidation.changed("upgrade_source_plan_changed");
         }
         if (snapshot == null) {
             // Orders created before quote snapshots were introduced still
             // receive owner, subscription, eligibility and plan validation.
-            return null;
+            return ManualUpgradeValidation.consistent();
         }
-        if (!sameTime(snapshot.oldPeriodStart(), current.getCurrentPeriodStart())
-                || !sameTime(snapshot.oldPeriodEnd(), current.getCurrentPeriodEnd())) {
-            return "upgrade_source_period_changed";
-        }
-
         Long remotePeriodStart = resolveSubscriptionPeriodStart(subscription);
         Long remotePeriodEnd = resolveSubscriptionPeriodEnd(subscription);
-        if (snapshot.oldPeriodStart() != null
-                && remotePeriodStart != null
-                && !snapshot.oldPeriodStart().equals(fromEpoch(remotePeriodStart))) {
-            return "upgrade_source_period_changed";
+        BillingPeriodTimes.Comparison period = BillingPeriodTimes.compareSnapshot(
+                snapshot.oldPeriodStart(), snapshot.oldPeriodEnd(), snapshot.oldPeriodTimeZone(),
+                current, remotePeriodStart, remotePeriodEnd);
+        if (period == BillingPeriodTimes.Comparison.UNVERIFIED) {
+            return ManualUpgradeValidation.retryable("upgrade_source_period_unverified");
         }
-        if (snapshot.oldPeriodEnd() != null
-                && remotePeriodEnd != null
-                && !snapshot.oldPeriodEnd().equals(fromEpoch(remotePeriodEnd))) {
-            return "upgrade_source_period_changed";
+        if (period == BillingPeriodTimes.Comparison.CHANGED) {
+            return ManualUpgradeValidation.changed("upgrade_source_period_changed");
         }
-
-        SubscriptionPlanEntity currentPlan = requirePlan(order.getPlanCode());
-        if (!hasText(currentPlan.getStripePriceId())
+        SubscriptionPlanEntity currentPlanCatalog = requirePlan(order.getPlanCode());
+        if (!hasText(currentPlanCatalog.getStripePriceId())
                 || subscription.getItems() == null
                 || subscription.getItems().getData() == null
                 || subscription.getItems().getData().size() != 1
@@ -1112,21 +1157,147 @@ public class StripeBillingWebhookService {
                 || !subscriptionPriceStillMatchesPlan(
                         subscription.getItems().getData().get(0).getPrice().getId(),
                         order.getPlanCode())) {
-            return "upgrade_source_price_changed";
+            return ManualUpgradeValidation.changed("upgrade_source_price_changed");
         }
+        if (snapshot.legacy()) {
+            return validateLegacyManualUpgradeSnapshot(order, snapshot, subscription);
+        }
+        return validateVersionedManualUpgradeSnapshot(order, current, subscription, snapshot);
+    }
 
+    private ManualUpgradeValidation validateLegacyManualUpgradeSnapshot(
+            RechargeOrderEntity order,
+            ManualUpgradeQuoteSnapshot snapshot,
+            Subscription subscription) throws StripeException {
+        boolean suspiciousZeroCredit = (snapshot.currentNetPaidCents() == null
+                || snapshot.currentNetPaidCents() == 0)
+                && ((snapshot.remainingAnnualMonthsExcludingCurrent() != null
+                && snapshot.remainingAnnualMonthsExcludingCurrent() > 0)
+                || "annual_diff".equals(order.getUpgradeChargeType()));
+        if (suspiciousZeroCredit) {
+            return ManualUpgradeValidation.review("legacy_zero_credit_quote_review");
+        }
         if (hasText(snapshot.sourceInvoiceId())) {
             if (!snapshot.sourceInvoiceId().equals(subscription.getLatestInvoice())) {
-                return "upgrade_source_invoice_changed";
+                return ManualUpgradeValidation.changed("upgrade_source_invoice_changed");
             }
             Invoice invoice = retrieveStripeInvoice(snapshot.sourceInvoiceId());
             int currentNetPaid = resolveInvoiceNetPaidCents(invoice);
             if (snapshot.currentNetPaidCents() == null
                     || currentNetPaid != snapshot.currentNetPaidCents()) {
-                return "upgrade_source_credit_changed";
+                return ManualUpgradeValidation.changed("upgrade_source_credit_changed");
             }
         }
-        return null;
+        return ManualUpgradeValidation.consistent();
+    }
+
+    private ManualUpgradeValidation validateVersionedManualUpgradeSnapshot(
+            RechargeOrderEntity order,
+            UserSubscriptionEntity current,
+            Subscription subscription,
+            ManualUpgradeQuoteSnapshot snapshot) {
+        SubscriptionPlanEntity currentPlan = resolvePlanForManualUpgrade(
+                order.getPlanCode(), current, subscription);
+        SubscriptionPlanEntity targetPlan = resolvePlanForManualUpgrade(
+                order.getTargetPlanCode(), current, subscription);
+        String expectedChargeType = resolveManualUpgradeChargeType(order, currentPlan, targetPlan);
+        String nonCreditSourceType = UpgradeCreditBasisResolver.nonCreditSourceType(
+                current, currentPlan, targetPlan);
+        if (nonCreditSourceType != null) {
+            if (!Objects.equals(snapshot.sourceType(), nonCreditSourceType)
+                    || snapshot.sourceInvoiceId() != null
+                    || snapshot.sourceOrderNo() != null
+                    || snapshot.sourcePaymentIntentId() != null) {
+                return ManualUpgradeValidation.changed("upgrade_source_invoice_changed");
+            }
+            if (snapshot.currentNetPaidCents() == null
+                    || snapshot.currentNetPaidCents() != 0
+                    || (snapshot.creditCents() != null && snapshot.creditCents() != 0)) {
+                return ManualUpgradeValidation.changed("upgrade_source_credit_changed");
+            }
+            if (snapshot.switchStrategy() != null
+                    && !snapshot.switchStrategy().equals(expectedChargeType)) {
+                return ManualUpgradeValidation.changed("upgrade_switch_strategy_changed");
+            }
+            return ManualUpgradeValidation.consistent();
+        }
+        UpgradeCreditBasisResolver.Basis basis;
+        try {
+            UpgradeCreditBasisResolver resolver = new UpgradeCreditBasisResolver(
+                    rechargeOrderMapper, subscriptionPaymentRecoveryMapper, upgradeCreditGateway());
+            basis = resolver.resolve(
+                    current.getClerkUserId(),
+                    current,
+                    currentPlan,
+                    order.getOrderNo());
+        } catch (StripeException e) {
+            throw new IllegalStateException("Upgrade credit source read failed: " + e.getMessage(), e);
+        } catch (BillingDomainException e) {
+            return ManualUpgradeValidation.retryable("upgrade_source_unavailable:" + e.getMessage());
+        }
+        if (!Objects.equals(snapshot.sourceType(), basis.sourceType())
+                || !Objects.equals(snapshot.sourceInvoiceId(), basis.sourceInvoiceId())
+                || !Objects.equals(snapshot.sourceOrderNo(), basis.sourceOrderNo())
+                || !Objects.equals(snapshot.sourcePaymentIntentId(), basis.sourcePaymentIntentId())) {
+            return ManualUpgradeValidation.changed("upgrade_source_invoice_changed");
+        }
+        if (snapshot.currentNetPaidCents() == null
+                || snapshot.currentNetPaidCents() != basis.netPaidCents()) {
+            return ManualUpgradeValidation.changed("upgrade_source_credit_changed");
+        }
+        if (snapshot.switchStrategy() != null
+                && !snapshot.switchStrategy().equals(expectedChargeType)) {
+            return ManualUpgradeValidation.changed("upgrade_switch_strategy_changed");
+        }
+        return ManualUpgradeValidation.consistent();
+    }
+
+    private SubscriptionPlanEntity resolvePlanForManualUpgrade(
+            String planCode,
+            UserSubscriptionEntity current,
+            Subscription subscription) {
+        if (current != null && hasText(current.getPricingZone())) {
+            return applyZoneMemberPlan(
+                    requirePlan(planCode),
+                    zonePricing.memberSelection(current, planCode,
+                            ZonePricingSelectionService.KIND_SUBSCRIPTION_PLAN));
+        }
+        String currency = BillingPricingService.subscriptionCurrency(subscription);
+        return pricedWebhookPlan(requirePlan(planCode), currency);
+    }
+
+    private UpgradeCreditBasisResolver.Gateway upgradeCreditGateway() {
+        return new UpgradeCreditBasisResolver.Gateway() {
+            @Override
+            public Subscription retrieveSubscription(String subscriptionId) throws StripeException {
+                return retrieveStripeSubscription(subscriptionId);
+            }
+
+            @Override
+            public Invoice retrieveInvoice(String invoiceId) throws StripeException {
+                return retrieveStripeInvoice(invoiceId);
+            }
+
+            @Override
+            public Charge retrieveCharge(String chargeId) throws StripeException {
+                return retrieveStripeCharge(chargeId);
+            }
+
+            @Override
+            public Session retrieveCheckoutSession(String sessionId) throws StripeException {
+                return retrieveStripeCheckoutSession(sessionId);
+            }
+
+            @Override
+            public PaymentIntent retrievePaymentIntent(String paymentIntentId) throws StripeException {
+                return retrieveStripePaymentIntent(paymentIntentId);
+            }
+
+            @Override
+            public List<Invoice> listCustomerInvoices(String customerId) throws StripeException {
+                return listStripeCustomerInvoices(customerId);
+            }
+        };
     }
 
     private ManualUpgradeQuoteSnapshot parseManualUpgradeQuoteSnapshot(String bizContext) {
@@ -1135,24 +1306,69 @@ public class StripeBillingWebhookService {
         }
         try {
             JsonObject json = com.stripe.net.ApiResource.GSON.fromJson(bizContext, JsonObject.class);
-            if (json == null
-                    || !json.has("old_period_start")
+            if (json == null) {
+                return null;
+            }
+            int version = json.has("snapshot_version") && !json.get("snapshot_version").isJsonNull()
+                    ? json.get("snapshot_version").getAsInt()
+                    : 0;
+            if (version >= 2) {
+                if (!json.has("current_net_paid_cents")) {
+                    throw new IllegalStateException("Invalid manual-upgrade quote snapshot");
+                }
+                return new ManualUpgradeQuoteSnapshot(
+                        version,
+                        normalizeSnapshotText(readString(json, "source_type")),
+                        normalizeSnapshotText(readString(json, "source_invoice_id")),
+                        normalizeSnapshotText(readString(json, "source_order_no")),
+                        normalizeSnapshotText(readString(json, "source_payment_intent_id")),
+                        normalizeSnapshotText(readString(json, "subscription_latest_invoice_id")),
+                        readInteger(json, "current_net_paid_cents"),
+                        readInteger(json, "credit_cents"),
+                        normalizeSnapshotText(readString(json, "switch_strategy")),
+                        readInteger(json, "remaining_annual_months_excluding_current"),
+                        json.has("old_period_time_zone") && !json.get("old_period_time_zone").isJsonPrimitive()
+                                ? null : normalizeSnapshotText(readString(json, "old_period_time_zone")),
+                        parseSnapshotTime(json, "old_period_start"),
+                        parseSnapshotTime(json, "old_period_end"));
+            }
+            if (!json.has("old_period_start")
                     || !json.has("old_period_end")
                     || !json.has("current_net_paid_cents")) {
                 return null;
             }
-            String sourceInvoiceId = normalizeSnapshotText(readString(json, "source_invoice_id"));
-            Integer netPaid = json.get("current_net_paid_cents").isJsonNull()
-                    ? null
-                    : json.get("current_net_paid_cents").getAsInt();
             return new ManualUpgradeQuoteSnapshot(
-                    sourceInvoiceId,
-                    netPaid,
-                    parseSnapshotTime(readString(json, "old_period_start")),
-                    parseSnapshotTime(readString(json, "old_period_end")));
+                    0,
+                    null,
+                    normalizeSnapshotText(readString(json, "source_invoice_id")),
+                    null,
+                    null,
+                    null,
+                    readInteger(json, "current_net_paid_cents"),
+                    readInteger(json, "credit_cents"),
+                    null,
+                    readInteger(json, "remaining_annual_months_excluding_current"),
+                    null,
+                    parseSnapshotTime(json, "old_period_start"),
+                    parseSnapshotTime(json, "old_period_end"));
         } catch (RuntimeException e) {
             throw new IllegalStateException("Invalid manual-upgrade quote snapshot", e);
         }
+    }
+
+    private static Integer readInteger(JsonObject json, String key) {
+        if (json == null || !json.has(key) || json.get(key).isJsonNull()) {
+            return null;
+        }
+        return json.get(key).getAsInt();
+    }
+
+    private void markManualUpgradeReviewRequired(RechargeOrderEntity order, String reason) {
+        rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getId, order.getId())
+                .set(RechargeOrderEntity::getStatus, "review_required")
+                .set(RechargeOrderEntity::getFailureReason, reason)
+                .set(RechargeOrderEntity::getUpdatedAt, LocalDateTime.now()));
     }
 
     private static String normalizeSnapshotText(String value) {
@@ -1161,14 +1377,17 @@ public class StripeBillingWebhookService {
                 : value;
     }
 
-    private static LocalDateTime parseSnapshotTime(String value) {
-        String normalized = normalizeSnapshotText(value);
-        return normalized == null ? null : LocalDateTime.parse(normalized);
+    private static LocalDateTime parseSnapshotTime(JsonObject json, String key) {
+        if (!json.has(key) || !json.get(key).isJsonPrimitive()) {
+            return null;
+        }
+        try {
+            return LocalDateTime.parse(json.get(key).getAsString());
+        } catch (java.time.format.DateTimeParseException invalidPeriod) {
+            return null;
+        }
     }
 
-    private static boolean sameTime(LocalDateTime expected, LocalDateTime actual) {
-        return expected == null ? actual == null : expected.equals(actual);
-    }
 
     private int resolveInvoiceNetPaidCents(Invoice invoice) throws StripeException {
         if (invoice == null) {
@@ -1206,27 +1425,27 @@ public class StripeBillingWebhookService {
         return subscription.update(params, options);
     }
 
-    static ManualUpgradeSwitchStrategy resolveManualUpgradeSwitchStrategy(
+    static String resolveManualUpgradeChargeType(
             RechargeOrderEntity order,
             SubscriptionPlanEntity currentPlan,
-            SubscriptionPlanEntity targetPlan,
-            LocalDateTime nowUtc) {
+            SubscriptionPlanEntity targetPlan) {
         String currentInterval = currentPlan == null ? null : currentPlan.getBillingInterval();
         String targetInterval = targetPlan == null ? null : targetPlan.getBillingInterval();
         String chargeType = order == null ? null : order.getUpgradeChargeType();
         Integer chargedAmount = order == null
                 ? null
                 : (order.getQuotedAmountCents() != null ? order.getQuotedAmountCents() : order.getPriceCents());
-        boolean targetAnnualFullAmount = "year".equals(currentInterval)
-                && "year".equals(targetInterval)
-                && targetPlan != null
-                && targetPlan.getPriceCents() != null
-                && chargedAmount != null
-                && chargedAmount.intValue() == targetPlan.getPriceCents();
-        if (targetAnnualFullAmount) {
-            chargeType = "annual_full";
-        } else if (chargeType == null || chargeType.isBlank()) {
-            if ("month".equals(currentInterval) && "month".equals(targetInterval)) {
+        if (chargeType == null || chargeType.isBlank()) {
+            // 历史订单没有显式策略时才按金额/周期兼容推断；新订单已有明确策略，不能再仅凭金额相等重判。
+            boolean targetAnnualFullAmount = "year".equals(currentInterval)
+                    && "year".equals(targetInterval)
+                    && targetPlan != null
+                    && targetPlan.getPriceCents() != null
+                    && chargedAmount != null
+                    && chargedAmount.intValue() == targetPlan.getPriceCents();
+            if (targetAnnualFullAmount) {
+                chargeType = "annual_full";
+            } else if ("month".equals(currentInterval) && "month".equals(targetInterval)) {
                 chargeType = "monthly_full";
             } else if ("month".equals(currentInterval) && "year".equals(targetInterval)) {
                 chargeType = "annual_full";
@@ -1234,6 +1453,15 @@ public class StripeBillingWebhookService {
                 chargeType = "annual_diff";
             }
         }
+        return chargeType;
+    }
+
+    static ManualUpgradeSwitchStrategy resolveManualUpgradeSwitchStrategy(
+            RechargeOrderEntity order,
+            SubscriptionPlanEntity currentPlan,
+            SubscriptionPlanEntity targetPlan,
+            LocalDateTime nowUtc) {
+        String chargeType = resolveManualUpgradeChargeType(order, currentPlan, targetPlan);
         if ("monthly_full".equals(chargeType)) {
             return new ManualUpgradeSwitchStrategy(
                     ManualUpgradeSwitchMode.RESET_CYCLE_WITH_TRIAL,
@@ -2818,6 +3046,22 @@ public class StripeBillingWebhookService {
 
     Charge retrieveStripeCharge(String chargeId) throws StripeException {
         return Charge.retrieve(chargeId);
+    }
+
+    Session retrieveStripeCheckoutSession(String sessionId) throws StripeException {
+        return Session.retrieve(sessionId);
+    }
+
+    PaymentIntent retrieveStripePaymentIntent(String paymentIntentId) throws StripeException {
+        return PaymentIntent.retrieve(paymentIntentId);
+    }
+
+    List<Invoice> listStripeCustomerInvoices(String customerId) throws StripeException {
+        var invoices = Invoice.list(com.stripe.param.InvoiceListParams.builder()
+                .setCustomer(customerId)
+                .setLimit(100L)
+                .build());
+        return invoices == null || invoices.getData() == null ? List.of() : invoices.getData();
     }
 
     private void markAddonOrderRefunded(

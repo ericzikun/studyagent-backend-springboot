@@ -125,8 +125,25 @@ public class SubscriptionPriceRolloutService {
                                   Map<String, String> backfill) {
     }
 
-    /** Schedule phase 的可重建投影：start/end（epoch 秒）、price、quantity。 */
-    public record PhaseSpec(Long start, Long end, String priceId, Long quantity) {
+    /** Schedule phase 的可重建投影：start/end（epoch 秒）、price、quantity、phase 自身 trial_end。 */
+    public record PhaseSpec(Long start, Long end, String priceId, Long quantity, Long trialEnd) {
+        public PhaseSpec(Long start, Long end, String priceId, Long quantity) {
+            this(start, end, priceId, quantity, null);
+        }
+    }
+
+    private record PhasePreparation(
+            List<PhaseSpec> preimage,
+            List<PhaseSpec> merged,
+            Long preservedSubscriptionTrialEnd,
+            String conflictReason) {
+        boolean conflict() {
+            return conflictReason != null;
+        }
+
+        static PhasePreparation conflict(String reason) {
+            return new PhasePreparation(List.of(), List.of(), null, reason);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -399,12 +416,23 @@ public class SubscriptionPriceRolloutService {
             return ApplyOutcome.CONFLICT;
         }
         // 超时重试防重复：重读实际 Schedule，目标 phase 已在则直接视为已安排。
+        Long quantity = item.getQuantity() == null ? 1L : item.getQuantity();
         String existingScheduleId = subscription.getSchedule();
         SubscriptionSchedule schedule = isBlank(existingScheduleId)
                 ? null
                 : retrieveRolloutScheduleOrNull(existingScheduleId);
+        long nowEpoch = Instant.now().getEpochSecond();
         if (schedule != null && scheduleHasTargetPhase(schedule, row.getTargetPriceId(),
                 row.getEffectiveAt().toEpochSecond(ZoneOffset.UTC))) {
+            PhasePreparation retryCheck = preparePhases(schedule, subscription, row, quantity, periodEnd, nowEpoch);
+            if (retryCheck.conflict()) {
+                markRow(row, STATUS_CONFLICT, "trial_end_conflict:" + retryCheck.conflictReason(), row.getSnapshotJson());
+                return ApplyOutcome.CONFLICT;
+            }
+            if (trialEndWouldChangeWithoutWrite(schedule, retryCheck.preimage())) {
+                markRow(row, STATUS_CONFLICT, "trial_end_conflict:trial_end_missing_on_schedule", row.getSnapshotJson());
+                return ApplyOutcome.CONFLICT;
+            }
             markRow(row, STATUS_SCHEDULED, "already_written", row.getSnapshotJson());
             return ApplyOutcome.NOOP;
         }
@@ -413,7 +441,6 @@ public class SubscriptionPriceRolloutService {
         String effectiveEpoch = Long.toString(periodEnd);
         String idempotencyKey = String.join(":", "rollout", row.getBatchId(),
                 row.getStripeSubscriptionId(), row.getTargetPriceId(), effectiveEpoch);
-        Long quantity = item.getQuantity() == null ? 1L : item.getQuantity();
         if (schedule == null) {
             call.pendingWrite=true;
             schedule = createRolloutSchedule(subscription.getId(),
@@ -438,8 +465,14 @@ public class SubscriptionPriceRolloutService {
             markRow(row, STATUS_CONFLICT, "intro_trial_schedule_shape", null);
             return ApplyOutcome.CONFLICT;
         }
-        int replacedIndex = indexOfPhaseAt(preimage, periodEnd);
-        List<PhaseSpec> merged = mergePhases(schedule, subscription, row, quantity, periodEnd);
+        PhasePreparation preparation = preparePhases(schedule, subscription, row, quantity, periodEnd, nowEpoch);
+        if (preparation.conflict()) {
+            markRow(row, STATUS_CONFLICT, "trial_end_conflict:" + preparation.conflictReason(), null);
+            return ApplyOutcome.CONFLICT;
+        }
+        List<PhaseSpec> normalizedPreimage = preparation.preimage();
+        List<PhaseSpec> merged = preparation.merged();
+        int replacedIndex = indexOfPhaseAt(normalizedPreimage, periodEnd);
         Map<String, String> metadata = new LinkedHashMap<>();
         if (schedule.getMetadata() != null) {
             metadata.putAll(schedule.getMetadata());
@@ -462,11 +495,205 @@ public class SubscriptionPriceRolloutService {
         SubscriptionSchedule updated = updateRolloutSchedule(schedule, params, idempotencyKey);
         call.pendingWrite=false;
         Map<String, Object> preimageSnapshot = new LinkedHashMap<>();
+        preimageSnapshot.put("snapshot_version", 2);
         preimageSnapshot.put("schedule_id", updated.getId());
-        preimageSnapshot.put("preimage_phases", preimage);
+        preimageSnapshot.put("preimage_phases", normalizedPreimage);
+        preimageSnapshot.put("applied_phases", merged);
         preimageSnapshot.put("replaced_phase_index", replacedIndex);
-        markRow(row, STATUS_SCHEDULED, null, GSON.toJson(preimageSnapshot));
+        String snapshotJson = GSON.toJson(preimageSnapshot);
+        if (!rolloutReadbackMatches(updated.getId(), row, subscription, merged, periodEnd,
+                preparation.preservedSubscriptionTrialEnd())) {
+            markRow(row, STATUS_FAILED, "readback_verification_failed", snapshotJson);
+            return ApplyOutcome.FAILED;
+        }
+        markRow(row, STATUS_SCHEDULED, null, snapshotJson);
         return supersededCount > 0 ? ApplyOutcome.SUPERSEDED : ApplyOutcome.SCHEDULED;
+    }
+
+    private boolean trialEndWouldChangeWithoutWrite(
+            SubscriptionSchedule schedule, List<PhaseSpec> normalized) {
+        List<PhaseSpec> remote = schedulePhases(schedule);
+        if (remote.size() != normalized.size()) {
+            return true;
+        }
+        for (int i = 0; i < remote.size(); i++) {
+            if (!Objects.equals(remote.get(i).trialEnd(), normalized.get(i).trialEnd())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private PhasePreparation preparePhases(SubscriptionSchedule schedule,
+                                           Subscription subscription,
+                                           SubscriptionPriceRolloutEntity row,
+                                           Long quantity,
+                                           Long effective,
+                                           long nowEpoch) {
+        List<PhaseSpec> existing = schedulePhases(schedule);
+        if (existing.isEmpty()) {
+            Long currentStart = subscription.getCurrentPeriodStart() == null
+                    ? nowEpoch
+                    : subscription.getCurrentPeriodStart();
+            ScheduleTrialEndGuard.Resolution trial = ScheduleTrialEndGuard.resolve(
+                    nowEpoch,
+                    subscription.getStatus(),
+                    subscription.getTrialEnd(),
+                    currentStart,
+                    effective,
+                    null);
+            if (trial.conflict()) {
+                return PhasePreparation.conflict(trial.conflictReason());
+            }
+            List<PhaseSpec> merged = List.of(
+                    new PhaseSpec(currentStart, effective, row.getSourcePriceId(), quantity, trial.preservedTrialEnd()),
+                    new PhaseSpec(effective, null, row.getTargetPriceId(), quantity, null));
+            return new PhasePreparation(List.of(), merged, trial.preservedTrialEnd(), null);
+        }
+        int currentIndex = currentPhaseIndex(existing, subscription, effective, nowEpoch);
+        List<PhaseSpec> normalized = new ArrayList<>();
+        Long preservedCurrentTrial = null;
+        for (int i = 0; i < existing.size(); i++) {
+            PhaseSpec phase = existing.get(i);
+            ScheduleTrialEndGuard.Resolution trial;
+            if (i == currentIndex) {
+                trial = ScheduleTrialEndGuard.resolve(
+                        nowEpoch,
+                        subscription.getStatus(),
+                        subscription.getTrialEnd(),
+                        phase.start(),
+                        phase.end(),
+                        phase.trialEnd());
+            } else {
+                trial = ScheduleTrialEndGuard.resolveExistingPhase(
+                        nowEpoch, phase.start(), phase.end(), phase.trialEnd());
+            }
+            if (trial.conflict()) {
+                return PhasePreparation.conflict(trial.conflictReason());
+            }
+            if (i == currentIndex) {
+                preservedCurrentTrial = trial.preservedTrialEnd();
+            }
+            normalized.add(new PhaseSpec(
+                    phase.start(), phase.end(), phase.priceId(), phase.quantity(), trial.preservedTrialEnd()));
+        }
+        List<PhaseSpec> merged = mergeNormalizedPhases(normalized, row, quantity, effective);
+        if (merged == null) {
+            return PhasePreparation.conflict("trial_end_truncated");
+        }
+        return new PhasePreparation(normalized, merged, preservedCurrentTrial, null);
+    }
+
+    private int currentPhaseIndex(List<PhaseSpec> phases, Subscription subscription,
+                                  Long effective, long nowEpoch) {
+        Long periodStart = subscription.getCurrentPeriodStart();
+        for (int i = 0; i < phases.size(); i++) {
+            PhaseSpec phase = phases.get(i);
+            if (phase.start() != null && phase.end() != null
+                    && phase.start() <= nowEpoch && nowEpoch < phase.end()
+                    && (periodStart == null || phase.start().equals(periodStart))) {
+                return i;
+            }
+        }
+        for (int i = 0; i < phases.size(); i++) {
+            if (Objects.equals(phases.get(i).end(), effective)
+                    && (periodStart == null || Objects.equals(phases.get(i).start(), periodStart))) {
+                return i;
+            }
+        }
+        for (int i = 0; i < phases.size(); i++) {
+            if (Objects.equals(phases.get(i).end(), effective)) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    private List<PhaseSpec> mergeNormalizedPhases(List<PhaseSpec> existing,
+                                                  SubscriptionPriceRolloutEntity row,
+                                                  Long quantity,
+                                                  Long effective) {
+        List<PhaseSpec> merged = new ArrayList<>();
+        boolean targetInserted = false;
+        for (PhaseSpec phase : existing) {
+            if (phase.end() != null && phase.end() <= effective) {
+                merged.add(phase);
+            } else if (phase.start() >= effective) {
+                if (!targetInserted) {
+                    if (phase.start().equals(effective)) {
+                        merged.add(new PhaseSpec(effective, phase.end(), row.getTargetPriceId(),
+                                phase.quantity(), phase.trialEnd()));
+                    } else {
+                        merged.add(new PhaseSpec(effective, phase.start(), row.getTargetPriceId(), quantity, null));
+                        merged.add(phase);
+                    }
+                } else {
+                    merged.add(phase);
+                }
+                targetInserted = true;
+            } else {
+                // 跨越生效点的当前段：截断到生效点；若截断会切掉仍有效的 trial_end 则冲突。
+                if (phase.trialEnd() != null && phase.trialEnd() > effective) {
+                    return null;
+                }
+                merged.add(new PhaseSpec(phase.start(), effective, phase.priceId(),
+                        phase.quantity(), phase.trialEnd()));
+                if (!targetInserted) {
+                    Long nextStart = nextPhaseStartAfter(existing, effective);
+                    merged.add(new PhaseSpec(effective, nextStart, row.getTargetPriceId(), quantity, null));
+                    targetInserted = true;
+                }
+            }
+        }
+        if (!targetInserted) {
+            merged.add(new PhaseSpec(effective, null, row.getTargetPriceId(), quantity, null));
+        }
+        return merged;
+    }
+
+    private boolean rolloutReadbackMatches(String scheduleId,
+                                           SubscriptionPriceRolloutEntity row,
+                                           Subscription beforeSubscription,
+                                           List<PhaseSpec> expectedPhases,
+                                           Long effective,
+                                           Long preservedSubscriptionTrialEnd) {
+        try {
+            SubscriptionSchedule readback = retrieveRolloutScheduleOrNull(scheduleId);
+            Subscription readbackSubscription = retrieveRolloutSubscription(row.getStripeSubscriptionId());
+            if (readback == null || readbackSubscription == null) {
+                return false;
+            }
+            List<PhaseSpec> actual = schedulePhases(readback);
+            if (actual.size() != expectedPhases.size()) {
+                return false;
+            }
+            for (int i = 0; i < expectedPhases.size(); i++) {
+                PhaseSpec expected = expectedPhases.get(i);
+                PhaseSpec got = actual.get(i);
+                if (!Objects.equals(expected.start(), got.start())
+                        || !Objects.equals(expected.end(), got.end())
+                        || !Objects.equals(expected.priceId(), got.priceId())
+                        || !Objects.equals(expected.quantity(), got.quantity())
+                        || !Objects.equals(expected.trialEnd(), got.trialEnd())) {
+                    return false;
+                }
+            }
+            if (!Objects.equals(beforeSubscription.getCurrentPeriodStart(), readbackSubscription.getCurrentPeriodStart())
+                    || !Objects.equals(beforeSubscription.getCurrentPeriodEnd(), readbackSubscription.getCurrentPeriodEnd())) {
+                return false;
+            }
+            if (preservedSubscriptionTrialEnd != null
+                    && !Objects.equals(readbackSubscription.getTrialEnd(), preservedSubscriptionTrialEnd)) {
+                return false;
+            }
+            SubscriptionItem item = singleItemOrNull(readbackSubscription);
+            return item != null && item.getPrice() != null
+                    && Objects.equals(item.getPrice().getId(), row.getSourcePriceId());
+        } catch (StripeException | RuntimeException e) {
+            log.warn("rollout apply readback failed: sub={}, schedule={}",
+                    row.getStripeSubscriptionId(), scheduleId, e);
+            return false;
+        }
     }
 
     private boolean isIntroTrialRollout(SubscriptionPriceRolloutEntity row) {
@@ -630,6 +857,9 @@ public class SubscriptionPriceRolloutService {
             if (phase.end() != null) {
                 phaseBuilder.setEndDate(phase.end());
             }
+            if (phase.trialEnd() != null) {
+                phaseBuilder.setTrialEnd(phase.trialEnd());
+            }
             if (targetPriceId.equals(phase.priceId()) && targetCurrency != null) {
                 phaseBuilder.setCurrency(targetCurrency);
             }
@@ -653,7 +883,8 @@ public class SubscriptionPriceRolloutService {
             }
             SubscriptionSchedule.Phase.Item item = phase.getItems().get(0);
             phases.add(new PhaseSpec(phase.getStartDate(), phase.getEndDate(),
-                    item.getPrice(), item.getQuantity() == null ? 1L : item.getQuantity()));
+                    item.getPrice(), item.getQuantity() == null ? 1L : item.getQuantity(),
+                    phase.getTrialEnd()));
         }
         return phases;
     }
@@ -706,6 +937,18 @@ public class SubscriptionPriceRolloutService {
                 if (schedule != null && scheduleHasTargetPhase(schedule, row.getTargetPriceId(),
                         row.getEffectiveAt() == null ? null
                                 : row.getEffectiveAt().toEpochSecond(ZoneOffset.UTC))) {
+                    Long periodEnd = subscription.getCurrentPeriodEnd();
+                    Long quantity = item == null || item.getQuantity() == null ? 1L : item.getQuantity();
+                    PhasePreparation preparation = periodEnd == null
+                            ? PhasePreparation.conflict("current_period_invalid")
+                            : preparePhases(schedule, subscription, row, quantity, periodEnd,
+                            Instant.now().getEpochSecond());
+                    if (preparation.conflict()) {
+                        markRow(row, STATUS_FAILED, "trial_end_conflict:" + preparation.conflictReason(),
+                                row.getSnapshotJson());
+                        failed++;
+                        continue;
+                    }
                     scheduled++;
                     continue;
                 }
@@ -772,7 +1015,55 @@ public class SubscriptionPriceRolloutService {
                     cancelled++;
                     continue;
                 }
-                List<PhaseSpec> phases = readPreimagePhases(preimage.get("preimage_phases"));
+                Long snapshotVersion = toLong(preimage.get("snapshot_version"));
+                boolean versionedSnapshot = snapshotVersion != null && snapshotVersion >= 2;
+                List<PhaseSpec> rawPreimage = readPreimagePhases(preimage.get("preimage_phases"), versionedSnapshot);
+                if (preimage.get("preimage_phases") instanceof List<?> rawList
+                        && !rawList.isEmpty() && rawPreimage.isEmpty()) {
+                    markRow(row, mutationFailureStatus(row, call), "preimage_unreadable", row.getSnapshotJson());
+                    failed++;
+                    continue;
+                }
+                Long effective = row.getEffectiveAt() == null
+                        ? null
+                        : row.getEffectiveAt().toEpochSecond(ZoneOffset.UTC);
+                Subscription subscription = retrieveRolloutSubscription(row.getStripeSubscriptionId());
+                if (subscription == null) {
+                    markRow(row, mutationFailureStatus(row, call), "preimage_trial_end_unknown:subscription_missing",
+                            row.getSnapshotJson());
+                    failed++;
+                    continue;
+                }
+                if (!Objects.equals(subscription.getSchedule(), schedule.getId())) {
+                    markRow(row, mutationFailureStatus(row, call), "schedule_subscription_binding_mismatch",
+                            row.getSnapshotJson());
+                    failed++;
+                    continue;
+                }
+                if (schedule.getMetadata() == null
+                        || !Objects.equals(schedule.getMetadata().get("rollout_batch"), row.getBatchId())) {
+                    markRow(row, mutationFailureStatus(row, call), "rollout_batch_mismatch",
+                            row.getSnapshotJson());
+                    failed++;
+                    continue;
+                }
+                RestorePhases restore = resolveRestorePhases(
+                        rawPreimage, versionedSnapshot, schedule, subscription, effective,
+                        Instant.now().getEpochSecond());
+                if (restore.conflict()) {
+                    markRow(row, mutationFailureStatus(row, call),
+                            "preimage_trial_end_unknown:" + restore.conflictReason(), row.getSnapshotJson());
+                    failed++;
+                    continue;
+                }
+                List<PhaseSpec> phases = restore.phases();
+                List<PhaseSpec> expectedApplied = readExpectedAppliedPhases(
+                        preimage.get("applied_phases"), restore.phases(), subscription, row, effective);
+                if (expectedApplied == null || !rolloutPhasesMatch(schedule, expectedApplied)) {
+                    markRow(row, mutationFailureStatus(row, call), "remote_schedule_changed", row.getSnapshotJson());
+                    failed++;
+                    continue;
+                }
                 Map<String, String> metadata = new LinkedHashMap<>();
                 if (schedule.getMetadata() != null) {
                     metadata.putAll(schedule.getMetadata());
@@ -790,9 +1081,16 @@ public class SubscriptionPriceRolloutService {
                     continue;
                 }
                 call.pendingWrite=true;
-                updateRolloutSchedule(schedule, params,
+                SubscriptionSchedule updated = updateRolloutSchedule(schedule, params,
                         "rollout-cancel:" + row.getBatchId() + ":" + row.getStripeSubscriptionId());
                 call.pendingWrite=false;
+                SubscriptionSchedule readback = retrieveRolloutScheduleOrNull(
+                        updated == null || updated.getId() == null ? schedule.getId() : updated.getId());
+                if (!rolloutPhasesMatch(readback, phases)) {
+                    markRow(row, mutationFailureStatus(row, call), "readback_verification_failed", row.getSnapshotJson());
+                    failed++;
+                    continue;
+                }
                 markRow(row, STATUS_CANCELLED, null, row.getSnapshotJson());
                 cancelled++;
             } catch (StripeException e) {
@@ -809,8 +1107,184 @@ public class SubscriptionPriceRolloutService {
         return new CancelSummary(batchId, cancelled, failed, noop);
     }
 
+    private List<PhaseSpec> readExpectedAppliedPhases(
+            Object rawApplied,
+            List<PhaseSpec> restoredPreimage,
+            Subscription subscription,
+            SubscriptionPriceRolloutEntity row,
+            Long effective) {
+        if (rawApplied instanceof List<?> rawList && !rawList.isEmpty()) {
+            List<PhaseSpec> parsed = readPreimagePhases(rawApplied, true);
+            return parsed.size() == rawList.size() ? parsed : null;
+        }
+        if (effective == null) {
+            return null;
+        }
+        SubscriptionItem item = singleItemOrNull(subscription);
+        Long quantity = item == null || item.getQuantity() == null ? 1L : item.getQuantity();
+        List<PhaseSpec> merged = new ArrayList<>();
+        boolean targetInserted = false;
+        for (PhaseSpec phase : restoredPreimage) {
+            if (phase.end() != null && phase.end() <= effective) {
+                merged.add(phase);
+            } else if (phase.start() >= effective) {
+                if (!targetInserted) {
+                    if (phase.start().equals(effective)) {
+                        merged.add(new PhaseSpec(effective, phase.end(), row.getTargetPriceId(),
+                                phase.quantity(), phase.trialEnd()));
+                    } else {
+                        merged.add(new PhaseSpec(effective, phase.start(), row.getTargetPriceId(), quantity, null));
+                        merged.add(phase);
+                    }
+                } else {
+                    merged.add(phase);
+                }
+                targetInserted = true;
+            } else {
+                if (phase.trialEnd() != null && phase.trialEnd() > effective) {
+                    return null;
+                }
+                merged.add(new PhaseSpec(phase.start(), effective, phase.priceId(),
+                        phase.quantity(), phase.trialEnd()));
+                if (!targetInserted) {
+                    Long nextStart = nextPhaseStartAfter(restoredPreimage, effective);
+                    merged.add(new PhaseSpec(effective, nextStart, row.getTargetPriceId(), quantity, null));
+                    targetInserted = true;
+                }
+            }
+        }
+        if (!targetInserted) {
+            merged.add(new PhaseSpec(effective, null, row.getTargetPriceId(), quantity, null));
+        }
+        return merged;
+    }
+
+    private record RestorePhases(List<PhaseSpec> phases, String conflictReason) {
+        boolean conflict() {
+            return conflictReason != null;
+        }
+
+        static RestorePhases conflict(String reason) {
+            return new RestorePhases(List.of(), reason);
+        }
+    }
+
+    private boolean remoteScheduleStillRolloutState(
+            SubscriptionSchedule schedule,
+            SubscriptionPriceRolloutEntity row,
+            Long effective) {
+        List<PhaseSpec> remote = schedulePhases(schedule);
+        boolean targetFound = false;
+        for (PhaseSpec phase : remote) {
+            if (effective != null && phase.start() != null && phase.start() >= effective) {
+                if (!Objects.equals(phase.priceId(), row.getTargetPriceId())
+                        || !phase.start().equals(effective)) {
+                    return false;
+                }
+                targetFound = true;
+            }
+        }
+        return targetFound;
+    }
+
+    private RestorePhases resolveRestorePhases(
+            List<PhaseSpec> preimage,
+            boolean versionedSnapshot,
+            SubscriptionSchedule currentSchedule,
+            Subscription subscription,
+            Long effective,
+            long nowEpoch) {
+        List<PhaseSpec> restored = new ArrayList<>();
+        List<PhaseSpec> remotePhases = schedulePhases(currentSchedule);
+        for (PhaseSpec phase : preimage) {
+            boolean currentPhase = isCurrentRestorePhase(phase, subscription, effective, nowEpoch);
+            ScheduleTrialEndGuard.Resolution trial;
+            if (versionedSnapshot) {
+                trial = currentPhase
+                        ? ScheduleTrialEndGuard.resolve(
+                        nowEpoch,
+                        subscription.getStatus(),
+                        subscription.getTrialEnd(),
+                        phase.start(),
+                        phase.end(),
+                        phase.trialEnd())
+                        : ScheduleTrialEndGuard.resolveExistingPhase(
+                        nowEpoch, phase.start(), phase.end(), phase.trialEnd());
+                if (trial.conflict()) {
+                    return RestorePhases.conflict(trial.conflictReason());
+                }
+                if (!Objects.equals(trial.preservedTrialEnd(), phase.trialEnd())) {
+                    return RestorePhases.conflict("trial_end_would_be_lost");
+                }
+            } else {
+                PhaseSpec remoteMatch = null;
+                for (PhaseSpec remote : remotePhases) {
+                    if (Objects.equals(remote.start(), phase.start())
+                            && Objects.equals(remote.end(), phase.end())
+                            && Objects.equals(remote.priceId(), phase.priceId())) {
+                        remoteMatch = remote;
+                        break;
+                    }
+                }
+                if (remoteMatch == null) {
+                    return RestorePhases.conflict("remote_phase_mismatch");
+                }
+                trial = currentPhase
+                        ? ScheduleTrialEndGuard.resolve(
+                        nowEpoch,
+                        subscription.getStatus(),
+                        subscription.getTrialEnd(),
+                        phase.start(),
+                        phase.end(),
+                        remoteMatch.trialEnd())
+                        : ScheduleTrialEndGuard.resolveExistingPhase(
+                        nowEpoch, phase.start(), phase.end(), remoteMatch.trialEnd());
+                if (trial.conflict()) {
+                    return RestorePhases.conflict(trial.conflictReason());
+                }
+            }
+            restored.add(new PhaseSpec(
+                    phase.start(), phase.end(), phase.priceId(), phase.quantity(), trial.preservedTrialEnd()));
+        }
+        return new RestorePhases(restored, null);
+    }
+
+    private boolean isCurrentRestorePhase(
+            PhaseSpec phase, Subscription subscription, Long effective, long nowEpoch) {
+        if (phase.end() != null && Objects.equals(phase.end(), subscription.getCurrentPeriodEnd())) {
+            return true;
+        }
+        if (effective != null && Objects.equals(phase.end(), effective)) {
+            return true;
+        }
+        return phase.start() != null && phase.end() != null
+                && phase.start() <= nowEpoch && nowEpoch < phase.end();
+    }
+
+    private boolean rolloutPhasesMatch(SubscriptionSchedule schedule, List<PhaseSpec> expected) {
+        if (schedule == null) {
+            return expected.isEmpty();
+        }
+        List<PhaseSpec> actual = schedulePhases(schedule);
+        if (actual.size() != expected.size()) {
+            return false;
+        }
+        for (int i = 0; i < expected.size(); i++) {
+            PhaseSpec want = expected.get(i);
+            PhaseSpec got = actual.get(i);
+            if (!Objects.equals(want.start(), got.start())
+                    || !Objects.equals(want.end(), got.end())
+                    || !Objects.equals(want.priceId(), got.priceId())
+                    || !Objects.equals(want.quantity(), got.quantity())
+                    || !Objects.equals(want.trialEnd(), got.trialEnd())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     @SuppressWarnings("unchecked")
-    private List<PhaseSpec> readPreimagePhases(Object raw) {
+    private List<PhaseSpec> readPreimagePhases(Object raw, boolean versionedSnapshot) {
         List<PhaseSpec> phases = new ArrayList<>();
         if (!(raw instanceof List<?> list)) {
             return phases;
@@ -824,10 +1298,11 @@ public class SubscriptionPriceRolloutService {
             Long end = toLong(entryMap.get("end"));
             String priceId = entryMap.get("priceId") == null ? null : String.valueOf(entryMap.get("priceId"));
             Long quantity = toLong(entryMap.get("quantity"));
+            Long trialEnd = versionedSnapshot ? toLong(entryMap.get("trialEnd")) : null;
             if (start == null || priceId == null) {
                 continue;
             }
-            phases.add(new PhaseSpec(start, end, priceId, quantity == null ? 1L : quantity));
+            phases.add(new PhaseSpec(start, end, priceId, quantity == null ? 1L : quantity, trialEnd));
         }
         return phases;
     }

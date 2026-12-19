@@ -2958,6 +2958,27 @@ class StripeBillingWebhookServiceTest {
     }
 
     @Test
+    void annualResetFreezesTheVerifiedMonthlyReceiptAndPriceBeforeSwitching() {
+        var harness = new AnnualSwitchHarness();
+        var order = harness.order;
+        order.setUpgradeChargeType("annual_full");
+        order.setBizContext("""
+                {"old_period_time_zone":"UTC","subscription_latest_invoice_id":null,"credit_cents":0}
+                """);
+        var item = harness.subscription.getItems().getData().get(0);
+        item.getPrice().setId("price_month");
+        harness.subscription.setLatestInvoice("in_month");
+        var saved = com.google.gson.JsonParser.parseString(harness.service.annualResetEvidence(
+                order,harness.subscription,item)).getAsJsonObject();
+        assertEquals("in_month", saved.get("subscription_latest_invoice_id").getAsString());
+        assertEquals("price_month", saved.get("old_price_id").getAsString());
+        assertEquals(0, saved.get("credit_cents").getAsInt());
+        order.setBizContext(saved.toString());
+        harness.subscription.setLatestInvoice("in_different");
+        assertNull(harness.service.annualResetEvidence(order,harness.subscription,item));
+    }
+
+    @Test
     void annualFullManualUpgradeBuildsTrialBasedUpdateWithoutImmediateChargeFlags() {
         SubscriptionItem item = new SubscriptionItem();
         item.setId("si_test");

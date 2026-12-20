@@ -115,8 +115,12 @@ public class VerlaSseGateway {
         try {
             Long latest = restoreProgress(conversationId);
             if (latest == null) {
-                completeQuietly(em);
-                remove(conversationId, reg);
+                // A new conversation has no inbox event yet. Keep the emitter
+                // open so the first command event can be delivered live.
+                // There is nothing to replay, so it can leave replay mode now.
+                synchronized (reg.deliveryLock) {
+                    reg.replaying = false;
+                }
                 return em;
             }
             deliver(conversationId, List.of(reg), latest, replayAfter == 0L);

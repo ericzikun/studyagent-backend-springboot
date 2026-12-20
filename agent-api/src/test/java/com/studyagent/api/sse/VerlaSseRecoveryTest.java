@@ -15,6 +15,9 @@ import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyEmitter;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
@@ -61,6 +64,37 @@ class VerlaSseRecoveryTest {
         verify(redis).advance(42L, 54L, false);
         verify(inbox).findReplayByConversation(42L, 52L, 200);
         verifyNoMoreInteractions(inbox);
+    }
+
+    @Test
+    void keepsNewConversationEmitterOpenUntilFirstEvent() {
+        when(leases.open("user", 42L)).thenReturn("lease");
+        when(inbox.latestDelivery(42L)).thenReturn(null);
+        when(inbox.findReplayByConversation(42L, 0L, 200)).thenReturn(List.of(
+                VerlaEventInbox.builder()
+                        .id(100L)
+                        .deliverySeq(1L)
+                        .conversationId(42L)
+                        .eventType("AGENT_STARTED")
+                        .status(VerlaEventInbox.STATUS_PROCESSED)
+                        .build()));
+
+        SseEmitter emitter = gateway.register(42L, null, "user");
+        gateway.onProgress(42L, 1L);
+
+        @SuppressWarnings("unchecked")
+        var earlySendAttempts = (java.util.Set<ResponseBodyEmitter.DataWithMediaType>)
+                ReflectionTestUtils.getField(emitter, "earlySendAttempts");
+        assertThat(earlySendAttempts).isNotNull();
+        assertThat(earlySendAttempts.stream()
+                .map(ResponseBodyEmitter.DataWithMediaType::getData)
+                .filter(VerlaSseEventVO.class::isInstance)
+                .map(VerlaSseEventVO.class::cast)
+                .map(VerlaSseEventVO::id)
+                .toList()).containsExactly(1L);
+        assertThat(ReflectionTestUtils.getField(gateway, "emitters"))
+                .asInstanceOf(org.assertj.core.api.InstanceOfAssertFactories.MAP)
+                .containsKey(42L);
     }
 
     private VerlaEventInbox row(long seq) {

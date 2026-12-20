@@ -1,6 +1,9 @@
 package com.studyagent.infra.oss;
 
 import com.aliyun.oss.OSS;
+import com.aliyun.oss.model.CannedAccessControlList;
+import com.aliyun.oss.model.ObjectMetadata;
+import com.studyagent.service.application.verla.clone.KnowledgeImageStorage;
 import com.aliyun.oss.OSSClientBuilder;
 import com.aliyun.oss.OSSException;
 import com.aliyun.oss.ClientException;
@@ -31,7 +34,23 @@ import java.time.format.DateTimeFormatter;
 @Slf4j
 @Service
 @RequiredArgsConstructor
-public class OssService implements OssStorageService {
+public class OssService implements OssStorageService, KnowledgeImageStorage {
+    @Override
+    public void putPrivateImage(String key, byte[] bytes, String mime) {
+        ObjectMetadata metadata = new ObjectMetadata();
+        metadata.setObjectAcl(CannedAccessControlList.Private);
+        metadata.setContentType(mime);
+        metadata.setContentLength(bytes.length);
+        ossClient.putObject(ossConfig.getBucketName(), key, new ByteArrayInputStream(bytes), metadata);
+    }
+
+    @Override
+    public String signImage(String key) {
+        if (!isEnabled() || ossClient == null) return null;
+        var expires = new java.util.Date(System.currentTimeMillis() + 15 * 60_000L);
+        return ossClient.generatePresignedUrl(ossConfig.getBucketName(), key, expires).toString();
+    }
+
     
     private final OssConfig ossConfig;
     private final FileRepository fileRepository;

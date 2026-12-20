@@ -8,6 +8,7 @@ import com.studyagent.service.application.verla.VideoTutorSnapshotService;
 import com.studyagent.service.application.verla.dto.SendMessageResult;
 import com.studyagent.service.application.verla.dto.VideoTutorSnapshotView;
 import com.studyagent.service.application.verla.clone.CloneLessonStore;
+import com.studyagent.service.application.verla.clone.KnowledgeImageTool;
 import com.studyagent.service.application.verla.clone.VideoTutorCloneAgentService;
 import com.studyagent.service.application.verla.tts.VideoTutorTtsService;
 import com.studyagent.service.application.verla.entitlement.EntitlementService;
@@ -56,6 +57,7 @@ class VerlaVideoTutorHttpBindingTest {
     private VideoTutorCloneAgentService cloneAgent;
     private CloneLessonStore cloneStore;
     private MockMvc mockMvc;
+    private final KnowledgeImageTool knowledge = mock(KnowledgeImageTool.class);
 
     @BeforeEach
     void setUp() {
@@ -76,8 +78,25 @@ class VerlaVideoTutorHttpBindingTest {
         });
         mockMvc = MockMvcBuilders.standaloneSetup(new VerlaVideoTutorController(
                         turnOrchestrator, conversationService, snapshotService, messageRepository, ttsService,
-                        cloneAgent, cloneStore))
+                        cloneAgent, cloneStore, knowledge))
                 .build();
+    }
+
+    @Test
+    void knowledgeRoutesUseOwnedClassroomAndPersistPreference() throws Exception {
+        var lesson = mock(VerlaConversation.class);
+        when(lesson.getPrimaryIntent()).thenReturn("video_tutor");
+        when(conversationService.getOwned("user_1", 24L)).thenReturn(lesson);
+        var view = new KnowledgeImageTool.View(true, false, List.of(), null, 3);
+        when(knowledge.toggle(24L, "user_1", false)).thenReturn(view);
+        when(knowledge.read(24L, "user_1")).thenReturn(view);
+        String path = "/v1/verla/conversations/24/video-tutor/clone/knowledge-images";
+        mockMvc.perform(post(path).requestAttr("clerkUserId", "user_1")
+                        .contentType("application/json").content("{\"action\":\"disable\"}"))
+                .andExpect(jsonPath("$.data.automatic").value(false));
+        mockMvc.perform(get(path).requestAttr("clerkUserId", "user_1"))
+                .andExpect(jsonPath("$.data.remaining").value(3));
+        org.mockito.Mockito.verify(conversationService, org.mockito.Mockito.times(2)).getOwned("user_1", 24L);
     }
 
     @Test

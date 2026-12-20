@@ -17,6 +17,7 @@ import com.studyagent.service.application.verla.VerlaConversationService;
 import com.studyagent.service.application.verla.VerlaTurnOrchestrator;
 import com.studyagent.service.application.verla.VideoTutorSnapshotService;
 import com.studyagent.service.application.verla.clone.CloneLessonStore;
+import com.studyagent.service.application.verla.clone.KnowledgeImageTool;
 import com.studyagent.service.application.verla.clone.VideoTutorCloneAgentService;
 import com.studyagent.service.application.verla.tts.VideoTutorTtsService;
 import com.studyagent.service.domain.verla.VerlaConversation;
@@ -71,6 +72,7 @@ public class VerlaVideoTutorController {
     private final VideoTutorTtsService ttsService;
     private final VideoTutorCloneAgentService cloneAgent;
     private final CloneLessonStore cloneStore;
+    private final KnowledgeImageTool knowledgeImages;
     private final CloneRuns runs = new CloneRuns();
     private static final Gson GSON = new Gson();
 
@@ -189,6 +191,36 @@ public class VerlaVideoTutorController {
                 .body(body);
     }
 
+    public record KnowledgeAction(String action, String language) {}
+
+    private VerlaConversation ownedLesson(String user, Long cid) {
+        ensureLogin(user);
+        var conversation = conversationService.getOwned(user, cid);
+        if (!"video_tutor".equalsIgnoreCase(conversation.getPrimaryIntent())) throw new BusinessException(ApiCode.PARAM_ERROR);
+        return conversation;
+    }
+
+    @GetMapping("/{cid}/video-tutor/clone/knowledge-images")
+    public Result<KnowledgeImageTool.View> knowledgeGallery(
+            @RequestAttribute("clerkUserId") String user,
+            @VerlaPublicId(VerlaPublicIdType.CONVERSATION) @PathVariable Long cid) {
+        ownedLesson(user, cid);
+        return Result.success(knowledgeImages.read(cid, user));
+    }
+
+    @PostMapping("/{cid}/video-tutor/clone/knowledge-images")
+    public Result<KnowledgeImageTool.View> knowledgeAction(
+            @RequestAttribute("clerkUserId") String user,
+            @VerlaPublicId(VerlaPublicIdType.CONVERSATION) @PathVariable Long cid,
+            @RequestBody KnowledgeAction request) {
+        var lesson = ownedLesson(user, cid);
+        return Result.success(switch (String.valueOf(request.action())) {
+            case "enable", "disable" -> knowledgeImages.toggle(cid, user, "enable".equals(request.action()));
+            case "generate" -> knowledgeImages.manual(cid, user, request.language(), lesson.getTitle(), cloneStore.read(cid).messages());
+            default -> throw new BusinessException(ApiCode.PARAM_ERROR);
+        });
+    }
+
     /** clone 模式的刷新恢复：左栏消息 + 全部 TutorCommand。 */
     @GetMapping("/{cid}/video-tutor/clone/snapshot")
     public Result<Map<String, Object>> cloneSnapshot(
@@ -225,7 +257,7 @@ public class VerlaVideoTutorController {
             var run = runs.begin(cid, id);
             if (run == null) return ResponseEntity.status(HttpStatus.CONFLICT).build();
             try {
-                return prepareCloneTurn(cid, conversation, req, run);
+                return prepareCloneTurn(cid, conversation, req, run, clerkUserId);
             } catch (RuntimeException e) {
                 runs.end(cid, run);
                 throw e;
@@ -255,7 +287,7 @@ public class VerlaVideoTutorController {
     }
 
     private ResponseEntity<StreamingResponseBody> prepareCloneTurn(
-            Long cid, VerlaConversation conversation, VideoTutorCloneTurnRequest req, CloneRuns.Run run) {
+            Long cid, VerlaConversation conversation, VideoTutorCloneTurnRequest req, CloneRuns.Run run, String clerkUserId) {
         String message = req.getMessage() == null ? "" : req.getMessage().trim();
         if (message.length() > 2000) {
             message = message.substring(0, 2000);
@@ -296,7 +328,8 @@ public class VerlaVideoTutorController {
                 message,
                 req.getLanguage() == null || req.getLanguage().isBlank() ? "zh-CN" : req.getLanguage(),
                 req.getTeachingStyle(),
-                transcript, intent
+                transcript, intent, "video_tutor".equalsIgnoreCase(conversation.getPrimaryIntent())
+                        ? knowledgeImages.listener(cid, clerkUserId, req.getLanguage(), "START".equals(intent)) : null
         );
         StreamingResponseBody body = out -> {
             BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(out, StandardCharsets.UTF_8));

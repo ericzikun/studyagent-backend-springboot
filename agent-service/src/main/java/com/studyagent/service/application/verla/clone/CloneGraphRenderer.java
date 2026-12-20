@@ -17,7 +17,7 @@ import java.util.function.DoubleUnaryOperator;
  */
 public final class CloneGraphRenderer {
 
-    private static final List<String> PALETTE = List.of("#2D7FF9", "#D95C4A", "#2FA36B", "#7B61E1");
+    private static final List<String> PALETTE = List.of("#2852AC", "#AB432D", "#317463", "#69528C");
 
     private CloneGraphRenderer() {
     }
@@ -87,7 +87,9 @@ public final class CloneGraphRenderer {
             range = new double[]{range[0] - 1, range[1] + 1};
         }
 
-        double padL = 46, padR = 18, padT = 20, padB = 34;
+        // Reserve a band above the plot so the legend cannot cover a curve.
+        double padL = 48, padR = 20, padT = 18 + 22 * functions.size(), padB = 36;
+        if (padT + padB + 120 > height) height = (int) padT + 156;
         double plotW = width - padL - padR;
         double plotH = height - padT - padB;
         double[] dom = domain;
@@ -107,24 +109,24 @@ public final class CloneGraphRenderer {
                 .append(f(plotH)).append("\"/></clipPath>")
                 .append("<marker id=\"axisarrow\" viewBox=\"0 0 10 10\" refX=\"8\" refY=\"5\" markerWidth=\"7\" ")
                 .append("markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M1 1L9 5L1 9\" fill=\"none\" ")
-                .append("stroke=\"#1F2A44\" stroke-width=\"1.6\" stroke-linecap=\"round\"/></marker></defs>");
+                .append("stroke=\"#30394B\" stroke-width=\"1.6\" stroke-linecap=\"round\"/></marker></defs>");
 
         for (double x = Math.ceil(domain[0] / stepX) * stepX; x <= domain[1] + 1e-9; x += stepX) {
             double px = sx.applyAsDouble(x);
             svg.append("<line x1=\"").append(f(px)).append("\" y1=\"").append(f(padT)).append("\" x2=\"")
                     .append(f(px)).append("\" y2=\"").append(f(padT + plotH))
-                    .append("\" stroke=\"#E7DFC8\" stroke-width=\"1\"/>");
+                    .append("\" stroke=\"#E9E2D0\" stroke-width=\"1\"/>");
             svg.append("<text x=\"").append(f(px)).append("\" y=\"").append(f(padT + plotH + 17))
-                    .append("\" text-anchor=\"middle\" font-size=\"12\" fill=\"#7A7466\">")
+                    .append("\" text-anchor=\"middle\" font-size=\"14\" fill=\"#666155\">")
                     .append(esc(fmt(x))).append("</text>");
         }
         for (double y = Math.ceil(range[0] / stepY) * stepY; y <= range[1] + 1e-9; y += stepY) {
             double py = sy.applyAsDouble(y);
             svg.append("<line x1=\"").append(f(padL)).append("\" y1=\"").append(f(py)).append("\" x2=\"")
                     .append(f(padL + plotW)).append("\" y2=\"").append(f(py))
-                    .append("\" stroke=\"#E7DFC8\" stroke-width=\"1\"/>");
+                    .append("\" stroke=\"#E9E2D0\" stroke-width=\"1\"/>");
             svg.append("<text x=\"").append(f(padL - 9)).append("\" y=\"").append(f(py + 4))
-                    .append("\" text-anchor=\"end\" font-size=\"12\" fill=\"#7A7466\">")
+                    .append("\" text-anchor=\"end\" font-size=\"14\" fill=\"#666155\">")
                     .append(esc(fmt(y))).append("</text>");
         }
 
@@ -132,15 +134,15 @@ public final class CloneGraphRenderer {
         double axisX = sx.applyAsDouble(clamp(0, domain[0], domain[1]));
         svg.append("<line x1=\"").append(f(padL)).append("\" y1=\"").append(f(axisY)).append("\" x2=\"")
                 .append(f(padL + plotW)).append("\" y2=\"").append(f(axisY))
-                .append("\" stroke=\"#1F2A44\" stroke-width=\"1.6\" marker-end=\"url(#axisarrow)\"/>");
+                .append("\" stroke=\"#30394B\" stroke-width=\"1.6\" marker-end=\"url(#axisarrow)\"/>");
         svg.append("<line x1=\"").append(f(axisX)).append("\" y1=\"").append(f(padT + plotH)).append("\" x2=\"")
                 .append(f(axisX)).append("\" y2=\"").append(f(padT))
-                .append("\" stroke=\"#1F2A44\" stroke-width=\"1.6\" marker-end=\"url(#axisarrow)\"/>");
+                .append("\" stroke=\"#30394B\" stroke-width=\"1.6\" marker-end=\"url(#axisarrow)\"/>");
         svg.append("<text x=\"").append(f(padL + plotW - 4)).append("\" y=\"").append(f(axisY - 8))
-                .append("\" text-anchor=\"end\" font-size=\"14\" font-style=\"italic\" fill=\"#1F2A44\">")
+                .append("\" text-anchor=\"end\" font-size=\"14\" font-style=\"italic\" fill=\"#30394B\">")
                 .append(esc(str(spec, "xLabel", "x"))).append("</text>");
         svg.append("<text x=\"").append(f(axisX + 9)).append("\" y=\"").append(f(padT + 6))
-                .append("\" font-size=\"14\" font-style=\"italic\" fill=\"#1F2A44\">")
+                .append("\" font-size=\"14\" font-style=\"italic\" fill=\"#30394B\">")
                 .append(esc(str(spec, "yLabel", "y"))).append("</text>");
 
         svg.append("<g clip-path=\"url(#plotclip)\">");
@@ -184,12 +186,15 @@ public final class CloneGraphRenderer {
             try {
                 double px = sx.applyAsDouble(point.get("x").getAsDouble());
                 double py = sy.applyAsDouble(point.get("y").getAsDouble());
-                String color = str(point, "color", "#7B61E1");
+                String color = str(point, "color", "#AB432D");
                 svg.append("<circle cx=\"").append(f(px)).append("\" cy=\"").append(f(py))
                         .append("\" r=\"6\" fill=\"").append(color)
-                        .append("\" stroke=\"#FDFBF3\" stroke-width=\"2\"/>");
-                svg.append("<text x=\"").append(f(px + 9)).append("\" y=\"").append(f(py - 8))
-                        .append("\" font-size=\"14\" font-weight=\"700\" fill=\"#1F2A44\">")
+                        .append("\" stroke=\"#FFFBF0\" stroke-width=\"2\"/>");
+                boolean flip = px > padL + plotW * 0.72;
+                svg.append("<text text-anchor=\"").append(flip ? "end" : "start")
+                        .append("\" paint-order=\"stroke\" stroke=\"#FFFBF0\" stroke-width=\"4\" x=\"")
+                        .append(f(px + (flip ? -10 : 10))).append("\" y=\"").append(f(py < padT + 18 ? py + 20 : py - 10))
+                        .append("\" font-size=\"14\" font-weight=\"700\" fill=\"#30394B\">")
                         .append(esc(str(point, "label", ""))).append("</text>");
             } catch (Exception ignored) {
                 // 坏点跳过
@@ -198,13 +203,13 @@ public final class CloneGraphRenderer {
 
         for (int i = 0; i < legend.size(); i += 1) {
             Fn fn = legend.get(i);
-            double yy = padT + 14 + i * 18;
+            double yy = 16 + i * 22;
             svg.append("<g><line x1=\"").append(f(padL + 8)).append("\" y1=\"").append(f(yy))
                     .append("\" x2=\"").append(f(padL + 26)).append("\" y2=\"").append(f(yy))
                     .append("\" stroke=\"").append(fn.color)
                     .append("\" stroke-width=\"3\" stroke-linecap=\"round\"/>");
             svg.append("<text x=\"").append(f(padL + 32)).append("\" y=\"").append(f(yy + 4))
-                    .append("\" font-size=\"13\" font-weight=\"700\" fill=\"#1F2A44\">")
+                    .append("\" font-size=\"16\" font-weight=\"700\" fill=\"#30394B\">")
                     .append(esc(fn.label)).append("</text></g>");
         }
         svg.append("</svg>");

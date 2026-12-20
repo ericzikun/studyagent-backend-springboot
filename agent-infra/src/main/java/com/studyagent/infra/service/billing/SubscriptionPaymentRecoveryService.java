@@ -36,6 +36,7 @@ public class SubscriptionPaymentRecoveryService {
     private final SubscriptionRecoveryReplacementMapper replacements;
     private final SubscriptionPlanMapper plans;
     private final RechargeOrderMapper orders;
+    @Autowired private StripeWebhookEventMapper upgradeEvents;
     private final SubscriptionRecoveryStripeGateway stripe;
     private final PaymentRecoveryProperties config;
     private final PaymentRecoveryAccessService access;
@@ -329,13 +330,13 @@ public class SubscriptionPaymentRecoveryService {
                 boundary=start;source=intro.getPlanCode();original=schedule;
             }
         }
-        if(boundary==null)return invoiceHistorySource(snapshot);
+        if(boundary==null)return invoiceHistorySource(snapshot,user);
         if(line.getPeriod().getStart()<boundary)throw new IllegalStateException("RECOVERY_TRIAL_SOURCE_UNKNOWN:"+snapshot.invoice().getId());
         String actualSource=Objects.equals(line.getPeriod().getStart(),boundary)?source:"formal";
         var evidence=new LinkedHashMap<String,Object>();evidence.put("kind","historical_schedule");evidence.put("schedule",JsonParser.parseString(original.toJson()));evidence.put("first_formal_period_start",boundary);evidence.put("original_trial_source",source);evidence.put("source",actualSource);
         return new SourceProvenance(actualSource,evidence);
     }
-    private SourceProvenance invoiceHistorySource(SubscriptionRecoveryStripeGateway.Snapshot current){
+    private SourceProvenance invoiceHistorySource(SubscriptionRecoveryStripeGateway.Snapshot current, UserSubscriptionEntity user){
         String unknown="RECOVERY_TRIAL_SOURCE_UNKNOWN:"+current.invoice().getId();
         var history=new ArrayList<>(stripe.listInvoices(current.subscription().getId()));
         if(history.stream().noneMatch(i->Objects.equals(i.getId(),current.invoice().getId())))history.add(current.invoice());
@@ -377,7 +378,7 @@ public class SubscriptionPaymentRecoveryService {
                 prior=trial;first=formal;source=trial.plan().getPlanCode();
             }
         }
-        if(source==null)throw new IllegalStateException(unknown);
+        if(source==null)return manualTrialUpgradeSource(current,user,facts,formals,boundary);
         boolean firstPeriod=Objects.equals(boundary,current.lines().get(0).getPeriod().getStart());
         var target=planForPrice(current.lines().get(0).getPrice().getId());
         if(firstPeriod && (target==null || !Objects.equals(target.getPlanCode(),first.plan().getPlanCode())))throw new IllegalStateException("RECOVERY_TRIAL_SOURCE_AMBIGUOUS:"+current.invoice().getId());
@@ -385,6 +386,179 @@ public class SubscriptionPaymentRecoveryService {
         var evidence=new LinkedHashMap<String,Object>();evidence.put("kind","historical_invoice_pair");evidence.put("trial_invoice",sourceInvoiceProof(prior));evidence.put("first_formal_invoice",sourceInvoiceProof(first));
         evidence.put("first_formal_period_start",boundary);evidence.put("original_trial_source",source);evidence.put("source",actual);return new SourceProvenance(actual,evidence);
     }
+    // Early conversion is paid through a separate Checkout. Its zero invoice proves
+    // the period transition only; the completed order and captured charge prove payment.
+    private SourceProvenance manualTrialUpgradeSource(SubscriptionRecoveryStripeGateway.Snapshot current,
+            UserSubscriptionEntity user, List<SourceInvoice> facts, List<SourceInvoice> formals, long boundary) {
+        var invoice = current.invoice();
+        var unknown = new IllegalStateException("RECOVERY_TRIAL_SOURCE_UNKNOWN:" + invoice.getId());
+        if (user == null || user.getClerkUserId() == null || invoice.getCustomer() == null
+                || invoice.getSubscription() == null || !"subscription_cycle".equals(invoice.getBillingReason())
+                || !current.subscription().getId().equals(user.getStripeSubscriptionId())
+                || !invoice.getCustomer().equals(current.subscription().getCustomer())
+                || !invoice.getCustomer().equals(user.getStripeCustomerId())) throw unknown;
+        var trials = facts.stream().filter(f -> IntroTrialPlans.isIntroTrialPlanCode(f.plan().getPlanCode())).toList();
+        if (trials.size() != 1 || facts.size() != formals.size() + 1) throw unknown;
+        var trial = trials.get(0);
+        var trialCode = trial.plan().getPlanCode();
+        var recurring = trial.line().getPrice().getRecurring();
+        var period = trial.line().getPeriod();
+        if (IntroTrialPlans.isOneTimeProTrialPlanCode(trialCode)
+                || !"subscription_create".equals(trial.invoice().getBillingReason())
+                || !paidNormally(trial.invoice()) || !"week".equals(recurring.getInterval())
+                || !Long.valueOf(1).equals(recurring.getIntervalCount())
+                || period.getStart() >= boundary || boundary >= period.getEnd()
+                || !invoice.getCurrency().equals(trial.invoice().getCurrency())) throw unknown;
+        var metadata = current.subscription().getMetadata();
+        String original = metadata == null ? null : metadata.get("plan_code");
+        if (IntroTrialPlans.isIntroTrialPlanCode(original) && !trialCode.equals(original)) throw unknown;
+
+        var chain = formals.stream().sorted(Comparator.comparing(f -> f.line().getPeriod().getStart())).toList();
+        var zero = chain.get(0);
+        if (trial.invoice().getId() == null || chain.size() < 2 || !isSwitchInvoice(zero)
+                || !invoice.getId().equals(chain.get(chain.size()-1).invoice().getId())) throw unknown;
+        for (var f : chain) {
+            if (!invoice.getCurrency().equals(f.invoice().getCurrency())
+                    || !trial.line().getQuantity().equals(f.line().getQuantity())) throw unknown;
+        }
+
+        // Do not filter by effective time: Stripe may retain the same period start
+        // for several successive changes. Every completed hop must be accounted for.
+        var upgrades = orders.selectList(new LambdaQueryWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getClerkUserId, user.getClerkUserId())
+                .eq(RechargeOrderEntity::getStripeSubscriptionId, invoice.getSubscription())
+                .eq(RechargeOrderEntity::getOrderType, "subscription_upgrade_manual")
+                .eq(RechargeOrderEntity::getStatus, "completed")
+                .orderByAsc(RechargeOrderEntity::getId));
+        if (upgrades.isEmpty()) throw unknown;
+        var payments = new HashSet<String>();
+        var numbers = new HashSet<String>();
+        String previousPlan = trialCode;
+        for (var order : upgrades) {
+            if (!previousPlan.equals(order.getPlanCode()) || order.getTargetPlanCode() == null
+                    || previousPlan.equals(order.getTargetPlanCode()) || order.getUpgradeEffectiveAt() == null
+                    || !user.getClerkUserId().equals(order.getClerkUserId())
+                    || !invoice.getSubscription().equals(order.getStripeSubscriptionId())
+                    || !"completed".equals(order.getStatus()) || !"subscription_upgrade_manual".equals(order.getOrderType())
+                    || !invoice.getCurrency().equalsIgnoreCase(order.getCurrency())
+                    || order.getPriceCents() == null || order.getPriceCents() <= 0
+                    || order.getOrderNo() == null || order.getOrderNo().isBlank() || !numbers.add(order.getOrderNo())
+                    || order.getStripePaymentIntentId() == null || order.getStripePaymentIntentId().isBlank()
+                    || !payments.add(order.getStripePaymentIntentId())) throw unknown;
+            previousPlan = order.getTargetPlanCode();
+        }
+        var first = upgrades.get(0);
+        if (!first.getTargetPlanCode().equals(zero.plan().getPlanCode())
+                || first.getUpgradeEffectiveAt().toEpochSecond(ZoneOffset.UTC) != boundary) throw unknown;
+
+        var proof = new ArrayList<Map<String,Object>>();
+        proof.add(verifiedManualUpgrade(invoice, first));
+        var periodState = invoicePeriod(zero);
+        int next = 1;
+        String target = first.getTargetPlanCode();
+        for (var bill : chain.subList(1,chain.size())) {
+            boolean replacedPeriod = false;
+            while (next < upgrades.size()) {
+                var order = upgrades.get(next);
+                long effective = order.getUpgradeEffectiveAt().toEpochSecond(ZoneOffset.UTC);
+                // At the exact boundary a new zero invoice can itself be the switch.
+                if (effective > periodState.end() || (effective == periodState.end() && !isSwitchInvoice(bill))) break;
+                var change = ManualUpgradeTransition.read(upgradeEvents,order,invoice,periodState,trial.line().getQuantity());
+                var plan = planForPrice(change.priceId());
+                if (plan == null || !order.getTargetPlanCode().equals(plan.getPlanCode())) throw unknown;
+                var payment = verifiedManualUpgrade(invoice,order);
+                payment.put("switch_event_id",change.eventId());
+                payment.put("period_start",change.start());
+                payment.put("period_end",change.end());
+                proof.add(payment);
+                target = order.getTargetPlanCode();
+                next++;
+                replacedPeriod = !change.latestInvoice().equals(periodState.latestInvoice());
+                if (!replacedPeriod && periodState.start() != change.start()) throw unknown;
+                periodState = change;
+                if (replacedPeriod) break;
+            }
+            if (!target.equals(bill.plan().getPlanCode())) throw unknown;
+            if (replacedPeriod) {
+                if (!isSwitchInvoice(bill) || !periodState.latestInvoice().equals(bill.invoice().getId())
+                        || !periodState.priceId().equals(bill.line().getPrice().getId())
+                        || periodState.start() != bill.line().getPeriod().getStart()
+                        || periodState.end() != bill.line().getPeriod().getEnd()) throw unknown;
+            } else if (!"subscription_cycle".equals(bill.invoice().getBillingReason())
+                    || bill.line().getPeriod().getStart() != periodState.end()
+                    || (!invoice.getId().equals(bill.invoice().getId()) && !paidNormally(bill.invoice()))) throw unknown;
+            periodState = invoicePeriod(bill);
+        }
+        if (next != upgrades.size()) throw unknown;
+        var evidence = new LinkedHashMap<>(proof.get(0));
+        evidence.put("kind","paid_manual_trial_upgrade");
+        evidence.put("source","formal");
+        evidence.put("trial_invoice",sourceInvoiceProof(trial));
+        evidence.put("first_formal_invoice",sourceInvoiceProof(zero));
+        evidence.put("first_formal_period_start",boundary);
+        evidence.put("upgrade_chain",proof);
+        return new SourceProvenance("formal",evidence);
+    }
+
+    private static ManualUpgradeTransition invoicePeriod(SourceInvoice bill) {
+        var period = bill.line().getPeriod();
+        return new ManualUpgradeTransition(null,bill.invoice().getId(),bill.line().getPrice().getId(),period.getStart(),period.getEnd());
+    }
+
+    private static boolean isSwitchInvoice(SourceInvoice bill) {
+        return bill.invoice().getId() != null && "subscription_update".equals(bill.invoice().getBillingReason())
+                && "paid".equals(bill.invoice().getStatus()) && Long.valueOf(0).equals(bill.invoice().getAmountDue())
+                && Long.valueOf(0).equals(bill.invoice().getAmountPaid()) && Long.valueOf(0).equals(bill.line().getAmount());
+    }
+
+    private Map<String,Object> verifiedManualUpgrade(Invoice invoice, RechargeOrderEntity order) {
+        var unknown = new IllegalStateException("RECOVERY_TRIAL_SOURCE_UNKNOWN:" + invoice.getId());
+        var pi = stripe.readUpgradePayment(order.getStripePaymentIntentId());
+        var metadata = Map.of("purchase_type",order.getOrderType(),"upgrade_order_no",order.getOrderNo(),
+                "current_subscription_id",invoice.getSubscription(),"clerk_user_id",order.getClerkUserId(),
+                "current_plan_code",order.getPlanCode(),"target_plan_code",order.getTargetPlanCode());
+        if (pi == null || !order.getStripePaymentIntentId().equals(pi.getId()) || !"succeeded".equals(pi.getStatus())
+                || !invoice.getCustomer().equals(pi.getCustomer()) || !invoice.getCurrency().equals(pi.getCurrency())
+                || pi.getAmountReceived() == null || pi.getAmountReceived() <= 0 || pi.getLatestCharge() == null
+                || pi.getMetadata() == null || !pi.getMetadata().entrySet().containsAll(metadata.entrySet())) throw unknown;
+        long amount = pi.getAmountReceived();
+        long discount = order.getPriceCents().longValue() - amount;
+        if (discount < 0) throw unknown;
+        if (discount > 0) {
+            if (order.getStripeSessionId() == null || order.getStripeSessionId().isBlank()) throw unknown;
+            var session = stripe.readCheckout(order.getStripeSessionId());
+            if (session == null || !order.getStripeSessionId().equals(session.getId())
+                    || !"payment".equals(session.getMode()) || !"complete".equals(session.getStatus())
+                    || !"paid".equals(session.getPaymentStatus()) || !pi.getId().equals(session.getPaymentIntent())
+                    || !invoice.getCustomer().equals(session.getCustomer()) || !invoice.getCurrency().equals(session.getCurrency())
+                    || session.getMetadata() == null || !session.getMetadata().entrySet().containsAll(metadata.entrySet())
+                    || !Objects.equals(order.getPriceCents().longValue(),session.getAmountSubtotal())
+                    || !Objects.equals(amount,session.getAmountTotal()) || session.getTotalDetails() == null
+                    || !Objects.equals(discount,session.getTotalDetails().getAmountDiscount())) throw unknown;
+        }
+        var charge = stripe.readCharge(pi.getLatestCharge());
+        if (charge == null || !pi.getLatestCharge().equals(charge.getId()) || !pi.getId().equals(charge.getPaymentIntent())
+                || !invoice.getCustomer().equals(charge.getCustomer()) || !invoice.getCurrency().equals(charge.getCurrency())
+                || !"succeeded".equals(charge.getStatus()) || !Boolean.TRUE.equals(charge.getPaid())
+                || !Objects.equals(amount,charge.getAmountCaptured()) || !Long.valueOf(0).equals(charge.getAmountRefunded())
+                || !Boolean.FALSE.equals(charge.getDisputed())) throw unknown;
+        var evidence = new LinkedHashMap<String,Object>();
+        evidence.put("order_no",order.getOrderNo());
+        evidence.put("source_plan",order.getPlanCode());
+        evidence.put("target_plan",order.getTargetPlanCode());
+        evidence.put("payment_intent_id",pi.getId());
+        evidence.put("charge_id",charge.getId());
+        evidence.put("amount_captured",amount);
+        evidence.put("discount_minor",discount);
+        if (discount > 0) evidence.put("checkout_id",order.getStripeSessionId());
+        return evidence;
+    }
+
+    private static boolean paidNormally(Invoice invoice) {
+        return "paid".equals(invoice.getStatus()) && Boolean.FALSE.equals(invoice.getPaidOutOfBand())
+                && invoice.getAmountPaid() != null && invoice.getAmountPaid() > 0;
+    }
+
     private static Map<String,Object> sourceInvoiceProof(SourceInvoice fact){
         var proof=new LinkedHashMap<String,Object>();proof.put("invoice_id",fact.invoice().getId());proof.put("customer_id",fact.invoice().getCustomer());proof.put("subscription_id",fact.invoice().getSubscription());
         proof.put("price_id",fact.line().getPrice().getId());proof.put("plan_code",fact.plan().getPlanCode());proof.put("period_start",fact.line().getPeriod().getStart());proof.put("period_end",fact.line().getPeriod().getEnd());

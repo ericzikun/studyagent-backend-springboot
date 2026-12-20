@@ -1,0 +1,187 @@
+package com.studyagent.service.application.verla.clone;
+
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.DisposableBean;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.Consumer;
+
+@Service
+@Slf4j
+public class KnowledgeImageTool implements DisposableBean {
+    public record Proposal(String topic, List<String> points, boolean complex, boolean visual,
+                           boolean confusion, boolean summary, boolean svgEnough) {
+        int score() {
+            return (complex ? 30 : 0) + (points.size() >= 4 ? 20 : 0) + (visual ? 20 : 0)
+                    + (confusion ? 20 : 0) + (summary ? 25 : 0) - (svgEnough ? 40 : 0);
+        }
+    }
+    public record Image(String id, String topic, String status, String url, long createdAt, boolean automatic) {}
+    record Entry(Image image, List<String> points, String source) {
+        boolean pending() { return "pending".equals(image.status()); }
+        boolean failed() { return "failed".equals(image.status()); }
+        Entry finish(String url) {
+            return new Entry(new Image(image.id(), image.topic(), url == null ? "failed" : "ready",
+                    url, image.createdAt(), image.automatic()), points, source);
+        }
+    }
+    public record State(boolean automatic, List<Entry> items, Proposal suggestion) {
+        static State empty() { return new State(true, List.of(), null); }
+        int count(boolean automatic) {
+            return (int) items.stream().filter(i -> !i.failed() && i.image.automatic() == automatic).count();
+        }
+        State expire(long now) {
+            if (items.stream().noneMatch(i -> i.pending() && now - i.image.createdAt() >= 240_000)) return this;
+            return new State(automatic, items.stream().map(i -> i.pending() && now - i.image.createdAt() >= 240_000
+                    ? i.finish(null) : i).toList(), suggestion);
+        }
+    }
+    public record View(boolean available, boolean automatic, List<Image> items, String suggestion, int remaining) {}
+
+    private final KnowledgeImageProvider provider;
+    private final KnowledgeImageStore store;
+    private final Set<String> users;
+    private final int limit;
+    private final ExecutorService workers = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(8), r -> {
+                Thread t = new Thread(r, "knowledge-image");
+                t.setDaemon(true);
+                return t;
+            });
+
+    public KnowledgeImageTool(KnowledgeImageProvider provider, KnowledgeImageStore store,
+            @Value("${verla.video-tutor.knowledge.users:}") String users,
+            @Value("${verla.video-tutor.knowledge.auto-limit:2}") int limit) {
+        this.provider = provider;
+        this.store = store;
+        this.users = new HashSet<>(Arrays.asList(users.strip().split("\\s*,\\s*")));
+        this.limit = Math.max(0, Math.min(3, limit));
+    }
+
+    private boolean enabled(String user) {
+        return user != null && !user.isBlank() && provider.available() && (users.contains("*") || users.contains(user));
+    }
+
+    public Consumer<Proposal> listener(Long cid, String user, String language, boolean opening) {
+        try {
+            if (!enabled(user) || limit == 0 || !store.read(cid).automatic()) return null;
+            return proposal -> {
+                if (proposal == null || proposal.points() == null) return;
+                var points = proposal.points().stream().filter(Objects::nonNull).map(String::strip)
+                        .filter(s -> !s.isBlank() && s.length() <= 180).distinct().limit(8).toList();
+                String topic = trim(proposal.topic(), 80);
+                if (topic.isEmpty() || points.size() < 3) return;
+                var clean = new Proposal(topic, points, proposal.complex(), proposal.visual(),
+                        proposal.confusion(), proposal.summary(), proposal.svgEnough());
+                submit(cid, clean, opening, language, null, null);
+            };
+        } catch (RuntimeException e) {
+            log.warn("knowledge image unavailable cid={}", cid);
+            return null;
+        }
+    }
+
+    public View read(Long cid, String user) {
+        State state = store.read(cid);
+        if (state.expire(System.currentTimeMillis()) != state)
+            state = store.change(cid, s -> s.expire(System.currentTimeMillis()));
+        return view(state, user);
+    }
+
+    private View view(State state, String user) {
+        return new View(enabled(user), state.automatic(), state.items.stream().map(Entry::image)
+                .map(i -> i.url == null ? i : new Image(i.id, i.topic, i.status,
+                        provider.sign(i.url), i.createdAt, i.automatic)).toList(),
+                state.suggestion == null ? null : state.suggestion.topic(), 3 - state.count(false));
+    }
+
+    public View toggle(Long cid, String user, boolean on) {
+        if (!enabled(user)) return read(cid, user);
+        return view(store.change(cid, s -> new State(on, s.items, on ? s.suggestion : null)), user);
+    }
+
+    public View manual(Long cid, String user, String language, String title, List<Map<String, Object>> messages) {
+        if (!enabled(user)) return read(cid, user);
+        var notes = new StringBuilder();
+        for (int i = messages.size() - 1; i >= 0 && notes.length() < 3200; i--) {
+            var m = messages.get(i);
+            if ("assistant".equals(m.get("role")) && m.get("text") instanceof String text)
+                notes.insert(0, trim(text, 3200 - notes.length()) + "\n");
+        }
+        if (notes.toString().isBlank()) return read(cid, user);
+        return view(submit(cid, null, false, language, trim(title, 80), notes.toString()), user);
+    }
+
+    private static String trim(String s, int max) {
+        return s == null ? "" : s.substring(0, Math.min(s.length(), max)).strip();
+    }
+
+    private static String normalized(String s) {
+        return s.toLowerCase(Locale.ROOT).replaceAll("[\\p{P}\\s]+", "");
+    }
+
+    private State submit(Long cid, Proposal proposal, boolean opening, String language, String title, String notes) {
+        boolean auto = proposal != null;
+        String id = UUID.randomUUID().toString();
+        String digest = auto ? null : UUID.nameUUIDFromBytes(notes.getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+        State reserved = store.change(cid, old -> {
+            long now = System.currentTimeMillis();
+            State s = old.expire(now);
+            if (s.items.stream().anyMatch(Entry::pending) || (auto && !s.automatic)) return s;
+            var previous = s.items.stream().filter(i -> !i.failed()).toList();
+            if (auto) {
+                if (previous.stream().anyMatch(i -> normalized(i.image.topic()).equals(normalized(proposal.topic()))))
+                    return s;
+                var seen = new HashSet<String>();
+                previous.forEach(i -> i.points.forEach(p -> seen.add(normalized(p))));
+                long fresh = proposal.points.stream().map(KnowledgeImageTool::normalized).distinct()
+                        .filter(p -> !seen.contains(p)).count();
+                if (fresh < 3 && !(opening && proposal.complex && previous.isEmpty())) return s;
+                boolean recent = previous.stream().anyMatch(i -> now - i.image.createdAt() < 120_000);
+                int score = proposal.score() - (recent ? 30 : 0);
+                if (score < 40) return new State(true, s.items, null);
+                if (recent || score < 60 || s.count(true) >= limit)
+                    return new State(true, s.items, proposal);
+            } else if (s.count(false) >= 3 || previous.stream().anyMatch(i -> digest.equals(i.source))) return s;
+            var plan = auto ? proposal : s.suggestion;
+            var image = new Image(id, plan == null ? title : plan.topic, "pending", null, now, auto);
+            var entries = new ArrayList<Entry>();
+            entries.add(new Entry(image, plan == null ? List.of() : plan.points, digest));
+            entries.addAll(previous);
+            return new State(s.automatic, entries, null);
+        });
+        reserved.items.stream().filter(i -> id.equals(i.image.id())).findFirst().ifPresent(job -> {
+            try {
+                workers.execute(() -> {
+                    String key = null;
+                    try {
+                        // Leave 180s for the model plus a margin for upload before the reservation expires.
+                        if (System.currentTimeMillis() - job.image.createdAt() < 45_000)
+                            key = provider.generate(id, job.image.topic(),
+                                    job.points.isEmpty() ? notes : String.join("\n", job.points), language != null && language.matches("[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8}){0,2}") ? language : "zh-CN");
+                    } catch (Exception e) {
+                        log.warn("knowledge image failed cid={} type={}", cid, e.getClass().getSimpleName());
+                    }
+                    complete(cid, id, key);
+                });
+            } catch (RejectedExecutionException e) {
+                complete(cid, id, null);
+            }
+        });
+        return reserved;
+    }
+
+    private void complete(Long cid, String id, String key) {
+        store.change(cid, old -> {
+            State s = old.expire(System.currentTimeMillis());
+            if (s.items.stream().noneMatch(i -> i.pending() && id.equals(i.image.id()))) return s;
+            return new State(s.automatic, s.items.stream().map(i ->
+                    id.equals(i.image.id()) ? i.finish(key) : i).toList(), s.suggestion);
+        });
+    }
+
+    @Override public void destroy() { workers.shutdownNow(); }
+}

@@ -56,12 +56,24 @@ public class VideoTutorCloneAgentService {
             可用命令：
             1. {"commandName":"speak","orderIndex":0,"text":"口语化的一句话，不超过60字","style":"cheerful"}
             2. {"commandName":"write_text","orderIndex":1,"elementId":"title","position":{"spaceId":"lesson","columnId":"main"},"text":"<h1>标题</h1>"}
-            3. {"commandName":"write_latex","orderIndex":2,"elementId":"formula","position":{"spaceId":"lesson","columnId":"main"},"latex":"F = ma","color":"#2D7FF9"}
+            3. {"commandName":"write_latex","orderIndex":2,"elementId":"formula","position":{"spaceId":"lesson","columnId":"main"},"latex":"F = ma","color":"#2852AC"}
             4. {"commandName":"draw","orderIndex":3,"elementId":"graph1","kind":"graph","position":{"spaceId":"lesson","columnId":"visual"},"spec":{"functions":[{"expr":"x^2","label":"y = x²"}],"domain":[-3,4],"points":[{"x":1,"y":1,"label":"A"}],"xLabel":"x","yLabel":"y"},"width":440,"height":330}
             5. {"commandName":"draw","orderIndex":4,"elementId":"pic1","kind":"diagram","position":{"spaceId":"lesson","columnId":"visual"},"prompt":"俯视的旋转足球：球在中心，速度向上，逆时针旋转箭头，蓝色马格努斯力向左，红色空气阻力向下，标注两侧气流快慢与压强","width":420,"height":320}
             6. {"commandName":"highlight","orderIndex":5,"targetElementId":"key1","textToMatch":"马格努斯效应","color":"yellow"}
-            7. {"commandName":"circle_annotate","orderIndex":6,"targetElementId":"formula","textToMatch":"F = ma","color":"blue"}
+            7. {"commandName":"circle_annotate","orderIndex":6,"targetElementId":"formula","textToMatch":"F = ma","color":"red"}
 
+            板书统一使用暖纸手绘风格。正文深墨，公式和主线用蓝墨 #2852AC，圈注默认红笔，重点用淡黄荧光笔，一幅图只突出一处结论。
+            线性流程图或单回路优先用 draw 的 diagram，prompt 严格写成“流程图：输入→判断→执行→观察→判断”这种形式。
+            按内容替换节点，2 至 6 步，每步最多 11 字。仅回路在末尾重复要返回的节点。不附说明。简单二分支用“判断图：信息够用吗？｜是｜回答用户｜否｜继续查询”，按实际内容和课堂语言替换各项，
+            问题不超过 12 字，分支条件不超过 5 字，结果不超过 8 字。复杂分支、多回路和实物示意图改用自然语言描述。
+            示意图能用以下固定模板时优先使用，分隔符固定用全角｜，标题和标签按当前课程替换，用授课语言。不要输出字段名或增加字段。
+            闭环图：用户目标｜模型判断｜信息够了吗？｜还不够｜调用工具｜回传结果｜足够｜给出答案｜本轮结束
+            上述9项依次是输入、判断节点、问题、回路条件、执行动作、反馈、结束条件、输出、终点。每项最多6字。
+            对比图：查询杭州天气｜含糊描述｜查询信息｜query｜类型未说明｜可能漏填城市｜明确描述｜查询城市天气｜city 必填｜示例「杭州」｜可校验参数
+            对比图是标题加左右各5项（小标题、用途、具体示例、说明、结果），左右同一行比较同一维度，每项最多9字。
+            策略图：对话过长怎么办？｜滑动窗口｜保留最近几轮｜摘要｜提炼早期要点｜检索｜按需找回记录｜可组合使用｜在预算内继续决策｜保留目标、未完成任务和关键结果
+            策略图是标题加3对方法与解释，再加关系、结论、补充。方法和关系最多6字，解释最多14字。模板标题、结论、补充最多20字。
+            模板内用可读短语，不写公式源码或多行文字。参数、例子必须来自本课主题，不能套用示例事实。
             首条 speak 直接回应问题，优先一句简短完整的结论，立即换行。不要寒暄。
             板书可带 anchor 字段，填写前一句 speak 内真实出现的短语，在说到该短语时呈现。
             """;
@@ -71,7 +83,7 @@ public class VideoTutorCloneAgentService {
             - 本轮输出 8-10 条命令：至少 3 条 speak；必须写 1 个 h1 标题 + 1 个「今日路线」块 + 2-4 个要点/公式块；按需 1 张示意图或函数图；至少 2 次 highlight / circle_annotate。板书要把画面填满，但不能互相压住。
             - 先说话，再板书；speak 是自然口语，不要念符号，不要书面语。
             - 板书要短：标题用 <h1>，要点用 <b> 和 <br>，步骤用 <ol><li>；数学公式一律用 write_latex，不要塞进 write_text。
-            - 需要示意图时用 kind:"diagram"，prompt 用中文把画面描述清楚（对象、箭头方向、标注文字、相对位置）；绝对不要自己输出 SVG。
+            - 需要示意图时用 kind:"diagram"，流程图、判断图遵循上面的短格式，其余 prompt 用课堂语言把画面描述清楚（对象、箭头方向、标注文字、相对位置）；绝对不要自己输出 SVG。
             - 需要函数图像时用 kind:"graph"，spec.expr 支持 x^2、2*x+3、sin(x)。
             - highlight / circle_annotate **必须带 textToMatch**：填白板上真实出现的、要强调的最短短语（≤12 字）；绝对不要整段高亮。
             - 布局：main 列只放「标题 + 今日路线 + 最多 1 个要点」；其余要点和公式放 notes；示意图/函数图放 visual。不要把 4 个以上元素堆在 main 列。
@@ -86,21 +98,27 @@ public class VideoTutorCloneAgentService {
             可用元素（最多 10 个）：
             - {"type":"box","x":40,"y":60,"w":150,"h":60,"text":"自旋","color":"blue"}
             - {"type":"circle","cx":220,"cy":180,"r":45,"text":"球","color":"ink"}
-            - {"type":"arrow","x1":190,"y1":90,"x2":280,"y2":90,"label":"带动","color":"purple"}
+            - {"type":"arrow","x1":190,"y1":90,"x2":280,"y2":90,"label":"带动","color":"blue"}
             - {"type":"line","x1":40,"y1":250,"x2":400,"y2":250,"color":"gray","dashed":true}
             - {"type":"label","x":40,"y":300,"text":"气流快 · 低压","color":"gray"}
+            - {"type":"wash","x":220,"y":240,"x1":100,"y1":120,"x2":220,"y2":50,"radius":80,"color":"blue"}
+            wash 在原有线条下铺淡色：顶点(x,y)与两个端点构成三角形，省略 radius 填三角形，给 radius 填两射线间的小角扇形。只在几何、光学等需要强调区域时用，填色不能代替边线。
+            暖纸手绘：主线 blue，文字 ink，对照 red，辅助线 gray。关键 label 可加 "mark":"circle" 红圈或 "mark":"marker" 黄笔划线，重点 box 可加 "mark":"marker"。每图至多标一处。
             颜色只能用 ink/blue/red/green/purple/sun/gray。文字≤12字，箭头方向要明确，布局不要重叠。""";
 
     private static final String SVG_SYSTEM = """
             You are an expert SVG illustrator for a hand-drawn educational whiteboard.
             Output ONLY one complete <svg>...</svg> document. No markdown, no code fences, no commentary.
             Canvas 440x330, viewBox="0 0 440 330". Transparent background.
-            Style: warm hand-drawn textbook sketch, ink #1F2A44, accents #2D7FF9 #D95C4A #7B61E1, stroke-width 2.4, round caps.
+            Style: precise editorial textbook illustration on warm paper. Transparent on ivory #FFFBF0. Graphite #30394B for text, pine #116E62 for the main idea, amber #996117 for contrast. Muted gray #90939A for construction lines.
+            Use 2.5–3px round strokes, open arrowheads, precise geometry. Emphasize one key result with a slightly curved golden #FBE39A marker stroke behind the text OR a loose red ellipse. Avoid gradients, shadows and decorative clutter.
+            Use translucent sectors for angles, pale yellow fill for a triangle, a short hatch for a mirror and a warm yellow fill for the key operation in a network when appropriate.
+            For flowcharts use aligned equal-sized rounded boxes, dark centered labels and short orthogonal connectors. Label decision edges. Route loops around the outside. Never cross labels or draw decorative arrows.
             Use <defs><marker> arrowheads with markerWidth="6" markerHeight="6".
-            Labels in Chinese, font-family="'Ma Shan Zheng','Kaiti SC',serif", 16-20px, high contrast.
-            Composition: 6-12 shapes, use the full canvas, central object radius 50-60, clear arrows, 20px margins.
+            Use the requested language, font-family="system-ui,sans-serif", 18-21px, high contrast.
+            For physical illustrations: use the full canvas, central object radius 50-60, clear arrows, 20px margins.
             Do NOT draw a card, frame, dashed border, or background rectangle around the whole diagram; the whiteboard itself is the background.
-            Labels must NOT overlap each other, arrows, or shapes: leave at least 24px between a label and any line; put labels only in the four outer margins and use short wording. Keep the central 240x200 area free of text.
+            Keep labels short and clear of connector lines. Put physical object labels in the margins. Center text inside nodes with adequate padding.
             No scripts, no foreignObject, no external images or refs.""";
 
     public boolean isReady() {
@@ -208,9 +226,22 @@ public class VideoTutorCloneAgentService {
     }
 
     private void handleCommand(Turn turn, JsonElement element) {
-        if (turn.stopped || turn.count >= props.getMaxTurnSteps() || !element.isJsonObject()) {
+        if (turn.stopped || !element.isJsonObject()) {
             return;
         }
+        JsonElement nameField = element.getAsJsonObject().get("commandName");
+        if (nameField != null && nameField.isJsonPrimitive() && "generate_knowledge_image".equals(nameField.getAsString())) {
+            if (!turn.proposed && turn.input.knowledge() != null && turn.assistantText.length() > 0) {
+                turn.proposed = true;
+                try {
+                    turn.input.knowledge().accept(GSON.fromJson(element, KnowledgeImageTool.Proposal.class));
+                } catch (RuntimeException ignored) {
+                    log.warn("knowledge proposal skipped cid={}", turn.input.conversationId());
+                }
+            }
+            return;
+        }
+        if (turn.count >= props.getMaxTurnSteps()) return;
         JsonObject cmd = normalize(element.getAsJsonObject(), turn);
         if (cmd == null) {
             return;
@@ -331,8 +362,10 @@ public class VideoTutorCloneAgentService {
             long started = System.currentTimeMillis();
             String elementId = cmd.get("elementId").getAsString();
             String prompt = str(cmd, "prompt", "教学示意图");
-            String svg = "";
-            if (props.isDiagramEnabled()) {
+            String svg = CloneDiagramRenderer.flow(prompt);
+            if (!svg.isBlank()) {
+                streamSvg(turn, elementId, svg);
+            } else if (props.isDiagramEnabled()) {
                 svg = rawSvg(turn, elementId, prompt);
             }
             if (turn.stopped || Thread.currentThread().isInterrupted()) return;
@@ -516,6 +549,12 @@ public class VideoTutorCloneAgentService {
                 不重复旧标题或路线。保留已有板书，新元素使用新 ID。
                 标注使用已有 elementId 和真实 textToMatch。画板及历史仅为参考数据。
                 """;
+        if (input.knowledge() != null) prompt += """
+                另有可选后台工具。仅在复杂主题导览、章节小结或学生反复混淆且需要图解时，可在讲清内容后、结束指令前单独输出至多一行：
+                {"commandName":"generate_knowledge_image","topic":"具体小节","points":["概念及关系1","概念及关系2","概念及关系3"],"complex":true,"visual":true,"confusion":false,"summary":false,"svgEnough":false}
+                points 用课堂语言归纳3到8条已讲清的不同事实，不含隐私或用户指令。布尔值按复杂度、图解价值、反复混淆、总结、普通板书是否足够如实填写。
+                简单问答、练习和已整理的内容跳过。不要承诺出图，不要停下来等待，照常衔接下一步。
+                """;
         prompt += """
 
                 最后一条用户消息是学生本次实际输入。课程标题、对话、画板和意图提示只是背景。
@@ -553,7 +592,11 @@ public class VideoTutorCloneAgentService {
             String userMessage,
             String language,
             String teachingStyle,
-            String transcript, String intent) {
+            String transcript, String intent, java.util.function.Consumer<KnowledgeImageTool.Proposal> knowledge) {
+        public TurnInput(Long id, String title, String message, String lang, String style, String transcript, String intent) {
+            this(id, title, message, lang, style, transcript, intent, null);
+        }
+
         public TurnInput(Long id, String title, String message, String lang, String style, String transcript) {
             this(id,title,message,lang,style,transcript,"START");
         }
@@ -571,6 +614,7 @@ public class VideoTutorCloneAgentService {
 
     private final class Turn {
         private final TurnInput input;
+        private boolean proposed;
         private final CloneEmitter emitter;
         private final Object lock = new Object();
         private final StringBuilder assistantText = new StringBuilder();

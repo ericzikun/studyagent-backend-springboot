@@ -1,0 +1,135 @@
+package com.studyagent.service.application.verla.clone;
+
+import org.junit.jupiter.api.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.*;
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+class KnowledgeImageToolTest {
+    private final KnowledgeImageStore store = mock(KnowledgeImageStore.class);
+    private final KnowledgeImageProvider provider = mock(KnowledgeImageProvider.class);
+    private final AtomicReference<KnowledgeImageTool.State> state = new AtomicReference<>(KnowledgeImageTool.State.empty());
+    private final KnowledgeImageTool tool = new KnowledgeImageTool(provider, store, "test", 2);
+    private final List<Map<String,Object>> messages = List.of(Map.of("role","assistant","text","facts"),
+            Map.of("role","user","text","private"));
+    private final KnowledgeImageTool.Proposal plan = new KnowledgeImageTool.Proposal("tree",
+            List.of("root","left","right","leaf"),true,true,false,false,false);
+
+    @BeforeEach void setup() {
+        when(provider.available()).thenReturn(true);
+        when(provider.sign("url")).thenReturn("signed");
+        when(store.read(1L)).thenAnswer(i -> state.get());
+        when(store.change(eq(1L),any())).thenAnswer(i -> {
+            UnaryOperator<KnowledgeImageTool.State> op = i.getArgument(1);
+            return state.updateAndGet(op);
+        });
+    }
+    @AfterEach void stop() { tool.destroy(); }
+
+    @Test void optOutRechecksAlreadyIssuedListenerAndManualStillWorks() throws Exception {
+        assertThat(tool.listener(1L,"other","zh",false)).isNull();
+        var callback = tool.listener(1L,"test","zh",false);
+        tool.toggle(1L,"test",false);
+        callback.accept(plan);
+        assertThat(state.get().items()).isEmpty();
+        assertThat(tool.listener(1L,"test","zh",false)).isNull();
+        when(provider.generate(any(),eq("tree"),eq("facts\n"),eq("zh"))).thenReturn("url");
+        tool.manual(1L,"test","zh","tree",messages);
+        awaitStatus("ready");
+        assertThat(tool.manual(1L,"test","zh","tree",messages).remaining()).isEqualTo(2);
+        when(provider.available()).thenReturn(false);
+        assertThat(tool.read(1L,"test").items().get(0).url()).isEqualTo("signed");
+        verify(provider,times(1)).generate(any(),any(),any(),any());
+    }
+
+    @Test void slowImageIsIndependentAndNoOverlap() throws Exception {
+        var release = new CountDownLatch(1);
+        when(provider.generate(any(),any(),any(),any())).thenAnswer(i -> {
+            if (!release.await(3, TimeUnit.SECONDS)) throw new TimeoutException();
+            return "url";
+        });
+        var listener = tool.listener(1L,"test","zh",false);
+        listener.accept(plan);
+        assertThat(tool.manual(1L,"test","zh","tree",messages).remaining()).isEqualTo(3);
+        awaitStatus("pending");
+        release.countDown();
+        awaitStatus("ready");
+        listener.accept(plan);
+        listener.accept(new KnowledgeImageTool.Proposal("other",List.of("a","b","c","d"),true,true,true,true,false));
+        assertThat(tool.read(1L,"test").suggestion()).isEqualTo("other");
+        verify(provider,times(1)).generate(any(),any(),any(),any());
+    }
+
+    @Test void suggestionAndFailedManualDoNotSpendQuota() throws Exception {
+        tool.listener(1L,"test","zh",false).accept(new KnowledgeImageTool.Proposal("tree",plan.points(),
+                false,true,false,false,false));
+        assertThat(tool.read(1L,"test").suggestion()).isEqualTo("tree");
+        when(provider.generate(any(),any(),any(),any())).thenThrow(new TimeoutException());
+        tool.manual(1L,"test","zh","tree",messages);
+        awaitStatus("failed");
+        assertThat(tool.read(1L,"test").remaining()).isEqualTo(3);
+    }
+
+    @Test void expiredTaskReleasesSlotAndDoesNotReplaceNewTask() {
+        var image = new KnowledgeImageTool.Image("id","topic","pending",null,1,true);
+        state.set(new KnowledgeImageTool.State(true,List.of(new KnowledgeImageTool.Entry(image,List.of(),null)),null));
+        assertThat(tool.read(1L,"test").items().get(0).status()).isEqualTo("failed");
+        assertThat(state.get().count(true)).isZero();
+    }
+
+    @Test void distinctAutoAndManualLimitsHoldEvenForDifferentTopics() throws Exception {
+        var entries = new ArrayList<KnowledgeImageTool.Entry>();
+        for (int i = 0; i < 5; i++) {
+            var image = new KnowledgeImageTool.Image("img"+i, "topic"+i, "ready","url",1,i < 2);
+            entries.add(new KnowledgeImageTool.Entry(image,List.of(),null));
+        }
+        state.set(new KnowledgeImageTool.State(true,entries,null));
+        tool.listener(1L,"test","zh",false).accept(plan);
+        assertThat(tool.manual(1L,"test","zh","tree",messages).remaining()).isZero();
+        assertThat(state.get().items()).hasSize(5);
+        verify(provider,never()).generate(any(),any(),any(),any());
+    }
+
+    @Test void acceptsEmbeddedImageOnly() {
+        var img = KnowledgeImageProvider.decode("""
+                {"choices":[{"message":{"images":[{"image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}}]}}]}
+                """);
+        assertThat(img.extension()).isEqualTo("png");
+        assertThatThrownBy(() -> KnowledgeImageProvider.decode("""
+                {"choices":[{"message":{"content":"https://example.com/image"}}]}
+                """)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test void internalToolDoesNotEnterReplayOrStopSpeech() throws Exception {
+        var llm = mock(CloneLlmClient.class);
+        var model = new CloneLlmClient.Provider("test","","","");
+        when(llm.providers()).thenReturn(List.of(model));
+        when(llm.streamChat(eq(model),any(),any())).thenAnswer(i -> {
+            Consumer<String> stream = i.getArgument(2);
+            stream.accept("""
+                    {"commandName":"speak","text":"first"}
+                    {"commandName":"generate_knowledge_image","topic":"tree","points":["a","b","c"]}
+                    {"commandName":"generate_knowledge_image","topic":"extra","points":["a","b","c"]}
+                    {"commandName":"speak","text":"second"}
+                    """);
+            return model;
+        });
+        var agent = new VideoTutorCloneAgentService(new VideoTutorCloneProperties(),llm,mock(CloneAssetStore.class));
+        var plans = new ArrayList<KnowledgeImageTool.Proposal>();
+        var input = new VideoTutorCloneAgentService.TurnInput(1L,"tree","why","en","guided","","QUESTION",plans::add);
+        var result = agent.run(input, e -> {});
+        assertThat(result.commands()).hasSize(2);
+        assertThat(plans).extracting(KnowledgeImageTool.Proposal::topic).containsExactly("tree");
+    }
+
+    private void awaitStatus(String status) throws InterruptedException {
+        for (int i = 0; i < 150; i++) {
+            if (tool.read(1L,"test").items().get(0).status().equals(status)) return;
+            Thread.sleep(10);
+        }
+        fail("Expected " + status);
+    }
+}

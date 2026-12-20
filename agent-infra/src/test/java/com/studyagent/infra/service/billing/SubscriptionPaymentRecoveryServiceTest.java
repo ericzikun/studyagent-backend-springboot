@@ -669,6 +669,263 @@ class SubscriptionPaymentRecoveryServiceTest {
         }
         assertThrows(IllegalStateException.class,()->service.tryProcessEvent(event()));verify(recoveries,never()).insert(any(SubscriptionPaymentRecoveryEntity.class));verify(users,never()).update(any(UserSubscriptionEntity.class),any());
     }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"hkd","gbp"})
+    void earlyPaidTrialUpgradeProvesFormalRenewalOnlyOnce(String currency) {
+        var snapshot=earlyUpgrade(currency,"valid");
+        assertTrue(service.tryProcessEvent(event()));
+        var inserted=org.mockito.ArgumentCaptor.forClass(SubscriptionPaymentRecoveryEntity.class);
+        verify(recoveries).insert(inserted.capture());
+        var root=inserted.getValue();
+        assertTrue(root.getContractSnapshot().contains("paid_manual_trial_upgrade"));
+        assertTrue(root.getContractSnapshot().contains("formal:pro_monthly:month_1:NO_SCHEDULE:RENEW"));
+        ownedFixture(root,snapshot);
+        service.tryProcessEvent(event());
+        verify(recoveries,times(1)).insert(any(SubscriptionPaymentRecoveryEntity.class));
+        verify(stripe,times(1)).readUpgradePayment("pi_upgrade");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"missing","multiple","wrongTarget","wrongTime","wrongOwner",
+            "wrongPi","foreignCharge","refunded","disputed","uncaptured","gap","nonzero","unpaidTrial","wrongCurrency"})
+    void unprovenEarlyUpgradeCannotCreateRecovery(String problem) {
+        earlyUpgrade("hkd",problem);
+        var error=assertThrows(IllegalStateException.class,()->service.tryProcessEvent(event()));
+        assertTrue(error.getMessage().startsWith("RECOVERY_TRIAL_SOURCE_"),error.getMessage());
+        verify(recoveries,never()).insert(any(SubscriptionPaymentRecoveryEntity.class));
+        verify(actions,never()).insert(any(SubscriptionRecoveryActionEntity.class));
+    }
+
+    @Test void earlyUpgradeDoesNotBypassFormalCohortGate() {
+        earlyUpgrade("hkd","valid");
+        properties.setVerifiedCohorts(Set.of("pro_trial_to_monthly:pro_monthly:month_1:NO_SCHEDULE:RENEW"));
+        assertFalse(service.tryProcessEvent(event()));
+        verify(recoveries,never()).insert(any(SubscriptionPaymentRecoveryEntity.class));
+    }
+
+    @Test void laterFailureAfterPaidRenewalKeepsManualUpgradeProof() {
+        var snapshot=earlyUpgrade("gbp","valid");
+        var history=stripe.listInvoices("sub_old");
+        Invoice paid=ApiResource.GSON.fromJson(history.get(1).toJson(),Invoice.class);
+        paid.setId("in_intermediate"); paid.setBillingReason("subscription_cycle");
+        paid.setAmountPaid(1899L); paid.setAmountDue(1899L);
+        var paidLine=paid.getLines().getData().get(0);
+        paidLine.setAmount(1899L);
+        long boundary=snapshot.lines().get(0).getPeriod().getStart();
+        paidLine.getPeriod().setStart(boundary); paidLine.getPeriod().setEnd(boundary+30*86400L);
+        snapshot.lines().get(0).getPeriod().setStart(boundary+30*86400L);
+        snapshot.lines().get(0).getPeriod().setEnd(boundary+60*86400L);
+        when(stripe.listInvoices("sub_old")).thenReturn(List.of(snapshot.invoice(),paid,history.get(1),history.get(0)));
+        when(stripe.readInvoice("in_old")).thenReturn(new SubscriptionRecoveryStripeGateway.Snapshot(
+                snapshot.invoice(),snapshot.subscription(),null,snapshot.lines(),snapshot.paymentIntent(),
+                snapshot.charge(),snapshot.businessNow().plusSeconds(30*86400L)));
+        assertTrue(service.tryProcessEvent(event()));
+        verify(recoveries).insert(any(SubscriptionPaymentRecoveryEntity.class));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"valid","noProof","foreign","wrongTotal","wrongDiscount","wrongSubtotal","wrongSession","unpaid","wrongPI","chargeMismatch","refunded"})
+    void promotionalUpgradeRequiresCheckoutDiscountProof(String mode) {
+        earlyUpgrade("hkd","valid");
+        var pi=stripe.readUpgradePayment("pi_upgrade");
+        pi.setAmountReceived(17010L);
+        var charge=stripe.readCharge("ch_upgrade");
+        charge.setAmountCaptured("chargeMismatch".equals(mode)?16999L:17010L);
+        if ("refunded".equals(mode)) charge.setAmountRefunded(1L);
+        var session=ApiResource.GSON.fromJson("""
+                {"id":"cs_upgrade","mode":"payment","status":"complete","payment_status":"paid",
+                 "customer":"cus_old","payment_intent":"pi_upgrade","currency":"hkd",
+                 "amount_subtotal":18900,"amount_total":17010,
+                 "total_details":{"amount_discount":1890,"amount_tax":0,"amount_shipping":0}}
+                """,com.stripe.model.checkout.Session.class);
+        session.setMetadata(new HashMap<>(pi.getMetadata()));
+        switch(mode) {
+            case "foreign" -> session.setCustomer("cus_other");
+            case "wrongTotal" -> session.setAmountTotal(17009L);
+            case "wrongDiscount" -> session.getTotalDetails().setAmountDiscount(1800L);
+            case "wrongSubtotal" -> session.setAmountSubtotal(18899L);
+            case "wrongSession" -> session.setId("cs_other");
+            case "unpaid" -> session.setPaymentStatus("unpaid");
+            case "wrongPI" -> session.setPaymentIntent("pi_other");
+        }
+        if (!"noProof".equals(mode)) when(stripe.readCheckout("cs_upgrade")).thenReturn(session);
+        if ("valid".equals(mode)) {
+            assertTrue(service.tryProcessEvent(event()));
+            verify(recoveries).insert(argThat((SubscriptionPaymentRecoveryEntity r) ->
+                    r.getContractSnapshot().contains("\"amount_captured\":17010")
+                    && r.getContractSnapshot().contains("\"discount_minor\":1890")));
+        } else assertUpgradeRejected();
+    }
+
+    private void assertUpgradeRejected() {
+        var error=assertThrows(IllegalStateException.class,()->service.tryProcessEvent(event()));
+        assertTrue(error.getMessage().startsWith("RECOVERY_TRIAL_SOURCE_"));
+        verify(recoveries,never()).insert(any(SubscriptionPaymentRecoveryEntity.class));
+        verify(actions,never()).insert(any(SubscriptionRecoveryActionEntity.class));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"reason","interval","outside"})
+    void earlyUpgradeRequiresPaidWeeklyIntroCoveringSwitch(String problem) {
+        earlyUpgrade("hkd","valid");
+        var intro=stripe.listInvoices("sub_old").get(0);
+        var line=intro.getLines().getData().get(0);
+        switch(problem) {
+            case "reason" -> intro.setBillingReason("subscription_update");
+            case "interval" -> line.getPrice().getRecurring().setInterval("month");
+            case "outside" -> line.getPeriod().setEnd(now.getEpochSecond()-1);
+        }
+        assertUpgradeRejected();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"monthly","annual","newZero","missing","ambiguous","wrongKey","foreign",
+            "wrongPrice","wrongStart","gap","badLink","refund","duplicatePayment","missingMiddle"})
+    void multipleUpgradesSharingOneZeroInvoiceRequireEverySwitchAndPayment(String mode) {
+        var snap=earlyUpgrade("hkd","valid");
+        var first=orders.selectList(any()).get(0);
+        var zero=stripe.listInvoices("sub_old").get(1);
+        boolean annual="annual".equals(mode)||"missingMiddle".equals(mode);
+        String suffix=annual?"_yearly":"_monthly";
+        String interval=annual?"year":"month";
+        String basic="basic"+suffix, plus="plus"+suffix, pro="pro"+suffix;
+        first.setTargetPlanCode(basic);
+        var firstPi=stripe.readUpgradePayment("pi_upgrade");
+        firstPi.setMetadata(new HashMap<>(firstPi.getMetadata()));
+        firstPi.getMetadata().put("target_plan_code",basic);
+        var zeroLine=zero.getLines().getData().get(0);
+        zeroLine.getPrice().setId("price_basic");
+        zeroLine.getPrice().getRecurring().setInterval(interval);
+        snap.lines().get(0).getPrice().getRecurring().setInterval(interval);
+        var one=now.getEpochSecond();
+        long period=annual?365*86400L:30*86400L;
+        zeroLine.getPeriod().setEnd(one+period);
+        boolean newZero="newZero".equals(mode);
+        long due=one+period+(annual?2:1)*86400L;
+        if(newZero) {
+            var second=ApiResource.GSON.fromJson(zero.toJson(),Invoice.class);
+            second.setId("in_switched");
+            var line=second.getLines().getData().get(0);
+            line.getPrice().setId("price_old");
+            line.getPeriod().setStart(one+period);
+            due=one+2*period;
+            line.getPeriod().setEnd(due);
+            var intro=stripe.listInvoices("sub_old").get(0);
+            when(stripe.listInvoices("sub_old")).thenReturn(List.of(snap.invoice(),second,zero,intro));
+        }
+        snap.lines().get(0).getPeriod().setStart(due);
+        snap.lines().get(0).getPeriod().setEnd(due+period);
+        when(stripe.readInvoice("in_old")).thenReturn(new SubscriptionRecoveryStripeGateway.Snapshot(
+                snap.invoice(),snap.subscription(),null,snap.lines(),snap.paymentIntent(),snap.charge(),Instant.ofEpochSecond(due)));
+        doAnswer(call->{
+            var query=(com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<SubscriptionPlanEntity>)call.getArgument(0);
+            query.getSqlSegment();
+            var params=query.getParamNameValuePairs();
+            String tier=params.containsValue("price_basic")?"basic":params.containsValue("price_plus")?"plus":"pro";
+            var p=new SubscriptionPlanEntity();p.setPlanCode(params.containsValue("price_intro")?"pro_trial_to_monthly":tier+suffix);
+            p.setTier(tier);p.setBillingInterval(interval);return List.of(p);
+        }).when(plans).selectList(any());
+        if(annual)properties.setVerifiedCohorts(Set.of("formal:pro_yearly:year_1:NO_SCHEDULE:RENEW"));
+        var rows=new ArrayList<>(List.of(first));
+        var events=mock(StripeWebhookEventMapper.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"upgradeEvents",events);
+        var changes=new ArrayList<StripeWebhookEventEntity>();
+        for(int n=1;n<=(annual?2:1);n++){
+            String from=n==1?basic:plus, to=annual&&n==1?plus:pro;
+            var order=new RechargeOrderEntity();
+            org.springframework.beans.BeanUtils.copyProperties(first,order);
+            order.setPlanCode("badLink".equals(mode)?plus:from);order.setTargetPlanCode(to);
+            if(newZero)order.setUpgradeEffectiveAt(first.getUpgradeEffectiveAt().plusSeconds(period));
+            order.setOrderNo("hop"+n);order.setPaidAt(first.getUpgradeEffectiveAt().plusDays(n));
+            order.setStripePaymentIntentId("duplicatePayment".equals(mode)?"pi_upgrade":"pi_hop"+n);
+            if(!"missingMiddle".equals(mode)||n!=1)rows.add(order);
+            var pi=ApiResource.GSON.fromJson(firstPi.toJson(),PaymentIntent.class);
+            pi.setId("pi_hop"+n);pi.setLatestCharge("ch_hop"+n);
+            pi.getMetadata().put("upgrade_order_no",order.getOrderNo());
+            pi.getMetadata().put("current_plan_code",from);pi.getMetadata().put("target_plan_code",to);
+            var charge=new Charge();charge.setCustomer("cus_old");charge.setCurrency("hkd");charge.setPaid(true);
+            charge.setStatus("succeeded");charge.setAmountCaptured(18900L);charge.setAmountRefunded(0L);charge.setDisputed(false);
+            charge.setPaymentIntent(pi.getId());charge.setId(pi.getLatestCharge());
+            if("refund".equals(mode))charge.setAmountRefunded(1L);
+            when(stripe.readUpgradePayment(pi.getId())).thenReturn(pi);
+            when(stripe.readCharge(charge.getId())).thenReturn(charge);
+            var change=new StripeWebhookEventEntity();
+            change.setEventId("evt_hop"+n);change.setStatus("succeeded");change.setEventType("customer.subscription.updated");
+            change.setPayloadJson("""
+                    {"id":"evt_hop%d","type":"customer.subscription.updated","livemode":false,
+                     "request":{"idempotency_key":"manual-upgrade-switch:%s"},
+                     "data":{"previous_attributes":{"items":{"data":[{"id":"si_old","price":{"id":"%s"},"quantity":1,
+                     "current_period_start":%d,"current_period_end":%d}]}},
+                     "object":{"id":"sub_old","customer":"%s","currency":"hkd","latest_invoice":"%s",
+                     "items":{"has_more":false,"data":[{"id":"si_old","price":{"id":"%s"},"quantity":1,
+                     "current_period_start":%d,"current_period_end":%d}]}}}}
+                    """.formatted(n,"wrongKey".equals(mode)?"other":order.getOrderNo(),n==1?"price_basic":"price_plus",
+                    one,one+period+(n-1)*86400L,"foreign".equals(mode)?"cus_other":"cus_old",
+                    newZero?"in_switched":"in_first_formal_history",
+                    "wrongPrice".equals(mode)?"price_basic":annual&&n==1?"price_plus":"price_old",
+                    one+(newZero?period:"wrongStart".equals(mode)?1:0),newZero?due:one+period+n*86400L+("gap".equals(mode)?1:0)));
+            changes.add(change);
+        }
+        when(orders.selectList(any())).thenReturn(rows);
+        var queue=changes.iterator();
+        when(events.selectList(any())).thenAnswer(call->{
+            var ch=queue.next();
+            return "missing".equals(mode)?List.of():"ambiguous".equals(mode)?List.of(ch,ch):List.of(ch);
+        });
+        if (newZero||"monthly".equals(mode)||"annual".equals(mode)) {
+            assertTrue(service.tryProcessEvent(event()));
+            verify(recoveries).insert(argThat((SubscriptionPaymentRecoveryEntity r) ->
+                    r.getContractSnapshot().contains("evt_hop"+changes.size())));
+            verify(stripe).readUpgradePayment("pi_hop"+changes.size());
+        } else assertUpgradeRejected();
+    }
+
+    private SubscriptionRecoveryStripeGateway.Snapshot earlyUpgrade(String currency,String problem) {
+        var snapshot=invoiceHistoryTrialFixture(true);
+        var owner=user(); owner.setStripeCustomerId("cus_old"); when(users.selectByStripeSubscriptionId("sub_old")).thenReturn(owner);
+        var list=stripe.listInvoices("sub_old");
+        Invoice intro=list.get(0), zero=list.get(1);
+        int amount="hkd".equals(currency)?18900:1899;
+        for(var invoice:list)invoice.setCurrency(currency);
+        snapshot.invoice().setAmountDue((long)amount);
+        snapshot.invoice().setAmountRemaining((long)amount);
+        snapshot.lines().get(0).setCurrency(currency);
+        var period=intro.getLines().getData().get(0).getPeriod();
+        period.setStart(now.minusSeconds("hkd".equals(currency)?221:722).getEpochSecond());
+        period.setEnd(period.getStart()+7*86400);
+        if("unpaidTrial".equals(problem))intro.setAmountPaid(0L);
+        zero.setAmountPaid("nonzero".equals(problem)?1L:0L);
+        zero.setAmountDue(0L);
+        var line=zero.getLines().getData().get(0);
+        line.setAmount(0L);
+        if("gap".equals(problem))line.getPeriod().setEnd(line.getPeriod().getEnd()-1);
+        var order=new RechargeOrderEntity();
+        order.setOrderNo("upgrade-1"); order.setOrderType("subscription_upgrade_manual");
+        order.setClerkUserId("wrongOwner".equals(problem)?"other":"user");
+        order.setStripeSubscriptionId("sub_old"); order.setPlanCode("pro_trial_to_monthly");
+        order.setTargetPlanCode("wrongTarget".equals(problem)?"basic_monthly":"pro_monthly");
+        order.setStatus("completed"); order.setPriceCents(amount); order.setCurrency(currency);
+        order.setStripePaymentIntentId("pi_upgrade"); order.setStripeSessionId("cs_upgrade");
+        order.setUpgradeEffectiveAt(java.time.LocalDateTime.ofInstant(
+                "wrongTime".equals(problem)?now.minusSeconds(1):now,java.time.ZoneOffset.UTC));
+        when(orders.selectList(any())).thenReturn(switch(problem){
+            case "missing" -> List.of(); case "multiple" -> List.of(order,order); default -> List.of(order);
+        });
+        var pi=new PaymentIntent(); pi.setId("pi_upgrade"); pi.setCustomer("cus_old"); pi.setCurrency(currency);
+        pi.setAmountReceived((long)amount); pi.setStatus("succeeded"); pi.setLatestCharge("ch_upgrade");
+        pi.setMetadata(Map.of("purchase_type","subscription_upgrade_manual","upgrade_order_no","upgrade-1",
+                "current_subscription_id","wrongPi".equals(problem)?"sub_other":"sub_old","clerk_user_id","user",
+                "current_plan_code","pro_trial_to_monthly","target_plan_code","pro_monthly"));
+        when(stripe.readUpgradePayment("pi_upgrade")).thenReturn(pi);
+        var charge=new Charge(); charge.setId("ch_upgrade"); charge.setPaymentIntent("pi_upgrade");
+        charge.setCustomer("foreignCharge".equals(problem)?"cus_other":"cus_old");
+        charge.setCurrency("wrongCurrency".equals(problem)?"usd":currency);
+        charge.setPaid(true); charge.setStatus("succeeded"); charge.setAmountCaptured("uncaptured".equals(problem)?0L:(long)amount);
+        charge.setDisputed("disputed".equals(problem)); charge.setAmountRefunded("refunded".equals(problem)?1L:0L);
+        when(stripe.readCharge("ch_upgrade")).thenReturn(charge);
+        return snapshot;
+    }
+
     private SubscriptionRecoveryStripeGateway.Snapshot invoiceHistoryTrialFixture(boolean later){
         enable();var snap=snapshot();snap.subscription().setMetadata(new HashMap<>(Map.of("purchase_type","subscription_intro_trial","plan_code","pro_trial_to_monthly","conversion_plan_code","pro_monthly")));
         if(later){snap.lines().get(0).getPeriod().setStart(now.plusSeconds(30*86400L).getEpochSecond());snap.lines().get(0).getPeriod().setEnd(now.plusSeconds(60*86400L).getEpochSecond());}else snap.invoice().setBillingReason("subscription_update");

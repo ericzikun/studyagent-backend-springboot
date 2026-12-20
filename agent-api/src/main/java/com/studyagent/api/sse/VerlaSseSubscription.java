@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ThreadPoolExecutor;
 
 @Configuration(proxyBeanMethods = true)
+@lombok.extern.slf4j.Slf4j
 public class VerlaSseSubscription {
     @Bean
     RedisMessageListenerContainer verlaSseListener(RedisConnectionFactory factory, VerlaSseRedis redis,
@@ -19,7 +20,10 @@ public class VerlaSseSubscription {
         container.setTaskExecutor(sseWorkers());
         container.addMessageListener((message, pattern) -> {
             String[] parts = new String(message.getBody(), StandardCharsets.UTF_8).split(":", 2);
-            gateway.onProgress(Long.valueOf(parts[0]), Long.parseLong(parts[1]));
+            long cid = Long.parseLong(parts[0]);
+            long seq = Long.parseLong(parts[1]);
+            log.debug("[Verla/sse/diag] redis notification received cid={} through={}", cid, seq);
+            gateway.onProgress(cid, seq);
         }, ChannelTopic.of(redis.channel()));
         return container;
     }

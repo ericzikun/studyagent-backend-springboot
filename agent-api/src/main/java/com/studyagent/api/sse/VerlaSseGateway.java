@@ -152,12 +152,16 @@ public class VerlaSseGateway {
 
     void onProgress(Long cid, long through) {
         var list = emitters.get(cid);
+        log.debug("[Verla/sse/diag] progress received cid={} through={} emitters={}",
+                cid, through, list == null ? 0 : list.size());
         if (list == null || through <= 0) return;
         // Serialize reads per conversation. Later hints recheck cursors after entering.
         synchronized (list) {
             var behind = new ArrayList<EmitterRegistration>();
             for (var reg : list) {
                 synchronized (reg.deliveryLock) {
+                    log.debug("[Verla/sse/diag] emitter state cid={} through={} lastSent={} closed={} replaying={}",
+                            cid, through, reg.lastSentEventId, reg.closed.get(), reg.replaying);
                     if (reg.closed.get() || reg.lastSentEventId >= through) continue;
                     if (reg.replaying) {
                         reg.pendingThrough = Math.max(reg.pendingThrough, through);
@@ -240,12 +244,16 @@ public class VerlaSseGateway {
         long cursor = targets.stream().mapToLong(reg -> reg.lastSentEventId).min().orElseThrow();
         while (cursor < through) {
             var page = inboxRepository.findReplayByConversation(cid, cursor, REPLAY_BATCH);
+            log.debug("[Verla/sse/diag] replay query cid={} after={} through={} rows={}",
+                    cid, cursor, through, page.size());
             if (page.isEmpty()) return;
             for (var row : page) {
                 // Live readers can consume the rest of a committed page in one query.
                 if (fullCatchUp && row.getDeliverySeq() > through) return;
                 cursor = row.getDeliverySeq();
                 var frame = fullCatchUp && shouldOmitPlanIntentReplay(row.getEventType()) ? null : toReplayPayload(row);
+                log.debug("[Verla/sse/diag] replay row cid={} deliverySeq={} status={} type={} frame={}",
+                        cid, row.getDeliverySeq(), row.getStatus(), row.getEventType(), frame == null ? "omitted" : "ready");
                 for (var reg : targets) {
                     synchronized (reg.deliveryLock) {
                         if (reg.closed.get() || reg.lastSentEventId >= cursor) continue;
@@ -281,6 +289,8 @@ public class VerlaSseGateway {
                     .name("verla")
                     .data(VerlaSseEventVO.from(payload), MediaType.APPLICATION_JSON));
             reg.lastSentEventId = eventId;
+            log.debug("[Verla/sse/diag] send success cid={} id={} type={}",
+                    conversationId, eventId, payload.getType());
             return true;
         } catch (IOException ioe) {
             log.debug("[Verla/sse] send io fail (likely disconnected) cid={} id={}: {}",

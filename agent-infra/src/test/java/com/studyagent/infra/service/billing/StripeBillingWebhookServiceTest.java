@@ -3813,6 +3813,70 @@ class StripeBillingWebhookServiceTest {
         method.invoke(service, eventId, invoice, eventType, eventSubscriptionId, eventCreated);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"basic", "plus"})
+    void annualActivationResetsSameTierButAddsForHigherTier(String tier) throws Exception {
+        UserSubscriptionEntity current = new UserSubscriptionEntity();
+        current.setClerkUserId("user_1");
+        current.setStripeSubscriptionId("sub_interval");
+        current.setPlanCode("basic_monthly");
+        current.setTier("basic");
+        current.setPendingPlanCode(tier + "_yearly");
+        current.setPendingEffectiveAt(LocalDateTime.of(2027, 2, 26, 12, 0));
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
+        when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
+        SubscriptionPlanEntity target = new SubscriptionPlanEntity();
+        target.setTier(tier);
+        target.setPlanCode(tier + "_yearly");
+        target.setBillingInterval("year");
+        target.setStripePriceId("price_year");
+        SubscriptionPlanEntity source = new SubscriptionPlanEntity();
+        source.setBillingInterval("month");
+        when(subscriptionPlanMapper.selectOne(any())).thenReturn(target, "basic".equals(tier) ? source : target, target);
+        Subscription sub = new Subscription();
+        sub.setCurrency("sgd");
+        sub.setId("sub_interval");
+        sub.setCustomer("cus_interval");
+        sub.setStatus("active");
+        sub.setMetadata(Map.of("clerk_user_id", "user_1"));
+        sub.setLatestInvoice("in_interval");
+        sub.setCurrentPeriodStart(1803643200L);
+        sub.setCurrentPeriodEnd(1835179200L);
+        SubscriptionItem item = new SubscriptionItem();
+        Price price = new Price();
+        price.setId("price_year");
+        item.setPrice(price);
+        sub.setItems(new com.stripe.model.SubscriptionItemCollection());
+        sub.getItems().setData(List.of(item));
+        StripeBillingWebhookService handler = org.mockito.Mockito.spy(service());
+        org.mockito.Mockito.doReturn(sub).when(handler).retrieveStripeSubscription(sub.getId());
+        Invoice invoice = new Invoice();
+        invoice.setId("in_interval");
+        invoice.setSubscription(sub.getId());
+        invoice.setBillingReason("subscription_update");
+        invoice.setCurrency("sgd");
+        invoice.setAmountPaid(10999L);
+        invokeHandleInvoicePaid(handler, invoice, sub.getId(), 1803646800L);
+        Instant start = Instant.parse("2027-02-26T12:00:00Z");
+        Instant end = Instant.parse("2027-03-26T12:00:00Z");
+        var order = org.mockito.ArgumentCaptor.forClass(RechargeOrderEntity.class);
+        verify(rechargeOrderMapper).insert(order.capture());
+        if ("basic".equals(tier)) {
+            assertEquals("subscription_renewal", order.getValue().getOrderType());
+            current.setPendingPlanCode(null);
+            current.setPendingEffectiveAt(null);
+            when(rechargeOrderMapper.selectOne(any())).thenReturn(null, order.getValue(), null);
+            invokeHandleInvoicePaid(handler, invoice, sub.getId(), 1803646801L);
+            verify(billingQuotaGateway, org.mockito.Mockito.times(2)).resetFromPaidInvoice(
+                    "user_1", sub.getId(), target.getPlanCode(), start, end, invoice.getId(), "subscription_renewal");
+            verify(billingQuotaGateway, never()).addFullPlanForUpgrade(any(), any(), any(), any(), any(), any());
+        } else {
+            assertEquals("subscription_upgrade", order.getValue().getOrderType());
+            verify(billingQuotaGateway).addFullPlanForUpgrade(
+                    "user_1", sub.getId(), target.getPlanCode(), start, end, invoice.getId());
+        }
+    }
+
     private void invokeHandleInvoicePaid(
             StripeBillingWebhookService service,
             Invoice invoice,

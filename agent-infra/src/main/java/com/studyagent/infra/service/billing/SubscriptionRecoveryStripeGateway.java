@@ -134,6 +134,11 @@ public class SubscriptionRecoveryStripeGateway {
     }
     public PaymentMethod readPaymentMethod(String id){outsideTransaction();try{return PaymentMethod.retrieve(id);}catch(StripeException e){throw readFailure(id,e);}}
     public Customer readCustomer(String id){outsideTransaction();try{return Customer.retrieve(id);}catch(StripeException e){throw readFailure(id,e);}}
+    public PaymentIntent readUpgradePayment(String id) {
+        outsideTransaction();
+        try { return PaymentIntent.retrieve(id); }
+        catch (StripeException e) { throw readFailure(id, e); }
+    }
     public Charge readCharge(String id){outsideTransaction();try{return Charge.retrieve(id);}catch(StripeException e){throw readFailure(id,e);}}
     public Dispute readDispute(String id){outsideTransaction();try{return Dispute.retrieve(id);}catch(StripeException e){throw readFailure(id,e);}}
     public Session findCheckout(String customerId,String orderNo){

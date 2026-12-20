@@ -76,6 +76,7 @@ class BillingDomainServiceImplTest {
     static void initTableInfo() {
         MybatisPlusTableInfoTestHelper.initTableInfo(RechargeOrderEntity.class);
         MybatisPlusTableInfoTestHelper.initTableInfo(UserSubscriptionEntity.class);
+        MybatisPlusTableInfoTestHelper.initTableInfo(SubscriptionPlanEntity.class);
     }
 
     @Mock
@@ -1037,6 +1038,587 @@ class BillingDomainServiceImplTest {
     }
 
     @Test
+    void downgradeSubscriptionPreservesActiveTrialEndOnCurrentPhaseOnly() throws Exception {
+        long now = Instant.now().getEpochSecond();
+        long start = now - 20L * 86400;
+        long end = now + 10L * 86400;
+        long trialEnd = end;
+
+        UserSubscriptionEntity current = downgradeCurrentSubscription("user_1", "sub_trial_preserve", "pro_monthly", "pro");
+        current.setCurrentPeriodStart(LocalDateTime.ofInstant(Instant.ofEpochSecond(start), java.time.ZoneOffset.UTC));
+        current.setCurrentPeriodEnd(LocalDateTime.ofInstant(Instant.ofEpochSecond(end), java.time.ZoneOffset.UTC));
+        SubscriptionPlanEntity currentPlan = plan("pro_monthly", "pro", "month", 7999);
+        currentPlan.setCurrency("hkd");
+        currentPlan.setStripePriceId("price_pro_monthly");
+        currentPlan.setIsActive(true);
+        SubscriptionPlanEntity targetPlan = plan("basic_monthly", "basic", "month", 1999);
+        targetPlan.setCurrency("hkd");
+        targetPlan.setStripePriceId("price_basic_monthly");
+        targetPlan.setIsActive(true);
+
+        when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
+        when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
+
+        TestBillingDomainService service = new TestBillingDomainService();
+        setStripeSecretKey(service, "sk_test_123");
+        Subscription subscription = subscription("sub_trial_preserve", null, "price_pro_monthly", start, end);
+        subscription.setCurrency("hkd");
+        subscription.setStatus("active");
+        subscription.setTrialEnd(trialEnd);
+        service.subscriptionToRetrieve = subscription;
+        service.replacementScheduleToCreate = schedule("sub_sched_new");
+        service.updatedScheduleToReturn = schedule("sub_sched_new");
+
+        service.downgradeSubscription("user_1", "basic_monthly");
+
+        var phases = service.lastScheduleUpdateParams.getPhases();
+        assertEquals(2, phases.size());
+        assertEquals(Long.valueOf(start), phases.get(0).getStartDate());
+        assertEquals(Long.valueOf(end), phases.get(0).getEndDate());
+        assertEquals("hkd", phases.get(0).getCurrency());
+        assertEquals(Long.valueOf(trialEnd), phases.get(0).getTrialEnd());
+        assertEquals("price_pro_monthly", phases.get(0).getItems().get(0).getPrice());
+        assertEquals(1L, phases.get(0).getItems().get(0).getQuantity());
+        assertEquals(Long.valueOf(end), phases.get(1).getStartDate());
+        assertEquals("price_basic_monthly", phases.get(1).getItems().get(0).getPrice());
+        assertNull(phases.get(1).getTrialEnd());
+        assertNotNull(service.lastScheduleUpdateOptions);
+        assertTrue(service.lastScheduleUpdateOptions.getIdempotencyKey().contains(":v3:"));
+    }
+
+    @Test
+    void downgradeSubscriptionDoesNotAddTrialEndWhenSubscriptionHasNone() throws Exception {
+        long now = Instant.now().getEpochSecond();
+        long start = now - 20L * 86400;
+        long end = now + 10L * 86400;
+
+        UserSubscriptionEntity current = downgradeCurrentSubscription("user_1", "sub_no_trial", "pro_monthly", "pro");
+        SubscriptionPlanEntity currentPlan = plan("pro_monthly", "pro", "month", 7999);
+        currentPlan.setCurrency("hkd");
+        currentPlan.setStripePriceId("price_pro_monthly");
+        currentPlan.setIsActive(true);
+        SubscriptionPlanEntity targetPlan = plan("basic_monthly", "basic", "month", 1999);
+        targetPlan.setCurrency("hkd");
+        targetPlan.setStripePriceId("price_basic_monthly");
+        targetPlan.setIsActive(true);
+
+        when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
+        when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
+
+        TestBillingDomainService service = new TestBillingDomainService();
+        setStripeSecretKey(service, "sk_test_123");
+        Subscription subscription = subscription("sub_no_trial", null, "price_pro_monthly", start, end);
+        subscription.setCurrency("hkd");
+        subscription.setStatus("active");
+        service.subscriptionToRetrieve = subscription;
+        service.replacementScheduleToCreate = schedule("sub_sched_new");
+        service.updatedScheduleToReturn = schedule("sub_sched_new");
+
+        service.downgradeSubscription("user_1", "basic_monthly");
+
+        var phases = service.lastScheduleUpdateParams.getPhases();
+        assertNull(phases.get(0).getTrialEnd());
+        assertNull(phases.get(1).getTrialEnd());
+    }
+
+    @Test
+    void downgradeSubscriptionDoesNotReviveEndedTrial() throws Exception {
+        long now = Instant.now().getEpochSecond();
+        long start = now - 30L * 86400;
+        long end = now + 5L * 86400;
+        long endedTrial = now - 3600;
+
+        UserSubscriptionEntity current = downgradeCurrentSubscription("user_1", "sub_ended_trial", "pro_monthly", "pro");
+        SubscriptionPlanEntity currentPlan = plan("pro_monthly", "pro", "month", 7999);
+        currentPlan.setCurrency("hkd");
+        currentPlan.setStripePriceId("price_pro_monthly");
+        currentPlan.setIsActive(true);
+        SubscriptionPlanEntity targetPlan = plan("basic_monthly", "basic", "month", 1999);
+        targetPlan.setCurrency("hkd");
+        targetPlan.setStripePriceId("price_basic_monthly");
+        targetPlan.setIsActive(true);
+
+        when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
+        when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
+
+        TestBillingDomainService service = new TestBillingDomainService();
+        setStripeSecretKey(service, "sk_test_123");
+        Subscription subscription = subscription("sub_ended_trial", null, "price_pro_monthly", start, end);
+        subscription.setCurrency("hkd");
+        subscription.setStatus("active");
+        subscription.setTrialEnd(endedTrial);
+        service.subscriptionToRetrieve = subscription;
+        service.replacementScheduleToCreate = schedule("sub_sched_new");
+        service.updatedScheduleToReturn = schedule("sub_sched_new");
+
+        service.downgradeSubscription("user_1", "basic_monthly");
+
+        assertNull(service.lastScheduleUpdateParams.getPhases().get(0).getTrialEnd());
+        assertNull(service.lastScheduleUpdateParams.getPhases().get(1).getTrialEnd());
+    }
+
+    @Test
+    void downgradeSubscriptionRejectsTrialingSubscriptionWithoutConfirmableTrialEndBeforeAnyWrite() throws Exception {
+        long now = Instant.now().getEpochSecond();
+        long start = now - 5L * 86400;
+        long end = now + 25L * 86400;
+
+        UserSubscriptionEntity current = downgradeCurrentSubscription("user_1", "sub_trialing_missing", "pro_monthly", "pro");
+        SubscriptionPlanEntity currentPlan = plan("pro_monthly", "pro", "month", 7999);
+        currentPlan.setCurrency("hkd");
+        currentPlan.setStripePriceId("price_pro_monthly");
+        currentPlan.setIsActive(true);
+        SubscriptionPlanEntity targetPlan = plan("basic_monthly", "basic", "month", 1999);
+        targetPlan.setCurrency("hkd");
+        targetPlan.setStripePriceId("price_basic_monthly");
+        targetPlan.setIsActive(true);
+
+        when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
+
+        TestBillingDomainService service = new TestBillingDomainService();
+        setStripeSecretKey(service, "sk_test_123");
+        Subscription subscription = subscription("sub_trialing_missing", null, "price_pro_monthly", start, end);
+        subscription.setCurrency("hkd");
+        subscription.setStatus("trialing");
+        service.subscriptionToRetrieve = subscription;
+        service.replacementScheduleToCreate = schedule("sub_sched_new");
+
+        BillingDomainException error = assertThrows(BillingDomainException.class,
+                () -> service.downgradeSubscription("user_1", "basic_monthly"));
+
+        assertEquals("SUBSCRIPTION_STATE_INVALID", error.getCode());
+        assertNull(service.releasedScheduleId);
+        assertEquals(0, service.createdSchedules);
+        assertEquals(0, service.scheduleUpdateAttempts);
+    }
+
+    @Test
+    void downgradeSubscriptionRejectsExistingPhaseConflictBeforeReleasingSchedule() throws Exception {
+        long now = Instant.now().getEpochSecond();
+        long start = now - 5L * 86400;
+        long end = now + 25L * 86400;
+
+        UserSubscriptionEntity current = downgradeCurrentSubscription("user_1", "sub_phase_conflict", "pro_monthly", "pro");
+        current.setStripeScheduleId("sub_sched_old");
+        SubscriptionPlanEntity currentPlan = plan("pro_monthly", "pro", "month", 7999);
+        currentPlan.setCurrency("hkd");
+        currentPlan.setStripePriceId("price_pro_monthly");
+        currentPlan.setIsActive(true);
+        SubscriptionPlanEntity targetPlan = plan("basic_monthly", "basic", "month", 1999);
+        targetPlan.setCurrency("hkd");
+        targetPlan.setStripePriceId("price_basic_monthly");
+        targetPlan.setIsActive(true);
+
+        when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
+
+        TestBillingDomainService service = new TestBillingDomainService();
+        setStripeSecretKey(service, "sk_test_123");
+        Subscription subscription = subscription("sub_phase_conflict", "sub_sched_old", "price_pro_monthly", start, end);
+        subscription.setCurrency("hkd");
+        subscription.setStatus("active");
+        service.subscriptionToRetrieve = subscription;
+        service.existingScheduleToRetrieve = scheduleWithPhases("sub_sched_old",
+                phase(start, end - 3600, "price_pro_monthly", 1L, null));
+        service.replacementScheduleToCreate = schedule("sub_sched_new");
+
+        BillingDomainException error = assertThrows(BillingDomainException.class,
+                () -> service.downgradeSubscription("user_1", "basic_monthly"));
+
+        assertEquals("SUBSCRIPTION_STATE_INVALID", error.getCode());
+        assertNull(service.releasedScheduleId);
+        assertEquals(0, service.createdSchedules);
+        assertEquals(0, service.scheduleUpdateAttempts);
+    }
+
+    @Test
+    void downgradeSubscriptionTimeoutWithRemoteAppliedSucceedsAfterReadbackWithoutReleaseOrSecondUpdate() throws Exception {
+        long now = Instant.now().getEpochSecond();
+        long start = now - 20L * 86400;
+        long end = now + 10L * 86400;
+        long trialEnd = end;
+
+        UserSubscriptionEntity current = downgradeCurrentSubscription("user_1", "sub_timeout_applied", "pro_monthly", "pro");
+        SubscriptionPlanEntity currentPlan = plan("pro_monthly", "pro", "month", 7999);
+        currentPlan.setCurrency("hkd");
+        currentPlan.setStripePriceId("price_pro_monthly");
+        currentPlan.setIsActive(true);
+        SubscriptionPlanEntity targetPlan = plan("basic_monthly", "basic", "month", 1999);
+        targetPlan.setCurrency("hkd");
+        targetPlan.setStripePriceId("price_basic_monthly");
+        targetPlan.setIsActive(true);
+
+        when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
+        when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
+
+        TestBillingDomainService service = new TestBillingDomainService();
+        setStripeSecretKey(service, "sk_test_123");
+        Subscription subscription = subscription("sub_timeout_applied", null, "price_pro_monthly", start, end);
+        subscription.setCurrency("hkd");
+        subscription.setStatus("active");
+        subscription.setTrialEnd(trialEnd);
+        service.subscriptionToRetrieve = subscription;
+        service.replacementScheduleToCreate = schedule("sub_sched_new");
+        service.updatedScheduleToReturn = schedule("sub_sched_new");
+        service.scheduleUpdateFailure = new com.stripe.exception.ApiConnectionException("timeout");
+        service.applyScheduleUpdateBeforeFailure = true;
+
+        var result = service.downgradeSubscription("user_1", "basic_monthly");
+
+        assertEquals("basic_monthly", result.getPendingPlanCode());
+        assertEquals("sub_sched_new", result.getStripeScheduleId());
+        assertNull(service.releasedScheduleId);
+        assertEquals(1, service.scheduleUpdateAttempts);
+        assertEquals(0, service.updatedSchedules);
+    }
+
+    @Test
+    void downgradeSubscriptionTimeoutWithUnreadableResultReportsPendingVerificationWithoutRelease() throws Exception {
+        long now = Instant.now().getEpochSecond();
+        long start = now - 20L * 86400;
+        long end = now + 10L * 86400;
+        long trialEnd = end;
+
+        UserSubscriptionEntity current = downgradeCurrentSubscription("user_1", "sub_timeout_unknown", "pro_monthly", "pro");
+        SubscriptionPlanEntity currentPlan = plan("pro_monthly", "pro", "month", 7999);
+        currentPlan.setCurrency("hkd");
+        currentPlan.setStripePriceId("price_pro_monthly");
+        currentPlan.setIsActive(true);
+        SubscriptionPlanEntity targetPlan = plan("basic_monthly", "basic", "month", 1999);
+        targetPlan.setCurrency("hkd");
+        targetPlan.setStripePriceId("price_basic_monthly");
+        targetPlan.setIsActive(true);
+
+        when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
+
+        TestBillingDomainService service = new TestBillingDomainService();
+        setStripeSecretKey(service, "sk_test_123");
+        Subscription subscription = subscription("sub_timeout_unknown", null, "price_pro_monthly", start, end);
+        subscription.setCurrency("hkd");
+        subscription.setStatus("active");
+        subscription.setTrialEnd(trialEnd);
+        service.subscriptionToRetrieve = subscription;
+        service.replacementScheduleToCreate = schedule("sub_sched_new");
+        service.updatedScheduleToReturn = schedule("sub_sched_new");
+        service.scheduleUpdateFailure = new com.stripe.exception.ApiConnectionException("timeout");
+        service.scheduleRetrieveFailure = new com.stripe.exception.ApiConnectionException("readback timeout");
+
+        BillingDomainException error = assertThrows(BillingDomainException.class,
+                () -> service.downgradeSubscription("user_1", "basic_monthly"));
+
+        assertEquals("PAYMENT_PROCESSING", error.getCode());
+        assertNull(service.releasedScheduleId);
+        assertEquals(1, service.scheduleUpdateAttempts);
+        assertNull(current.getPendingPlanCode());
+        assertNull(current.getStripeScheduleId());
+    }
+
+    @Test
+    void downgradeRetryAfterUnknownResultReusesRemoteScheduleWithoutReleaseOrSecondUpdate() throws Exception {
+        long now = Instant.now().getEpochSecond();
+        long start = now - 20L * 86400;
+        long end = now + 10L * 86400;
+        long trialEnd = end;
+        UserSubscriptionEntity current = downgradeCurrentSubscription("user_1", "sub_timeout_unknown", "pro_monthly", "pro");
+        SubscriptionPlanEntity currentPlan = plan("pro_monthly", "pro", "month", 7999);
+        currentPlan.setCurrency("hkd");
+        currentPlan.setStripePriceId("price_pro_monthly");
+        currentPlan.setIsActive(true);
+        SubscriptionPlanEntity targetPlan = plan("basic_monthly", "basic", "month", 1999);
+        targetPlan.setCurrency("hkd");
+        targetPlan.setStripePriceId("price_basic_monthly");
+        targetPlan.setIsActive(true);
+        when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
+        when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
+        TestBillingDomainService service = new TestBillingDomainService();
+        setStripeSecretKey(service, "sk_test_123");
+        Subscription subscription = subscription("sub_timeout_unknown", null, "price_pro_monthly", start, end);
+        subscription.setCurrency("hkd");
+        subscription.setStatus("active");
+        subscription.setTrialEnd(trialEnd);
+        service.subscriptionToRetrieve = subscription;
+        service.replacementScheduleToCreate = schedule("sub_sched_new");
+        service.updatedScheduleToReturn = schedule("sub_sched_new");
+        service.scheduleUpdateFailure = new com.stripe.exception.ApiConnectionException("timeout");
+        service.applyScheduleUpdateBeforeFailure = true;
+        service.scheduleRetrieveFailure = new com.stripe.exception.ApiConnectionException("readback timeout");
+
+        BillingDomainException error = assertThrows(BillingDomainException.class,
+                () -> service.downgradeSubscription("user_1", "basic_monthly"));
+        assertEquals("PAYMENT_PROCESSING", error.getCode());
+        assertNull(service.releasedScheduleId);
+        assertEquals(1, service.scheduleUpdateAttempts);
+        assertNull(current.getPendingPlanCode());
+
+        service.scheduleRetrieveFailure = null;
+        service.scheduleUpdateFailure = null;
+        subscription.setSchedule("sub_sched_new");
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
+
+        var result = service.downgradeSubscription("user_1", "basic_monthly");
+
+        assertEquals("basic_monthly", result.getPendingPlanCode());
+        assertEquals("sub_sched_new", result.getStripeScheduleId());
+        assertNull(service.releasedScheduleId);
+        assertEquals(1, service.scheduleUpdateAttempts);
+        assertEquals(1, service.createdSchedules);
+    }
+
+    @Test
+    void downgradeRetryWithDifferentTargetConflictsWithoutReleaseOrUpdate() throws Exception {
+        long now = Instant.now().getEpochSecond();
+        long start = now - 20L * 86400;
+        long end = now + 10L * 86400;
+        long trialEnd = end;
+        UserSubscriptionEntity current = downgradeCurrentSubscription("user_1", "sub_retry_diff", "pro_monthly", "pro");
+        SubscriptionPlanEntity currentPlan = plan("pro_monthly", "pro", "month", 7999);
+        currentPlan.setCurrency("hkd");
+        currentPlan.setStripePriceId("price_pro_monthly");
+        currentPlan.setIsActive(true);
+        SubscriptionPlanEntity plusPlan = plan("plus_monthly", "plus", "month", 3999);
+        plusPlan.setCurrency("hkd");
+        plusPlan.setStripePriceId("price_plus_monthly");
+        plusPlan.setIsActive(true);
+        when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(plusPlan, currentPlan);
+        TestBillingDomainService service = new TestBillingDomainService();
+        setStripeSecretKey(service, "sk_test_123");
+        Subscription subscription = subscription("sub_retry_diff", "sub_sched_new", "price_pro_monthly", start, end);
+        subscription.setCurrency("hkd");
+        subscription.setStatus("active");
+        subscription.setTrialEnd(trialEnd);
+        service.subscriptionToRetrieve = subscription;
+        service.existingScheduleToRetrieve = scheduleWithPhases("sub_sched_new",
+                phase(start, end, "price_pro_monthly", 1L, trialEnd),
+                phase(end, null, "price_basic_monthly", 1L, null));
+
+        BillingDomainException error = assertThrows(BillingDomainException.class,
+                () -> service.downgradeSubscription("user_1", "plus_monthly"));
+
+        assertEquals("SUBSCRIPTION_STATE_INVALID", error.getCode());
+        assertNull(service.releasedScheduleId);
+        assertEquals(0, service.scheduleUpdateAttempts);
+        assertEquals(0, service.createdSchedules);
+        assertNull(current.getPendingPlanCode());
+    }
+
+    @Test
+    void downgradeRetryFromNewServiceInstanceReusesRemoteScheduleWithoutWrite() throws Exception {
+        long now = Instant.now().getEpochSecond();
+        long start = now - 20L * 86400;
+        long end = now + 10L * 86400;
+        long trialEnd = end;
+        UserSubscriptionEntity current = downgradeCurrentSubscription("user_1", "sub_retry_cross", "pro_monthly", "pro");
+        SubscriptionPlanEntity currentPlan = plan("pro_monthly", "pro", "month", 7999);
+        currentPlan.setCurrency("hkd");
+        currentPlan.setStripePriceId("price_pro_monthly");
+        currentPlan.setIsActive(true);
+        SubscriptionPlanEntity targetPlan = plan("basic_monthly", "basic", "month", 1999);
+        targetPlan.setCurrency("hkd");
+        targetPlan.setStripePriceId("price_basic_monthly");
+        targetPlan.setIsActive(true);
+        when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
+        when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
+        SubscriptionSchedule appliedSchedule = scheduleWithPhases("sub_sched_new",
+                phase(start, end, "price_pro_monthly", 1L, trialEnd),
+                phase(end, null, "price_basic_monthly", 1L, null));
+        appliedSchedule.setMetadata(Map.of("pending_plan_code", "basic_monthly", "change_type", "downgrade"));
+
+        TestBillingDomainService firstInstance = new TestBillingDomainService();
+        setStripeSecretKey(firstInstance, "sk_test_123");
+        Subscription subscription = subscription("sub_retry_cross", null, "price_pro_monthly", start, end);
+        subscription.setCurrency("hkd");
+        subscription.setStatus("active");
+        subscription.setTrialEnd(trialEnd);
+        firstInstance.subscriptionToRetrieve = subscription;
+        firstInstance.replacementScheduleToCreate = schedule("sub_sched_new");
+        firstInstance.updatedScheduleToReturn = schedule("sub_sched_new");
+        firstInstance.scheduleUpdateFailure = new com.stripe.exception.ApiConnectionException("timeout");
+        firstInstance.applyScheduleUpdateBeforeFailure = true;
+        firstInstance.scheduleRetrieveFailure = new com.stripe.exception.ApiConnectionException("readback timeout");
+        assertThrows(BillingDomainException.class,
+                () -> firstInstance.downgradeSubscription("user_1", "basic_monthly"));
+        assertNull(current.getPendingPlanCode());
+
+        TestBillingDomainService secondInstance = new TestBillingDomainService();
+        setStripeSecretKey(secondInstance, "sk_test_123");
+        Subscription subscriptionOnSecond = subscription("sub_retry_cross", "sub_sched_new", "price_pro_monthly", start, end);
+        subscriptionOnSecond.setCurrency("hkd");
+        subscriptionOnSecond.setStatus("active");
+        subscriptionOnSecond.setTrialEnd(trialEnd);
+        secondInstance.subscriptionToRetrieve = subscriptionOnSecond;
+        secondInstance.existingScheduleToRetrieve = appliedSchedule;
+        secondInstance.replacementScheduleToCreate = schedule("sub_sched_should_not_create");
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
+
+        var result = secondInstance.downgradeSubscription("user_1", "basic_monthly");
+
+        assertEquals("basic_monthly", result.getPendingPlanCode());
+        assertEquals("sub_sched_new", result.getStripeScheduleId());
+        assertNull(secondInstance.releasedScheduleId);
+        assertEquals(0, secondInstance.scheduleUpdateAttempts);
+        assertEquals(0, secondInstance.createdSchedules);
+    }
+
+    @Test
+    void downgradeRetryWithOnlyCurrentPhaseUntrackedBlocksWithoutReleaseOrUpdate() throws Exception {
+        long now = Instant.now().getEpochSecond();
+        long start = now - 20L * 86400;
+        long end = now + 10L * 86400;
+        long trialEnd = end;
+        UserSubscriptionEntity current = downgradeCurrentSubscription("user_1", "sub_single_phase", "pro_monthly", "pro");
+        SubscriptionPlanEntity currentPlan = plan("pro_monthly", "pro", "month", 7999);
+        currentPlan.setCurrency("hkd");
+        currentPlan.setStripePriceId("price_pro_monthly");
+        currentPlan.setIsActive(true);
+        SubscriptionPlanEntity targetPlan = plan("basic_monthly", "basic", "month", 1999);
+        targetPlan.setCurrency("hkd");
+        targetPlan.setStripePriceId("price_basic_monthly");
+        targetPlan.setIsActive(true);
+        when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
+        org.mockito.Mockito.lenient().when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
+        TestBillingDomainService service = new TestBillingDomainService();
+        setStripeSecretKey(service, "sk_test_123");
+        Subscription subscription = subscription("sub_single_phase", null, "price_pro_monthly", start, end);
+        subscription.setCurrency("hkd");
+        subscription.setStatus("active");
+        subscription.setTrialEnd(trialEnd);
+        service.subscriptionToRetrieve = subscription;
+        service.replacementScheduleToCreate = schedule("sub_sched_new");
+        service.updatedScheduleToReturn = schedule("sub_sched_new");
+        service.scheduleUpdateFailure = new com.stripe.exception.ApiConnectionException("timeout");
+        service.applyScheduleUpdateBeforeFailure = false;
+        service.scheduleRetrieveFailure = new com.stripe.exception.ApiConnectionException("readback timeout");
+        assertThrows(BillingDomainException.class,
+                () -> service.downgradeSubscription("user_1", "basic_monthly"));
+
+        service.scheduleRetrieveFailure = null;
+        service.scheduleUpdateFailure = null;
+        subscription.setSchedule("sub_sched_new");
+        service.existingScheduleToRetrieve = scheduleWithPhases("sub_sched_new",
+                phase(start, end, "price_pro_monthly", 1L, trialEnd));
+        service.replacementScheduleToCreate = schedule("sub_sched_retry");
+        service.updatedScheduleToReturn = schedule("sub_sched_retry");
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
+
+        BillingDomainException error = assertThrows(BillingDomainException.class,
+                () -> service.downgradeSubscription("user_1", "basic_monthly"));
+
+        assertEquals("SUBSCRIPTION_STATE_INVALID", error.getCode());
+        assertNull(service.releasedScheduleId);
+        assertEquals(1, service.scheduleUpdateAttempts);
+        assertEquals(1, service.createdSchedules);
+        assertNull(current.getPendingPlanCode());
+    }
+
+    @Test
+    void downgradeRetryWithMatchingPhasesButMissingMetadataUntrackedBlocksWithoutWrite() throws Exception {
+        long now = Instant.now().getEpochSecond();
+        long start = now - 20L * 86400;
+        long end = now + 10L * 86400;
+        long trialEnd = end;
+        UserSubscriptionEntity current = downgradeCurrentSubscription("user_1", "sub_meta_missing", "pro_monthly", "pro");
+        SubscriptionPlanEntity currentPlan = plan("pro_monthly", "pro", "month", 7999);
+        currentPlan.setCurrency("hkd");
+        currentPlan.setStripePriceId("price_pro_monthly");
+        currentPlan.setIsActive(true);
+        SubscriptionPlanEntity targetPlan = plan("basic_monthly", "basic", "month", 1999);
+        targetPlan.setCurrency("hkd");
+        targetPlan.setStripePriceId("price_basic_monthly");
+        targetPlan.setIsActive(true);
+        when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
+        TestBillingDomainService service = new TestBillingDomainService();
+        setStripeSecretKey(service, "sk_test_123");
+        Subscription subscription = subscription("sub_meta_missing", "sub_sched_unverified", "price_pro_monthly", start, end);
+        subscription.setCurrency("hkd");
+        subscription.setStatus("active");
+        subscription.setTrialEnd(trialEnd);
+        service.subscriptionToRetrieve = subscription;
+        service.existingScheduleToRetrieve = scheduleWithPhases("sub_sched_unverified",
+                phase(start, end, "price_pro_monthly", 1L, trialEnd),
+                phase(end, null, "price_basic_monthly", 1L, null));
+
+        BillingDomainException error = assertThrows(BillingDomainException.class,
+                () -> service.downgradeSubscription("user_1", "basic_monthly"));
+
+        assertEquals("SUBSCRIPTION_STATE_INVALID", error.getCode());
+        assertNull(service.releasedScheduleId);
+        assertEquals(0, service.scheduleUpdateAttempts);
+        assertEquals(0, service.createdSchedules);
+        assertNull(current.getPendingPlanCode());
+    }
+
+    @Test
+    void downgradeSubscriptionAfterRecoveryPaymentPreservesTechnicalTrialEnd() throws Exception {
+        long now = Instant.now().getEpochSecond();
+        long start = now - 2L * 86400;
+        long end = now + 28L * 86400;
+        long trialEnd = end;
+
+        UserSubscriptionEntity current = downgradeCurrentSubscription("user_1", "sub_recovery_trial", "pro_monthly", "pro");
+        current.setPaymentRecoveryId(91L);
+        SubscriptionPlanEntity currentPlan = plan("pro_monthly", "pro", "month", 7999);
+        currentPlan.setCurrency("hkd");
+        currentPlan.setStripePriceId("price_pro_monthly");
+        currentPlan.setIsActive(true);
+        SubscriptionPlanEntity targetPlan = plan("basic_monthly", "basic", "month", 1999);
+        targetPlan.setCurrency("hkd");
+        targetPlan.setStripePriceId("price_basic_monthly");
+        targetPlan.setIsActive(true);
+
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
+        when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
+
+        TestBillingDomainService service = new TestBillingDomainService();
+        setStripeSecretKey(service, "sk_test_123");
+        var resolver = org.mockito.Mockito.mock(com.studyagent.service.domain.billing.PaymentRecoveryAccessService.class);
+        var summary = new com.studyagent.service.domain.billing.PaymentRecoverySummary("91", "PAID", false,
+                "pro", "pro_monthly", 18900L, 18900L, 0L, "hkd", null, null, null, List.of(), "CONFIRMED", null, null);
+        when(resolver.resolveForUpdate("user_1", "sub_recovery_trial")).thenReturn(
+                new com.studyagent.service.domain.billing.PaymentRecoveryAccess(false, true,
+                        Instant.ofEpochSecond(start), Instant.ofEpochSecond(end), summary));
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "paymentRecoveryAccessService", resolver);
+        Subscription subscription = subscription("sub_recovery_trial", null, "price_pro_monthly", start, end);
+        subscription.setCurrency("hkd");
+        subscription.setStatus("trialing");
+        subscription.setTrialEnd(trialEnd);
+        service.subscriptionToRetrieve = subscription;
+        service.replacementScheduleToCreate = schedule("sub_sched_new");
+        service.updatedScheduleToReturn = schedule("sub_sched_new");
+
+        service.downgradeSubscription("user_1", "basic_monthly");
+
+        var phases = service.lastScheduleUpdateParams.getPhases();
+        assertEquals(Long.valueOf(trialEnd), phases.get(0).getTrialEnd());
+        assertNull(phases.get(1).getTrialEnd());
+    }
+
+    private UserSubscriptionEntity downgradeCurrentSubscription(
+            String user, String subscriptionId, String planCode, String tier) {
+        UserSubscriptionEntity current = new UserSubscriptionEntity();
+        current.setId(40L);
+        current.setClerkUserId(user);
+        current.setPlanCode(planCode);
+        current.setTier(tier);
+        current.setStatus("active");
+        current.setStripeSubscriptionId(subscriptionId);
+        current.setCurrentPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
+        current.setCurrentPeriodEnd(LocalDateTime.parse("2026-07-24T10:00:00"));
+        return current;
+    }
+
+    @Test
     void manualUpgradeQuote_monthlyToMonthlyChargesTargetMonthlyFullPrice() {
         UpgradeChargeQuote quote = UpgradeChargeCalculator.quote(
                 plan("basic_monthly", "basic", "month", 999),
@@ -1098,6 +1680,610 @@ class BillingDomainServiceImplTest {
     }
 
     @Test
+    void annualUpgradePreviewUsesManualUpgradePaidInvoiceInsteadOfTechnicalZeroLatestInvoice() {
+        AnnualUpgradeFixture fixture = annualUpgradeFixture(
+                "basic_yearly", "basic", 61900, "plus_yearly", "plus", 119900);
+        fixture.addManualUpgradeSource("RO_BASIC_PAID", "basic_yearly", "cs_basic", "pi_basic",
+                "in_basic_paid", 61900L, 0L, false, "hkd");
+        fixture.service.subscriptionToRetrieve.setLatestInvoice("in_technical_zero");
+        fixture.addInvoice("in_technical_zero", 0L, 0L, "hkd", "sub_annual", "cus_123", null);
+
+        var quote = fixture.service.getPurchaseQuote("user_1", "subscription", "plus_yearly");
+
+        assertEquals(63159, quote.getAmountCents());
+        assertEquals("hkd", quote.getCurrency());
+        assertEquals("upgrade", quote.getAction());
+    }
+
+    @Test
+    void annualUpgradePreviewSecondUpgradeUsesFirstUpgradeActualPayment() {
+        AnnualUpgradeFixture fixture = annualUpgradeFixture(
+                "plus_yearly", "plus", 119900, "pro_yearly", "pro", 226800);
+        fixture.addManualUpgradeSource("RO_PLUS_PAID", "plus_yearly", "cs_plus", "pi_plus",
+                "in_plus_paid", 63159L, 0L, false, "hkd");
+        fixture.service.subscriptionToRetrieve.setLatestInvoice("in_technical_zero_2");
+        fixture.addInvoice("in_technical_zero_2", 0L, 0L, "hkd", "sub_annual", "cus_123", null);
+
+        var quote = fixture.service.getPurchaseQuote("user_1", "subscription", "pro_yearly");
+
+        assertEquals(168905, quote.getAmountCents());
+        assertEquals("hkd", quote.getCurrency());
+    }
+
+    @Test
+    void annualUpgradePreviewRejectsTechnicalZeroInvoiceWithoutRealSource() {
+        AnnualUpgradeFixture fixture = annualUpgradeFixture(
+                "basic_yearly", "basic", 61900, "plus_yearly", "plus", 119900);
+        fixture.service.subscriptionToRetrieve.setLatestInvoice("in_technical_zero");
+        fixture.addInvoice("in_technical_zero", 0L, 0L, "hkd", "sub_annual", "cus_123", null);
+        when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of());
+
+        BillingDomainException error = assertThrows(BillingDomainException.class,
+                () -> fixture.service.getPurchaseQuote("user_1", "subscription", "plus_yearly"));
+
+        assertEquals("UPGRADE_QUOTE_UNAVAILABLE", error.getCode());
+    }
+
+    @Test
+    void annualUpgradePreviewUsesOrdinaryRenewalInvoiceWithPartialRefund() {
+        AnnualUpgradeFixture fixture = annualUpgradeFixture(
+                "basic_yearly", "basic", 61900, "plus_yearly", "plus", 119900);
+        fixture.service.subscriptionToRetrieve.setLatestInvoice("in_renewal");
+        fixture.addInvoice("in_renewal", 61900L, 61900L, "hkd", "sub_annual", "cus_123", "ch_renewal");
+        fixture.addCharge("ch_renewal", 61900L, 10000L, false, "hkd");
+        when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of());
+
+        var quote = fixture.service.getPurchaseQuote("user_1", "subscription", "plus_yearly");
+
+        assertEquals(72325, quote.getAmountCents());
+    }
+
+    @Test
+    void annualUpgradePreviewRejectsDisputedCharge() {
+        AnnualUpgradeFixture fixture = annualUpgradeFixture(
+                "basic_yearly", "basic", 61900, "plus_yearly", "plus", 119900);
+        fixture.service.subscriptionToRetrieve.setLatestInvoice("in_renewal");
+        fixture.addInvoice("in_renewal", 61900L, 61900L, "hkd", "sub_annual", "cus_123", "ch_renewal");
+        fixture.addCharge("ch_renewal", 61900L, 0L, true, "hkd");
+        when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of());
+
+        BillingDomainException error = assertThrows(BillingDomainException.class,
+                () -> fixture.service.getPurchaseQuote("user_1", "subscription", "plus_yearly"));
+
+        assertEquals("UPGRADE_QUOTE_UNAVAILABLE", error.getCode());
+    }
+
+    @Test
+    void annualUpgradePreviewRejectsCurrencyMismatchFromManualUpgradeSource() {
+        AnnualUpgradeFixture fixture = annualUpgradeFixture(
+                "basic_yearly", "basic", 61900, "plus_yearly", "plus", 119900);
+        fixture.addManualUpgradeSource("RO_BASIC_USD", "basic_yearly", "cs_basic", "pi_basic",
+                "in_basic_usd", 61900L, 0L, false, "usd");
+        fixture.service.subscriptionToRetrieve.setLatestInvoice("in_technical_zero");
+        fixture.addInvoice("in_technical_zero", 0L, 0L, "hkd", "sub_annual", "cus_123", null);
+
+        BillingDomainException error = assertThrows(BillingDomainException.class,
+                () -> fixture.service.getPurchaseQuote("user_1", "subscription", "plus_yearly"));
+
+        assertEquals("UPGRADE_QUOTE_UNAVAILABLE", error.getCode());
+    }
+
+    @Test
+    void annualUpgradePreviewRejectsUnverifiableManualUpgradeEvidence() {
+        AnnualUpgradeFixture fixture = annualUpgradeFixture(
+                "basic_yearly", "basic", 61900, "plus_yearly", "plus", 119900);
+        fixture.addManualUpgradeSource("RO_BASIC_UNPAID", "basic_yearly", "cs_basic", "pi_basic",
+                "in_basic_paid", 61900L, 0L, false, "hkd");
+        fixture.service.sessionsById.get("cs_basic").setPaymentStatus("unpaid");
+        fixture.service.subscriptionToRetrieve.setLatestInvoice("in_technical_zero");
+        fixture.addInvoice("in_technical_zero", 0L, 0L, "hkd", "sub_annual", "cus_123", null);
+
+        BillingDomainException error = assertThrows(BillingDomainException.class,
+                () -> fixture.service.getPurchaseQuote("user_1", "subscription", "plus_yearly"));
+
+        assertEquals("UPGRADE_QUOTE_UNAVAILABLE", error.getCode());
+    }
+
+    private final class AnnualUpgradeFixture {
+        private final TestBillingDomainService service = new TestBillingDomainService();
+        private final LocalDateTime periodStart;
+        private final LocalDateTime periodEnd;
+        private RechargeOrderEntity lastManualOrder;
+        private SubscriptionPlanEntity currentPlan;
+        private SubscriptionPlanEntity targetPlan;
+
+        private AnnualUpgradeFixture(String currentCode, String currentTier, int currentPrice,
+                                     String targetCode, String targetTier, int targetPrice) {
+            this.periodStart = LocalDateTime.now().minusDays(19).withNano(0);
+            this.periodEnd = periodStart.plusYears(1);
+            long startEpoch = periodStart.toEpochSecond(java.time.ZoneOffset.UTC);
+            long endEpoch = periodEnd.toEpochSecond(java.time.ZoneOffset.UTC);
+            UserSubscriptionEntity current = new UserSubscriptionEntity();
+            current.setId(50L);
+            current.setClerkUserId("user_1");
+            current.setPlanCode(currentCode);
+            current.setTier(currentTier);
+            current.setStatus("active");
+            current.setStripeCustomerId("cus_123");
+            current.setStripeSubscriptionId("sub_annual");
+            current.setCurrentPeriodStart(periodStart);
+            current.setCurrentPeriodEnd(periodEnd);
+            current.setQuotaPeriodStart(periodStart);
+            current.setCurrency("hkd");
+
+            SubscriptionPlanEntity currentPlan = plan(currentCode, currentTier, "year", currentPrice);
+            currentPlan.setCurrency("hkd");
+            currentPlan.setStripePriceId("price_" + currentCode);
+            currentPlan.setIsActive(true);
+            SubscriptionPlanEntity targetPlan = plan(targetCode, targetTier, "year", targetPrice);
+            targetPlan.setCurrency("hkd");
+            targetPlan.setStripePriceId("price_" + targetCode);
+            targetPlan.setIsActive(true);
+            this.currentPlan = currentPlan;
+            this.targetPlan = targetPlan;
+
+            org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+            org.mockito.Mockito.lenient().when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
+            org.mockito.Mockito.lenient().when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
+            setStripeSecretKeyUnchecked(service, "sk_test_123");
+            Subscription remote = subscription("sub_annual", null, "price_" + currentCode, startEpoch, endEpoch);
+            remote.setCurrency("hkd");
+            remote.setStatus("active");
+            remote.setCustomer("cus_123");
+            remote.setLatestInvoice("in_latest_paid");
+            service.subscriptionToRetrieve = remote;
+        }
+
+        private void addInvoice(String invoiceId, long amountPaid, long subtotal, String currency,
+                                String subscriptionId, String customerId, String chargeId) {
+            Invoice invoice = new Invoice();
+            invoice.setId(invoiceId);
+            invoice.setCurrency(currency);
+            invoice.setAmountPaid(amountPaid);
+            invoice.setSubtotal(subtotal);
+            invoice.setSubtotalExcludingTax(subtotal);
+            invoice.setPaid(true);
+            invoice.setStatus("paid");
+            invoice.setCustomer(customerId);
+            invoice.setSubscription(subscriptionId);
+            invoice.setCharge(chargeId);
+            invoice.setPeriodStart(periodStart.toEpochSecond(java.time.ZoneOffset.UTC));
+            invoice.setPeriodEnd(periodEnd.toEpochSecond(java.time.ZoneOffset.UTC));
+            addInvoiceLine(invoice, currentPlan.getStripePriceId(),
+                    periodStart.toEpochSecond(java.time.ZoneOffset.UTC),
+                    periodEnd.toEpochSecond(java.time.ZoneOffset.UTC), currency);
+            service.invoicesById.put(invoiceId, invoice);
+        }
+
+        private void addCharge(String chargeId, long amount, long amountRefunded, boolean disputed, String currency) {
+            com.stripe.model.Charge charge = new com.stripe.model.Charge();
+            charge.setId(chargeId);
+            charge.setAmount(amount);
+            charge.setAmountCaptured(amount);
+            charge.setAmountRefunded(amountRefunded);
+            charge.setDisputed(disputed);
+            charge.setRefunded(amountRefunded > 0);
+            charge.setPaid(true);
+            charge.setStatus("succeeded");
+            charge.setCurrency(currency);
+            service.chargesById.put(chargeId, charge);
+        }
+
+        private void addManualUpgradeSource(String orderNo, String targetPlanCode,
+                                            String sessionId, String paymentIntentId,
+                                            String invoiceId, long amountPaid, long refunded,
+                                            boolean disputed, String invoiceCurrency) {
+            RechargeOrderEntity order = new RechargeOrderEntity();
+            order.setId(2552L);
+            order.setOrderNo(orderNo);
+            order.setOrderType("subscription_upgrade_manual");
+            order.setClerkUserId("user_1");
+            order.setPlanCode("basic_monthly");
+            order.setTargetPlanCode(targetPlanCode);
+            order.setStripeSubscriptionId("sub_annual");
+            order.setStripeSessionId(sessionId);
+            order.setStripePaymentIntentId(null);
+            order.setStripeInvoiceId(null);
+            order.setStatus("completed");
+            order.setCurrency(invoiceCurrency);
+            order.setPriceCents((int) amountPaid);
+            order.setQuotedAmountCents((int) amountPaid);
+            order.setUpgradeChargeType("annual_diff");
+            order.setUpgradeEffectiveAt(periodStart);
+            order.setPaidAt(periodStart);
+            lastManualOrder = order;
+            org.mockito.Mockito.lenient().when(rechargeOrderMapper.selectList(any(Wrapper.class)))
+                    .thenReturn(List.of(order));
+
+            Session session = new Session();
+            session.setId(sessionId);
+            session.setPaymentStatus("paid");
+            session.setStatus("complete");
+            session.setCustomer("cus_123");
+            session.setCurrency(invoiceCurrency);
+            session.setPaymentIntent(paymentIntentId);
+            session.setInvoice(invoiceId);
+            session.setAmountTotal(amountPaid);
+            session.setMetadata(Map.of(
+                    "purchase_type", "subscription_upgrade_manual",
+                    "upgrade_order_no", orderNo,
+                    "clerk_user_id", "user_1",
+                    "current_subscription_id", "sub_annual",
+                    "target_plan_code", targetPlanCode));
+            service.sessionsById.put(sessionId, session);
+
+            com.stripe.model.PaymentIntent paymentIntent = new com.stripe.model.PaymentIntent();
+            paymentIntent.setId(paymentIntentId);
+            paymentIntent.setStatus("succeeded");
+            paymentIntent.setCurrency(invoiceCurrency);
+            paymentIntent.setCustomer("cus_123");
+            paymentIntent.setAmount(amountPaid);
+            paymentIntent.setAmountReceived(amountPaid);
+            paymentIntent.setInvoice(invoiceId);
+            service.paymentIntentsById.put(paymentIntentId, paymentIntent);
+
+            addInvoice(invoiceId, amountPaid, amountPaid, invoiceCurrency, null, "cus_123", "ch_" + invoiceId);
+            addCharge("ch_" + invoiceId, amountPaid, refunded, disputed, invoiceCurrency);
+        }
+    }
+
+    private AnnualUpgradeFixture annualUpgradeFixture(
+            String currentCode, String currentTier, int currentPrice,
+            String targetCode, String targetTier, int targetPrice) {
+        return new AnnualUpgradeFixture(currentCode, currentTier, currentPrice, targetCode, targetTier, targetPrice);
+    }
+
+    private void setStripeSecretKeyUnchecked(BillingDomainServiceImpl service, String value) {
+        try {
+            setStripeSecretKey(service, value);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private void addInvoiceLine(Invoice invoice, String priceId, long start, long end, String currency) {
+        com.stripe.model.InvoiceLineItem line = new com.stripe.model.InvoiceLineItem();
+        line.setId(invoice.getId() + "_line");
+        line.setCurrency(currency);
+        com.stripe.model.Price price = new com.stripe.model.Price();
+        price.setId(priceId);
+        line.setPrice(price);
+        com.stripe.model.InvoiceLineItem.Period period = new com.stripe.model.InvoiceLineItem.Period();
+        period.setStart(start);
+        period.setEnd(end);
+        line.setPeriod(period);
+        com.stripe.model.InvoiceLineItemCollection lines = new com.stripe.model.InvoiceLineItemCollection();
+        lines.setData(List.of(line));
+        invoice.setLines(lines);
+    }
+
+    @Test
+    void paidPendingManualUpgradeBlocksNewCheckoutBeforeClearingPointerOrResumingRenewal() throws Exception {
+        MonthlyUpgradeCheckoutFixture fixture = new MonthlyUpgradeCheckoutFixture();
+        fixture.current.setCancelAtPeriodEnd(true);
+        fixture.current.setPendingUpgradeOrderNo("RO_PENDING");
+        fixture.stubBlockingOrder("review_required", "user_1", "sub_123");
+
+        BillingDomainException error = assertThrows(BillingDomainException.class,
+                () -> fixture.service.createSubscriptionCheckout(
+                        "user_1", "user@example.com", "pro_monthly",
+                        "http://localhost:3001/payment-success",
+                        "http://localhost:3001/payment-canceled", "resume_tok_pending"));
+
+        assertEquals("SUBSCRIPTION_CHANGE_PENDING", error.getCode());
+        assertNull(fixture.service.lastCheckoutParams);
+        assertNull(fixture.service.lastSubscriptionUpdateParams);
+        assertEquals("RO_PENDING", fixture.current.getPendingUpgradeOrderNo());
+        verify(rechargeOrderMapper, never()).update(isNull(), any(Wrapper.class));
+    }
+
+    @Test
+    void paidPendingManualUpgradeBlocksWhenPointerAlreadyClearedAndAcrossInstances() throws Exception {
+        for (String status : List.of("paid", "switching", "switch_failed", "quota_failed", "review_required")) {
+            MonthlyUpgradeCheckoutFixture fixture = new MonthlyUpgradeCheckoutFixture();
+            fixture.current.setPendingUpgradeOrderNo(null);
+            fixture.stubBlockingOrder(status, "user_1", "sub_123");
+            BillingDomainException first = assertThrows(BillingDomainException.class,
+                    () -> fixture.service.createSubscriptionCheckout(
+                            "user_1", "user@example.com", "pro_monthly",
+                            "http://localhost:3001/payment-success",
+                            "http://localhost:3001/payment-canceled", "resume_tok_1"));
+            assertEquals("SUBSCRIPTION_CHANGE_PENDING", first.getCode(), status);
+
+            TestBillingDomainService secondInstance = new TestBillingDomainService();
+            setStripeSecretKey(secondInstance, "sk_test_123");
+            secondInstance.subscriptionToRetrieve = fixture.service.subscriptionToRetrieve;
+            BillingDomainException second = assertThrows(BillingDomainException.class,
+                    () -> secondInstance.createSubscriptionCheckout(
+                            "user_1", "user@example.com", "pro_monthly",
+                            "http://localhost:3001/payment-success",
+                            "http://localhost:3001/payment-canceled", "resume_tok_2"));
+            assertEquals("SUBSCRIPTION_CHANGE_PENDING", second.getCode(), status + "-cross-instance");
+            assertNull(secondInstance.lastCheckoutParams);
+        }
+    }
+
+    @Test
+    void refundedOrCompletedManualUpgradeUnlocksNewCheckout() throws Exception {
+        for (String status : List.of("refunded", "completed")) {
+            MonthlyUpgradeCheckoutFixture fixture = new MonthlyUpgradeCheckoutFixture();
+            fixture.stubBlockingOrder(status, "user_1", "sub_123");
+
+            var result = fixture.service.createSubscriptionCheckout(
+                    "user_1", "user@example.com", "pro_monthly",
+                    "http://localhost:3001/payment-success",
+                    "http://localhost:3001/payment-canceled", "resume_tok_unlock");
+
+            assertEquals("cs_test_manual_upgrade", result.getSessionId(), status);
+            assertNotNull(fixture.service.lastCheckoutParams, status);
+        }
+    }
+
+    private final class MonthlyUpgradeCheckoutFixture {
+        private final TestBillingDomainService service = new TestBillingDomainService();
+        private final UserSubscriptionEntity current = new UserSubscriptionEntity();
+
+        private MonthlyUpgradeCheckoutFixture() {
+            LocalDateTime periodStart = LocalDateTime.now().minusDays(5).withNano(0);
+            LocalDateTime periodEnd = periodStart.plusMonths(1);
+            long startEpoch = periodStart.toEpochSecond(java.time.ZoneOffset.UTC);
+            long endEpoch = periodEnd.toEpochSecond(java.time.ZoneOffset.UTC);
+            current.setId(70L);
+            current.setClerkUserId("user_1");
+            current.setPlanCode("plus_monthly");
+            current.setTier("plus");
+            current.setStatus("active");
+            current.setStripeCustomerId("cus_123");
+            current.setStripeSubscriptionId("sub_123");
+            current.setCurrentPeriodStart(periodStart);
+            current.setCurrentPeriodEnd(periodEnd);
+            current.setCurrentPeriodTimeZone("UTC");
+            SubscriptionPlanEntity currentPlan = plan("plus_monthly", "plus", "month", 3999);
+            currentPlan.setCurrency("usd");
+            currentPlan.setStripePriceId("price_plus_monthly");
+            currentPlan.setIsActive(true);
+            SubscriptionPlanEntity targetPlan = plan("pro_monthly", "pro", "month", 7999);
+            targetPlan.setCurrency("usd");
+            targetPlan.setStripePriceId("price_pro_monthly");
+            targetPlan.setIsActive(true);
+            org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+            org.mockito.Mockito.lenient().when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenAnswer(invocation -> {
+                Object wrapper = invocation.getArgument(0);
+                String condition = "";
+                if (wrapper instanceof com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<?> query) {
+                    query.getSqlSegment();
+                    condition = String.valueOf(query.getParamNameValuePairs().values());
+                }
+                return condition.contains("pro_monthly") ? targetPlan : currentPlan;
+            });
+            org.mockito.Mockito.lenient().when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
+            setStripeSecretKeyUnchecked(service, "sk_test_123");
+            Subscription remote = subscription("sub_123", null, "price_plus_monthly", startEpoch, endEpoch);
+            remote.setCurrency("usd");
+            remote.setStatus("active");
+            remote.setCustomer("cus_123");
+            service.subscriptionToRetrieve = remote;
+        }
+
+        private void stubBlockingOrder(String status, String userId, String subscriptionId) {
+            org.mockito.Mockito.lenient().when(rechargeOrderMapper.selectCount(any(Wrapper.class))).thenAnswer(invocation -> {
+                Object wrapper = invocation.getArgument(0);
+                String values = "";
+                if (wrapper instanceof com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<?> query) {
+                    query.getSqlSegment();
+                    values = String.valueOf(query.getParamNameValuePairs().values());
+                }
+                boolean matches = values.contains(userId)
+                        && values.contains(subscriptionId)
+                        && values.contains("subscription_upgrade_manual")
+                        && values.contains(status);
+                return matches ? 1L : 0L;
+            });
+        }
+    }
+
+    @Test
+    void unlabelledPeriodWithRemoteDriftBlocksCheckoutBeforeCreatingOrder() {
+        MonthlyUpgradeCheckoutFixture fixture = new MonthlyUpgradeCheckoutFixture();
+        fixture.current.setCurrentPeriodTimeZone(null);
+        fixture.current.setCurrentPeriodStart(fixture.current.getCurrentPeriodStart().plusMinutes(1));
+        BillingDomainException error = assertThrows(BillingDomainException.class,
+                () -> fixture.service.createSubscriptionCheckout("user_1", "user@example.com", "pro_monthly",
+                        "http://localhost:3001/payment-success", "http://localhost:3001/payment-canceled", "resume_tok"));
+        assertEquals("UPGRADE_QUOTE_UNAVAILABLE", error.getCode());
+        verify(rechargeOrderMapper, org.mockito.Mockito.never()).insert(any(RechargeOrderEntity.class));
+    }
+
+    @Test
+    void annualCreditUsesQuotaZoneAtMonthBoundaryAndFallsBackToSubscriptionStart() {
+        UserSubscriptionEntity current = new UserSubscriptionEntity();
+        LocalDateTime start = LocalDateTime.parse("2026-01-01T20:00");
+        current.setCurrentPeriodStart(start);
+        current.setCurrentPeriodTimeZone("UTC");
+        current.setQuotaPeriodStart(start.plusHours(8));
+        current.setQuotaPeriodTimeZone("Asia/Shanghai");
+        LocalDateTime quota = BillingPeriodTimes.utcQuotaStart(current, java.time.ZoneOffset.UTC);
+        assertEquals(start, quota);
+        assertEquals(11, UpgradeChargeCalculator.calculateRemainingAnnualMonthsExcludingCurrent(
+                quota, start.plusYears(1), start.plusMonths(1).minusSeconds(1)));
+        assertEquals(10, UpgradeChargeCalculator.calculateRemainingAnnualMonthsExcludingCurrent(
+                quota, start.plusYears(1), start.plusMonths(1)));
+        current.setQuotaPeriodStart(null);
+        assertEquals(start, BillingPeriodTimes.utcQuotaStart(current, java.time.ZoneOffset.UTC));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void realQuoteSnapshotRoundTripsIntoWebhookValidationWithAppZoneWallTime(boolean declared) throws Exception {
+        MonthlyUpgradeCheckoutFixture fixture = new MonthlyUpgradeCheckoutFixture();
+        LocalDateTime appWallStart = fixture.current.getCurrentPeriodStart()
+                .atZone(java.time.ZoneOffset.UTC)
+                .withZoneSameInstant(com.studyagent.common.datetime.DateTimeFormats.APP_ZONE)
+                .toLocalDateTime();
+        LocalDateTime appWallEnd = fixture.current.getCurrentPeriodEnd()
+                .atZone(java.time.ZoneOffset.UTC)
+                .withZoneSameInstant(com.studyagent.common.datetime.DateTimeFormats.APP_ZONE)
+                .toLocalDateTime();
+        fixture.current.setCurrentPeriodTimeZone(declared ? "Asia/Shanghai" : null);
+        fixture.current.setCurrentPeriodStart(appWallStart);
+        fixture.current.setCurrentPeriodEnd(appWallEnd);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenAnswer(invocation -> {
+            Object wrapper = invocation.getArgument(0);
+            String condition = "";
+            if (wrapper instanceof com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<?> query) {
+                query.getSqlSegment();
+                condition = String.valueOf(query.getParamNameValuePairs().values());
+            }
+            SubscriptionPlanEntity plan = plan(condition.contains("pro_monthly") ? "pro_monthly" : "plus_monthly",
+                    condition.contains("pro_monthly") ? "pro" : "plus", "month",
+                    condition.contains("pro_monthly") ? 7999 : 3999);
+            plan.setCurrency("usd");
+            plan.setStripePriceId(condition.contains("pro_monthly") ? "price_pro_monthly" : "price_plus_monthly");
+            plan.setIsActive(true);
+            return plan;
+        });
+
+        fixture.service.createSubscriptionCheckout(
+                "user_1", "user@example.com", "pro_monthly",
+                "http://localhost:3001/payment-success",
+                "http://localhost:3001/payment-canceled", "resume_tok_roundtrip");
+        ArgumentCaptor<RechargeOrderEntity> orderCaptor = ArgumentCaptor.forClass(RechargeOrderEntity.class);
+        verify(rechargeOrderMapper).insert(orderCaptor.capture());
+        RechargeOrderEntity order = orderCaptor.getValue();
+        assertTrue(order.getBizContext().contains("\"old_period_time_zone\":\"Asia/Shanghai\""));
+        assertTrue(order.getBizContext().contains("\"old_period_start\":\"" + appWallStart + "\""));
+        assertTrue(order.getBizContext().contains("\"old_period_end\":\"" + appWallEnd + "\""));
+
+        LocalDateTime newStart = LocalDateTime.now(java.time.ZoneOffset.UTC).withNano(0);
+        LocalDateTime newEnd = newStart.plusMonths(1);
+        Subscription switchedSubscription = new Subscription();
+        switchedSubscription.setId("sub_123");
+        switchedSubscription.setCurrency("usd");
+        switchedSubscription.setCustomer("cus_123");
+        switchedSubscription.setStatus("active");
+        switchedSubscription.setCurrentPeriodStart(newStart.toEpochSecond(java.time.ZoneOffset.UTC));
+        switchedSubscription.setCurrentPeriodEnd(newEnd.toEpochSecond(java.time.ZoneOffset.UTC));
+        switchedSubscription.setMetadata(Map.of("clerk_user_id", "user_1"));
+        SubscriptionItem switchedItem = new SubscriptionItem();
+        switchedItem.setId("si_123");
+        switchedItem.setQuantity(1L);
+        Price switchedPrice = new Price();
+        switchedPrice.setId("price_pro_monthly");
+        switchedItem.setPrice(switchedPrice);
+        switchedSubscription.setItems(new SubscriptionItemCollection());
+        switchedSubscription.getItems().setData(List.of(switchedItem));
+        var billingQuotaGateway = org.mockito.Mockito.mock(
+                com.studyagent.service.domain.billing.BillingQuotaGateway.class);
+        var quotaProvider = org.mockito.Mockito.mock(
+                org.springframework.beans.factory.ObjectProvider.class);
+        when(quotaProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
+        var robotProvider = org.mockito.Mockito.mock(
+                org.springframework.beans.factory.ObjectProvider.class);
+        var domainProvider = org.mockito.Mockito.mock(
+                org.springframework.beans.factory.ObjectProvider.class);
+        var analytics = org.mockito.Mockito.mock(
+                com.studyagent.common.analytics.AnalyticsService.class);
+        var webhookEventMapper = org.mockito.Mockito.mock(
+                com.studyagent.infra.mapper.StripeWebhookEventMapper.class);
+        var transactionManager = org.mockito.Mockito.mock(
+                org.springframework.transaction.PlatformTransactionManager.class);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(fixture.current);
+        when(rechargeOrderMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
+        final boolean[] refunded = {false};
+        StripeBillingWebhookService webhook = new StripeBillingWebhookService(
+                webhookEventMapper,
+                userSubscriptionMapper,
+                subscriptionPlanMapper,
+                addonPackageDefMapper,
+                rechargeOrderMapper,
+                analytics,
+                quotaProvider,
+                robotProvider,
+                domainProvider,
+                transactionManager,
+                regionalPricing,
+                zonePricing) {
+            @Override
+            Subscription retrieveStripeSubscription(String subscriptionId) {
+                return fixture.service.subscriptionToRetrieve;
+            }
+
+            @Override
+            void refundCheckoutPayment(String paymentIntentId, String stripeReferenceId,
+                                       String reason, String idempotencyPrefix) {
+                refunded[0] = true;
+            }
+
+            @Override
+            Subscription updateStripeSubscription(Subscription source, SubscriptionUpdateParams params,
+                                                  RequestOptions options) {
+                return switchedSubscription;
+            }
+        };
+
+        boolean switched = webhook.attemptManualUpgradeSwitch(
+                order, "user_1", "cs_test_manual_upgrade", null);
+
+        assertTrue(switched);
+        assertFalse(refunded[0]);
+        verify(billingQuotaGateway).grantUpgradeFromCheckout(
+                eq("user_1"), eq("sub_123"), eq("pro_monthly"), any(), any(), eq(order.getOrderNo()));
+    }
+
+    @Test
+    void manualUpgradeCheckoutPersistsVersionedSnapshotWithRealSourceAndLatestInvoice() {
+        AnnualUpgradeFixture fixture = annualUpgradeFixture(
+                "basic_yearly", "basic", 61900, "plus_yearly", "plus", 119900);
+        fixture.addManualUpgradeSource("RO_BASIC_PAID", "basic_yearly", "cs_basic", "pi_basic",
+                "in_basic_paid", 61900L, 0L, false, "hkd");
+        fixture.service.subscriptionToRetrieve.setLatestInvoice("in_technical_zero");
+        fixture.addInvoice("in_technical_zero", 0L, 0L, "hkd", "sub_annual", "cus_123", null);
+        when(rechargeOrderMapper.selectList(any(Wrapper.class)))
+                .thenReturn(List.of(fixture.lastManualOrder), List.of());
+
+        fixture.service.createSubscriptionCheckout(
+                "user_1", "user@example.com", "plus_yearly",
+                "http://localhost:3001/payment-success",
+                "http://localhost:3001/payment-canceled", "resume_tok_annual");
+
+        ArgumentCaptor<RechargeOrderEntity> orderCaptor = ArgumentCaptor.forClass(RechargeOrderEntity.class);
+        verify(rechargeOrderMapper).insert(orderCaptor.capture());
+        RechargeOrderEntity order = orderCaptor.getValue();
+        assertEquals(63159, order.getQuotedAmountCents());
+        String context = order.getBizContext();
+        assertTrue(context.contains("\"snapshot_version\":2"));
+        assertTrue(context.contains("\"source_type\":\"manual_upgrade\""));
+        assertTrue(context.contains("\"source_invoice_id\":\"in_basic_paid\""));
+        assertTrue(context.contains("\"subscription_latest_invoice_id\":\"in_technical_zero\""));
+        assertTrue(context.contains("\"current_net_paid_cents\":61900"));
+        assertTrue(context.contains("\"credit_cents\":56741"));
+        assertTrue(context.contains("\"remaining_annual_months_excluding_current\":11"));
+        assertTrue(context.contains("\"switch_strategy\":\"annual_diff\""));
+        assertTrue(context.contains("\"old_period_start\":\"" + fixture.periodStart + "\""));
+        assertTrue(context.contains("\"old_period_end\":\"" + fixture.periodEnd + "\""));
+    }
+
+    @Test
+    void annualUpgradeQuoteVersionChangesWhenSettledSourceChanges() {
+        AnnualUpgradeFixture fixture = annualUpgradeFixture(
+                "basic_yearly", "basic", 61900, "plus_yearly", "plus", 119900);
+        fixture.addManualUpgradeSource("RO_BASIC_PAID", "basic_yearly", "cs_basic", "pi_basic",
+                "in_basic_paid", 61900L, 0L, false, "hkd");
+        fixture.service.subscriptionToRetrieve.setLatestInvoice("in_technical_zero");
+        fixture.addInvoice("in_technical_zero", 0L, 0L, "hkd", "sub_annual", "cus_123", null);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class)))
+                .thenReturn(fixture.targetPlan, fixture.currentPlan, fixture.targetPlan, fixture.currentPlan);
+
+        var first = fixture.service.getPurchaseQuote("user_1", "subscription", "plus_yearly");
+        fixture.service.chargesById.get("ch_in_basic_paid").setAmountRefunded(10000L);
+        var second = fixture.service.getPurchaseQuote("user_1", "subscription", "plus_yearly");
+
+        assertEquals(63159, first.getAmountCents());
+        assertEquals(72325, second.getAmountCents());
+        assertNotEquals(first.getQuoteVersion(), second.getQuoteVersion());
+    }
+
+    @Test
     void manualUpgradeCheckoutEnablesInvoiceCreation() throws Exception {
         UserSubscriptionEntity current = new UserSubscriptionEntity();
         current.setId(20L);
@@ -1127,6 +2313,38 @@ class BillingDomainServiceImplTest {
 
         TestBillingDomainService service = new TestBillingDomainService();
         setStripeSecretKey(service, "sk_test_123");
+        long startEpoch = current.getCurrentPeriodStart().toEpochSecond(java.time.ZoneOffset.UTC);
+        long endEpoch = current.getCurrentPeriodEnd().toEpochSecond(java.time.ZoneOffset.UTC);
+        service.subscriptionToRetrieve = subscription("sub_123", null, "price_basic_yearly", startEpoch, endEpoch);
+        service.subscriptionToRetrieve.setCurrency("usd");
+        service.subscriptionToRetrieve.setStatus("active");
+        service.subscriptionToRetrieve.setCustomer("cus_123");
+        service.subscriptionToRetrieve.setLatestInvoice("in_latest_paid");
+        Invoice latest = new Invoice();
+        latest.setId("in_latest_paid");
+        latest.setCurrency("usd");
+        latest.setAmountPaid(11988L);
+        latest.setSubtotal(11988L);
+        latest.setSubtotalExcludingTax(11988L);
+        latest.setPaid(true);
+        latest.setStatus("paid");
+        latest.setCustomer("cus_123");
+        latest.setSubscription("sub_123");
+        latest.setCharge("ch_latest");
+        latest.setPeriodStart(startEpoch);
+        latest.setPeriodEnd(endEpoch);
+        addInvoiceLine(latest, "price_basic_yearly", startEpoch, endEpoch, "usd");
+        service.invoicesById.put("in_latest_paid", latest);
+        com.stripe.model.Charge charge = new com.stripe.model.Charge();
+        charge.setId("ch_latest");
+        charge.setAmount(11988L);
+        charge.setAmountCaptured(11988L);
+        charge.setAmountRefunded(0L);
+        charge.setDisputed(false);
+        charge.setPaid(true);
+        charge.setStatus("succeeded");
+        charge.setCurrency("usd");
+        service.chargesById.put("ch_latest", charge);
 
         var result = service.createSubscriptionCheckout(
                 "user_1",
@@ -1181,12 +2399,43 @@ class BillingDomainServiceImplTest {
 
         TestBillingDomainService service = new TestBillingDomainService();
         setStripeSecretKey(service, "sk_test_123");
+        long startEpoch = current.getCurrentPeriodStart().toEpochSecond(java.time.ZoneOffset.UTC);
+        long endEpoch = current.getCurrentPeriodEnd().toEpochSecond(java.time.ZoneOffset.UTC);
         service.subscriptionToRetrieve = subscription(
                 "sub_123",
                 "sub_sched_old",
                 "price_basic_yearly",
-                1782302367L,
-                1813838367L);
+                startEpoch,
+                endEpoch);
+        service.subscriptionToRetrieve.setCurrency("usd");
+        service.subscriptionToRetrieve.setStatus("active");
+        service.subscriptionToRetrieve.setCustomer("cus_123");
+        service.subscriptionToRetrieve.setLatestInvoice("in_latest_paid");
+        Invoice latest = new Invoice();
+        latest.setId("in_latest_paid");
+        latest.setCurrency("usd");
+        latest.setAmountPaid(11988L);
+        latest.setSubtotal(11988L);
+        latest.setSubtotalExcludingTax(11988L);
+        latest.setPaid(true);
+        latest.setStatus("paid");
+        latest.setCustomer("cus_123");
+        latest.setSubscription("sub_123");
+        latest.setCharge("ch_latest");
+        latest.setPeriodStart(startEpoch);
+        latest.setPeriodEnd(endEpoch);
+        addInvoiceLine(latest, "price_basic_yearly", startEpoch, endEpoch, "usd");
+        service.invoicesById.put("in_latest_paid", latest);
+        com.stripe.model.Charge charge = new com.stripe.model.Charge();
+        charge.setId("ch_latest");
+        charge.setAmount(11988L);
+        charge.setAmountCaptured(11988L);
+        charge.setAmountRefunded(0L);
+        charge.setDisputed(false);
+        charge.setPaid(true);
+        charge.setStatus("succeeded");
+        charge.setCurrency("usd");
+        service.chargesById.put("ch_latest", charge);
         service.existingScheduleToRetrieve = schedule("sub_sched_old");
 
         var result = service.createSubscriptionCheckout(
@@ -1219,6 +2468,7 @@ class BillingDomainServiceImplTest {
         current.setSubscriptionPhase("intro");
         current.setPendingPlanCode("pro_monthly");
         current.setPendingEffectiveAt(LocalDateTime.parse("2026-07-01T10:00:00"));
+        current.setCurrentPeriodTimeZone("UTC");
         current.setCurrentPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
         current.setCurrentPeriodEnd(LocalDateTime.parse("2026-07-01T10:00:00"));
         current.setQuotaPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
@@ -1291,6 +2541,7 @@ class BillingDomainServiceImplTest {
         current.setStripeSubscriptionId("sub_123");
         current.setStripeScheduleId("sub_sched_intro");
         current.setPendingPlanCode("pro_monthly");
+        current.setCurrentPeriodTimeZone("UTC");
         current.setCurrentPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
         current.setCurrentPeriodEnd(LocalDateTime.parse("2026-07-01T10:00:00"));
         current.setQuotaPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
@@ -1347,6 +2598,7 @@ class BillingDomainServiceImplTest {
         current.setStripeSubscriptionId("sub_123");
         current.setStripeScheduleId("sub_sched_intro");
         current.setPendingPlanCode("pro_yearly");
+        current.setCurrentPeriodTimeZone("UTC");
         current.setCurrentPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
         current.setCurrentPeriodEnd(LocalDateTime.parse("2026-07-01T10:00:00"));
         current.setQuotaPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
@@ -1405,6 +2657,7 @@ class BillingDomainServiceImplTest {
         current.setStripeScheduleId("sub_sched_intro");
         current.setSubscriptionPhase("intro");
         current.setPendingPlanCode("pro_monthly");
+        current.setCurrentPeriodTimeZone("UTC");
         current.setCurrentPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
         current.setCurrentPeriodEnd(LocalDateTime.parse("2026-07-01T10:00:00"));
         current.setQuotaPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
@@ -1725,6 +2978,7 @@ class BillingDomainServiceImplTest {
         current.setCancelAtPeriodEnd(true);
         current.setStripeCustomerId("cus_123");
         current.setStripeSubscriptionId("sub_123");
+        current.setCurrentPeriodTimeZone("UTC");
         current.setCurrentPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
         current.setCurrentPeriodEnd(LocalDateTime.parse("2026-07-24T10:00:00"));
         current.setQuotaPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
@@ -3748,6 +5002,7 @@ class BillingDomainServiceImplTest {
         private int createdSchedules;
         private int updatedSchedules;
         private SubscriptionScheduleUpdateParams lastScheduleUpdateParams;
+        private RequestOptions lastScheduleUpdateOptions;
         private com.stripe.param.CustomerUpdateParams lastCustomerUpdateParams;
         private SubscriptionUpdateParams lastSubscriptionUpdateParams;
         private RequestOptions lastSubscriptionUpdateOptions;
@@ -3757,6 +5012,15 @@ class BillingDomainServiceImplTest {
         private String lastCreatedInvoiceItemDescription;
         private int createdInvoiceCount;
         private com.stripe.exception.StripeException scheduleUpdateFailure;
+        private boolean applyScheduleUpdateBeforeFailure;
+        private int scheduleUpdateAttempts;
+        private com.stripe.exception.StripeException scheduleRetrieveFailure;
+        private final java.util.Map<String, SubscriptionSchedule> storedSchedules = new java.util.LinkedHashMap<>();
+        private final java.util.Map<String, Invoice> invoicesById = new java.util.LinkedHashMap<>();
+        private final java.util.Map<String, com.stripe.model.Charge> chargesById = new java.util.LinkedHashMap<>();
+        private final java.util.Map<String, Session> sessionsById = new java.util.LinkedHashMap<>();
+        private final java.util.Map<String, com.stripe.model.PaymentIntent> paymentIntentsById = new java.util.LinkedHashMap<>();
+        private List<Invoice> customerInvoices = List.of();
 
         private TestBillingDomainService() {
             this(zonePricing);
@@ -3846,6 +5110,9 @@ class BillingDomainServiceImplTest {
         Invoice retrieveStripeInvoice(String invoiceId) throws com.stripe.exception.StripeException {
             invoiceRetrieveAttempts++;
             lastRetrievedInvoiceId = invoiceId;
+            if (invoicesById.containsKey(invoiceId)) {
+                return invoicesById.get(invoiceId);
+            }
             Invoice invoice = new Invoice();
             invoice.setId(invoiceId);
             invoice.setHostedInvoiceUrl("https://invoice.stripe.com/i/test_123");
@@ -3855,9 +5122,23 @@ class BillingDomainServiceImplTest {
         }
 
         @Override
+        com.stripe.model.Charge retrieveStripeCharge(String chargeId) throws com.stripe.exception.StripeException {
+            if (chargesById.containsKey(chargeId)) {
+                return chargesById.get(chargeId);
+            }
+            com.stripe.model.Charge charge = new com.stripe.model.Charge();
+            charge.setId(chargeId);
+            charge.setAmountRefunded(0L);
+            return charge;
+        }
+
+        @Override
         Session retrieveStripeCheckoutSession(String sessionId) throws com.stripe.exception.StripeException {
             checkoutSessionRetrieveAttempts++;
             lastRetrievedCheckoutSessionId = sessionId;
+            if (sessionsById.containsKey(sessionId)) {
+                return sessionsById.get(sessionId);
+            }
             if (checkoutSnapshotToRetrieve != null) return checkoutSnapshotToRetrieve;
             Session session = new Session();
             session.setId(sessionId);
@@ -3889,6 +5170,20 @@ class BillingDomainServiceImplTest {
         }
 
         @Override
+        com.stripe.model.PaymentIntent retrieveStripePaymentIntent(String paymentIntentId)
+                throws com.stripe.exception.StripeException {
+            if (paymentIntentsById.containsKey(paymentIntentId)) {
+                return paymentIntentsById.get(paymentIntentId);
+            }
+            return null;
+        }
+
+        @Override
+        List<Invoice> listStripeCustomerInvoices(String customerId) {
+            return customerInvoices;
+        }
+
+        @Override
         Subscription retrieveStripeSubscription(String subscriptionId) throws com.stripe.exception.StripeException {
             subscriptionRetrieveAttempts++;
             lastRetrievedSubscriptionId = subscriptionId;
@@ -3914,7 +5209,21 @@ class BillingDomainServiceImplTest {
         }
 
         @Override
-        SubscriptionSchedule retrieveStripeSubscriptionSchedule(String scheduleId) {
+        SubscriptionSchedule retrieveStripeSubscriptionSchedule(String scheduleId) throws com.stripe.exception.StripeException {
+            if (scheduleRetrieveFailure != null) {
+                throw scheduleRetrieveFailure;
+            }
+            if (storedSchedules.containsKey(scheduleId)) {
+                return storedSchedules.get(scheduleId);
+            }
+            if (updatedScheduleToReturn != null && scheduleId != null
+                    && scheduleId.equals(updatedScheduleToReturn.getId())) {
+                return updatedScheduleToReturn;
+            }
+            if (existingScheduleToRetrieve != null && scheduleId != null
+                    && scheduleId.equals(existingScheduleToRetrieve.getId())) {
+                return existingScheduleToRetrieve;
+            }
             return existingScheduleToRetrieve;
         }
 
@@ -3923,6 +5232,9 @@ class BillingDomainServiceImplTest {
                 SubscriptionScheduleCreateParams params,
                 RequestOptions options) {
             createdSchedules++;
+            if (replacementScheduleToCreate != null && replacementScheduleToCreate.getId() != null) {
+                storedSchedules.put(replacementScheduleToCreate.getId(), replacementScheduleToCreate);
+            }
             return replacementScheduleToCreate;
         }
 
@@ -3931,19 +5243,88 @@ class BillingDomainServiceImplTest {
                 SubscriptionSchedule schedule,
                 SubscriptionScheduleUpdateParams params,
                 RequestOptions options) throws com.stripe.exception.StripeException {
+            scheduleUpdateAttempts++;
+            lastScheduleUpdateParams = params;
+            lastScheduleUpdateOptions = options;
             if (scheduleUpdateFailure != null) {
+                if (applyScheduleUpdateBeforeFailure) {
+                    SubscriptionSchedule applied = applyScheduleParams(schedule, params);
+                    storedSchedules.put(applied.getId(), applied);
+                }
                 throw scheduleUpdateFailure;
             }
             updatedSchedules++;
-            lastScheduleUpdateParams = params;
-            return updatedScheduleToReturn;
+            SubscriptionSchedule target = updatedScheduleToReturn != null ? updatedScheduleToReturn : schedule;
+            SubscriptionSchedule applied = applyScheduleParams(target, params);
+            storedSchedules.put(applied.getId(), applied);
+            return applied;
+        }
+
+        private SubscriptionSchedule applyScheduleParams(
+                SubscriptionSchedule schedule,
+                SubscriptionScheduleUpdateParams params) {
+            SubscriptionSchedule applied = new SubscriptionSchedule();
+            applied.setId(schedule == null ? "sub_sched_updated" : schedule.getId());
+            applied.setStatus("active");
+            Object metadataObject = params.getMetadata();
+            if (metadataObject instanceof java.util.Map<?, ?> rawMetadata) {
+                java.util.Map<String, String> metadata = new java.util.LinkedHashMap<>();
+                for (java.util.Map.Entry<?, ?> entry : rawMetadata.entrySet()) {
+                    metadata.put(String.valueOf(entry.getKey()),
+                            entry.getValue() == null ? null : entry.getValue().toString());
+                }
+                applied.setMetadata(metadata);
+            }
+            java.util.List<SubscriptionSchedule.Phase> phases = new java.util.ArrayList<>();
+            if (params.getPhases() != null) {
+                for (SubscriptionScheduleUpdateParams.Phase source : params.getPhases()) {
+                    SubscriptionSchedule.Phase phase = new SubscriptionSchedule.Phase();
+                    phase.setStartDate(asLong(source.getStartDate()));
+                    phase.setEndDate(asLong(source.getEndDate()));
+                    phase.setCurrency(source.getCurrency() == null ? null : source.getCurrency().toString());
+                    Object trialEnd = source.getTrialEnd();
+                    phase.setTrialEnd(trialEnd instanceof Long value ? value : null);
+                    if (source.getItems() != null) {
+                        java.util.List<SubscriptionSchedule.Phase.Item> items = new java.util.ArrayList<>();
+                        for (SubscriptionScheduleUpdateParams.Phase.Item item : source.getItems()) {
+                            SubscriptionSchedule.Phase.Item copy = new SubscriptionSchedule.Phase.Item();
+                            Object price = item.getPrice();
+                            copy.setPrice(price == null ? null : price.toString());
+                            copy.setQuantity(item.getQuantity());
+                            items.add(copy);
+                        }
+                        phase.setItems(items);
+                    }
+                    phases.add(phase);
+                }
+            }
+            applied.setPhases(phases);
+            if (!phases.isEmpty()) {
+                SubscriptionSchedule.CurrentPhase currentPhase = new SubscriptionSchedule.CurrentPhase();
+                currentPhase.setStartDate(phases.get(0).getStartDate());
+                currentPhase.setEndDate(phases.get(0).getEndDate());
+                applied.setCurrentPhase(currentPhase);
+            }
+            return applied;
+        }
+
+        private Long asLong(Object value) {
+            if (value instanceof Long l) return l;
+            if (value instanceof Number n) return n.longValue();
+            if (value instanceof String s) {
+                try { return Long.parseLong(s); } catch (NumberFormatException ignored) { return null; }
+            }
+            return null;
         }
 
         @Override
         SubscriptionSchedule releaseStripeSubscriptionSchedule(
                 SubscriptionSchedule schedule,
                 SubscriptionScheduleReleaseParams params) {
-            releasedScheduleId = schedule.getId();
+            if (releasedScheduleId == null) {
+                releasedScheduleId = schedule.getId();
+            }
+            storedSchedules.remove(schedule.getId());
             if (subscriptionToRetrieve != null) {
                 subscriptionToRetrieve.setSchedule(null);
             }
@@ -4110,5 +5491,30 @@ class BillingDomainServiceImplTest {
         schedule.setId(scheduleId);
         schedule.setStatus("active");
         return schedule;
+    }
+
+    private SubscriptionSchedule scheduleWithPhases(String scheduleId, SubscriptionSchedule.Phase... phases) {
+        SubscriptionSchedule schedule = schedule(scheduleId);
+        schedule.setPhases(List.of(phases));
+        if (phases.length > 0) {
+            SubscriptionSchedule.CurrentPhase currentPhase = new SubscriptionSchedule.CurrentPhase();
+            currentPhase.setStartDate(phases[0].getStartDate());
+            currentPhase.setEndDate(phases[0].getEndDate());
+            schedule.setCurrentPhase(currentPhase);
+        }
+        return schedule;
+    }
+
+    private SubscriptionSchedule.Phase phase(
+            Long start, Long end, String priceId, Long quantity, Long trialEnd) {
+        SubscriptionSchedule.Phase phase = new SubscriptionSchedule.Phase();
+        phase.setStartDate(start);
+        phase.setEndDate(end);
+        phase.setTrialEnd(trialEnd);
+        SubscriptionSchedule.Phase.Item item = new SubscriptionSchedule.Phase.Item();
+        item.setPrice(priceId);
+        item.setQuantity(quantity);
+        phase.setItems(List.of(item));
+        return phase;
     }
 }

@@ -47,6 +47,10 @@ public final class UpgradeChargeCalculator {
                     .pricingFormula("target_monthly_full")
                     .currentNetPaidCents(Math.max(0, currentNetPaidCents))
                     .sourceInvoiceId(sourceInvoiceId)
+                    .snapshotVersion(2)
+                    .sourceType(sourceInvoiceId == null ? "none" : "invoice")
+                    .creditCents(0)
+                    .switchStrategy("monthly_full")
                     .build();
         }
         if ("month".equals(currentInterval) && "year".equals(targetInterval)) {
@@ -57,6 +61,10 @@ public final class UpgradeChargeCalculator {
                     .pricingFormula("target_annual_full")
                     .currentNetPaidCents(Math.max(0, currentNetPaidCents))
                     .sourceInvoiceId(sourceInvoiceId)
+                    .snapshotVersion(2)
+                    .sourceType(sourceInvoiceId == null ? "none" : "invoice")
+                    .creditCents(0)
+                    .switchStrategy("annual_full")
                     .build();
         }
 
@@ -73,6 +81,10 @@ public final class UpgradeChargeCalculator {
                         : "target_annual_full_minus_current_net_paid_credit")
                 .currentNetPaidCents(Math.max(0, currentNetPaidCents))
                 .sourceInvoiceId(sourceInvoiceId)
+                .snapshotVersion(2)
+                .sourceType(sourceInvoiceId == null ? "none" : "invoice")
+                .creditCents(Math.min(targetPlan.getPriceCents(), credit))
+                .switchStrategy(fullAnnualCharge ? "annual_full" : "annual_diff")
                 .build();
     }
 

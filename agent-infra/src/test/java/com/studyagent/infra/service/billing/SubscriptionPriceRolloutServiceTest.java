@@ -674,6 +674,328 @@ class SubscriptionPriceRolloutServiceTest {
         assertEquals("snapshot_stale:period_changed", updated.getValue().getStatusReason());
     }
 
+    @Test
+    void applyPreservesActiveTrialEndOnCurrentPhaseAndDoesNotCopyToTarget() throws Exception {
+        long periodStart = Instant.now().getEpochSecond();
+        long periodEnd = periodStart + 30L * 24 * 3600;
+        long trialEnd = periodEnd;
+        String batchId = "rollout-" + ZONE + "-20261115-v2-20261018";
+        SubscriptionPriceRolloutEntity row = ledgerRow(batchId, "sub_trial_apply", SOURCE_PRICE, TARGET_PRICE,
+                "preview", LocalDateTime.ofInstant(Instant.ofEpochSecond(periodEnd), ZoneOffset.UTC));
+        when(rolloutMapper.selectList(any(Wrapper.class))).thenReturn(List.of(row), List.of());
+        TestableRolloutService service = service();
+        Subscription live = subscription("sub_trial_apply", SOURCE_PRICE, "brl", periodEnd, false);
+        live.setCurrentPeriodStart(periodStart);
+        live.setTrialEnd(trialEnd);
+        live.setSchedule("sub_sched_trial");
+        service.subscriptions.put("sub_trial_apply", live);
+        service.schedules.put("sub_sched_trial", scheduleWithTrial("sub_sched_trial", Map.of(),
+                new TestPhase(periodStart, periodEnd, SOURCE_PRICE, 1L, trialEnd)));
+
+        SubscriptionPriceRolloutService.ApplySummary summary = service.apply(batchId);
+
+        assertEquals(1, summary.scheduled());
+        assertEquals(1, service.updateParams.size());
+        var phases = service.updateParams.get(0).getPhases();
+        assertEquals(2, phases.size());
+        assertEquals(Long.valueOf(trialEnd), phases.get(0).getTrialEnd());
+        assertNull(phases.get(1).getTrialEnd());
+        assertTrue(row.getSnapshotJson().contains("\"snapshot_version\":2"));
+        assertTrue(row.getSnapshotJson().contains("\"trialEnd\":" + trialEnd));
+    }
+
+    @Test
+    void applyConflictsWhenSplitWouldTruncateActiveTrialEnd() throws Exception {
+        long periodStart = Instant.now().getEpochSecond();
+        long periodEnd = periodStart + 30L * 24 * 3600;
+        long phaseEnd = periodEnd + 30L * 24 * 3600;
+        long trialEnd = periodEnd + 10L * 24 * 3600;
+        String batchId = "rollout-" + ZONE + "-20261115-v2-20261018";
+        SubscriptionPriceRolloutEntity row = ledgerRow(batchId, "sub_trial_split", SOURCE_PRICE, TARGET_PRICE,
+                "preview", LocalDateTime.ofInstant(Instant.ofEpochSecond(periodEnd), ZoneOffset.UTC));
+        when(rolloutMapper.selectList(any(Wrapper.class))).thenReturn(List.of(row), List.of());
+        TestableRolloutService service = service();
+        Subscription live = subscription("sub_trial_split", SOURCE_PRICE, "brl", periodEnd, false);
+        live.setCurrentPeriodStart(periodStart);
+        live.setTrialEnd(trialEnd);
+        live.setSchedule("sub_sched_split");
+        service.subscriptions.put("sub_trial_split", live);
+        service.schedules.put("sub_sched_split", scheduleWithTrial("sub_sched_split", Map.of(),
+                new TestPhase(periodStart, phaseEnd, SOURCE_PRICE, 1L, trialEnd)));
+
+        SubscriptionPriceRolloutService.ApplySummary summary = service.apply(batchId);
+
+        assertEquals(1, summary.conflict());
+        assertTrue(service.updateParams.isEmpty());
+        assertEquals("trial_end_conflict:trial_end_truncated", row.getStatusReason());
+    }
+
+    @Test
+    void applyNoopRetryConflictsWhenCurrentPhaseLostActiveTrialEnd() throws Exception {
+        long periodStart = Instant.now().getEpochSecond();
+        long periodEnd = periodStart + 30L * 24 * 3600;
+        long trialEnd = periodEnd;
+        String batchId = "rollout-" + ZONE + "-20261115-v2-20261018";
+        SubscriptionPriceRolloutEntity row = ledgerRow(batchId, "sub_trial_lost", SOURCE_PRICE, TARGET_PRICE,
+                "preview", LocalDateTime.ofInstant(Instant.ofEpochSecond(periodEnd), ZoneOffset.UTC));
+        when(rolloutMapper.selectList(any(Wrapper.class))).thenReturn(List.of(row), List.of());
+        TestableRolloutService service = service();
+        Subscription live = subscription("sub_trial_lost", SOURCE_PRICE, "brl", periodEnd, false);
+        live.setCurrentPeriodStart(periodStart);
+        live.setTrialEnd(trialEnd);
+        live.setStatus("trialing");
+        live.setSchedule("sub_sched_lost");
+        service.subscriptions.put("sub_trial_lost", live);
+        service.schedules.put("sub_sched_lost", scheduleWithTrial("sub_sched_lost", Map.of(),
+                new TestPhase(periodStart, periodEnd, SOURCE_PRICE, 1L, null),
+                new TestPhase(periodEnd, null, TARGET_PRICE, 1L, null)));
+
+        SubscriptionPriceRolloutService.ApplySummary summary = service.apply(batchId);
+
+        assertEquals(1, summary.conflict());
+        assertTrue(service.updateParams.isEmpty());
+        assertTrue(row.getStatusReason().startsWith("trial_end_conflict:"));
+    }
+
+    @Test
+    void cancelRestoresVersionedTrialEndAndVerifiesReadback() throws Exception {
+        long periodStart = Instant.now().getEpochSecond();
+        long periodEnd = periodStart + 30L * 24 * 3600;
+        long trialEnd = periodEnd;
+        String batchId = "rollout-" + ZONE + "-20261115-v2-20261018";
+        Map<String, Object> preimage = new LinkedHashMap<>();
+        preimage.put("snapshot_version", 2);
+        preimage.put("schedule_id", "sub_sched_v2");
+        Map<String, Object> phaseMap = new LinkedHashMap<>();
+        phaseMap.put("start", periodStart);
+        phaseMap.put("end", periodEnd);
+        phaseMap.put("priceId", SOURCE_PRICE);
+        phaseMap.put("quantity", 1);
+        phaseMap.put("trialEnd", trialEnd);
+        preimage.put("preimage_phases", List.of(phaseMap));
+        preimage.put("replaced_phase_index", -1);
+        SubscriptionPriceRolloutEntity row = ledgerRow(batchId, "sub_v2_cancel", SOURCE_PRICE, TARGET_PRICE,
+                "scheduled", LocalDateTime.ofInstant(Instant.ofEpochSecond(periodEnd), ZoneOffset.UTC));
+        row.setSnapshotJson(GSON.toJson(preimage));
+        when(rolloutMapper.selectList(any(Wrapper.class))).thenReturn(List.of(row));
+        TestableRolloutService service = service();
+        Subscription live = subscription("sub_v2_cancel", SOURCE_PRICE, "brl", periodEnd, false);
+        live.setCurrentPeriodStart(periodStart);
+        live.setTrialEnd(trialEnd);
+        live.setSchedule("sub_sched_v2");
+        service.subscriptions.put("sub_v2_cancel", live);
+        service.schedules.put("sub_sched_v2", scheduleWithTrial("sub_sched_v2",
+                Map.of("change_type", "zone_price_rollout", "rollout_batch", batchId),
+                new TestPhase(periodStart, periodEnd, SOURCE_PRICE, 1L, trialEnd),
+                new TestPhase(periodEnd, null, TARGET_PRICE, 1L, null)));
+
+        SubscriptionPriceRolloutService.CancelSummary summary = service.cancel(batchId);
+
+        assertEquals(1, summary.cancelled());
+        assertEquals(1, service.updateParams.size());
+        assertEquals(Long.valueOf(trialEnd), service.updateParams.get(0).getPhases().get(0).getTrialEnd());
+        assertEquals("cancelled", row.getStatus());
+    }
+
+    @Test
+    void cancelLegacySnapshotWithoutTrialEndFieldPreservesProvenSubscriptionTrialEnd() throws Exception {
+        long periodStart = Instant.now().getEpochSecond();
+        long periodEnd = periodStart + 30L * 24 * 3600;
+        long trialEnd = periodEnd;
+        String batchId = "rollout-" + ZONE + "-20261115-v2-20261018";
+        Map<String, Object> preimage = new LinkedHashMap<>();
+        preimage.put("schedule_id", "sub_sched_legacy");
+        preimage.put("preimage_phases", List.of(Map.of(
+                "start", periodStart, "end", periodEnd, "priceId", SOURCE_PRICE, "quantity", 1)));
+        preimage.put("replaced_phase_index", -1);
+        SubscriptionPriceRolloutEntity row = ledgerRow(batchId, "sub_legacy_cancel", SOURCE_PRICE, TARGET_PRICE,
+                "scheduled", LocalDateTime.ofInstant(Instant.ofEpochSecond(periodEnd), ZoneOffset.UTC));
+        row.setSnapshotJson(GSON.toJson(preimage));
+        when(rolloutMapper.selectList(any(Wrapper.class))).thenReturn(List.of(row));
+        TestableRolloutService service = service();
+        Subscription live = subscription("sub_legacy_cancel", SOURCE_PRICE, "brl", periodEnd, false);
+        live.setCurrentPeriodStart(periodStart);
+        live.setTrialEnd(trialEnd);
+        live.setStatus("trialing");
+        live.setSchedule("sub_sched_legacy");
+        service.subscriptions.put("sub_legacy_cancel", live);
+        service.schedules.put("sub_sched_legacy", scheduleWithTrial("sub_sched_legacy",
+                Map.of("change_type", "zone_price_rollout", "rollout_batch", batchId),
+                new TestPhase(periodStart, periodEnd, SOURCE_PRICE, 1L, trialEnd),
+                new TestPhase(periodEnd, null, TARGET_PRICE, 1L, null)));
+
+        SubscriptionPriceRolloutService.CancelSummary summary = service.cancel(batchId);
+
+        assertEquals(1, summary.cancelled());
+        assertEquals(Long.valueOf(trialEnd), service.updateParams.get(0).getPhases().get(0).getTrialEnd());
+    }
+
+    @Test
+    void cancelBlocksLegacySnapshotWhenTrialEndCannotBeProven() throws Exception {
+        long periodStart = Instant.now().getEpochSecond();
+        long periodEnd = periodStart + 30L * 24 * 3600;
+        String batchId = "rollout-" + ZONE + "-20261115-v2-20261018";
+        Map<String, Object> preimage = new LinkedHashMap<>();
+        preimage.put("schedule_id", "sub_sched_unknown");
+        preimage.put("preimage_phases", List.of(Map.of(
+                "start", periodStart, "end", periodEnd, "priceId", SOURCE_PRICE, "quantity", 1)));
+        preimage.put("replaced_phase_index", -1);
+        SubscriptionPriceRolloutEntity row = ledgerRow(batchId, "sub_legacy_unknown", SOURCE_PRICE, TARGET_PRICE,
+                "scheduled", LocalDateTime.ofInstant(Instant.ofEpochSecond(periodEnd), ZoneOffset.UTC));
+        row.setSnapshotJson(GSON.toJson(preimage));
+        when(rolloutMapper.selectList(any(Wrapper.class))).thenReturn(List.of(row));
+        TestableRolloutService service = service();
+        Subscription live = subscription("sub_legacy_unknown", SOURCE_PRICE, "brl", periodEnd, false);
+        live.setCurrentPeriodStart(periodStart);
+        live.setStatus("trialing");
+        live.setTrialEnd(null);
+        live.setSchedule("sub_sched_unknown");
+        service.subscriptions.put("sub_legacy_unknown", live);
+        service.schedules.put("sub_sched_unknown", scheduleWithTrial("sub_sched_unknown",
+                Map.of("change_type", "zone_price_rollout", "rollout_batch", batchId),
+                new TestPhase(periodStart, periodEnd, SOURCE_PRICE, 1L, null),
+                new TestPhase(periodEnd, null, TARGET_PRICE, 1L, null)));
+
+        SubscriptionPriceRolloutService.CancelSummary summary = service.cancel(batchId);
+
+        assertEquals(1, summary.failed());
+        assertTrue(service.updateParams.isEmpty());
+        assertEquals("failed", row.getStatus());
+        assertTrue(row.getStatusReason().startsWith("preimage_trial_end_unknown:"));
+    }
+
+    @Test
+    void cancelBlocksWhenRemoteScheduleHasUserChange() throws Exception {
+        long periodStart = Instant.now().getEpochSecond();
+        long periodEnd = periodStart + 30L * 24 * 3600;
+        String batchId = "rollout-" + ZONE + "-20261115-v2-20261018";
+        Map<String, Object> preimage = new LinkedHashMap<>();
+        preimage.put("snapshot_version", 2);
+        preimage.put("schedule_id", "sub_sched_user_changed");
+        preimage.put("preimage_phases", List.of(Map.of(
+                "start", periodStart, "end", periodEnd, "priceId", SOURCE_PRICE, "quantity", 1)));
+        SubscriptionPriceRolloutEntity row = ledgerRow(batchId, "sub_user_changed", SOURCE_PRICE, TARGET_PRICE,
+                "scheduled", LocalDateTime.ofInstant(Instant.ofEpochSecond(periodEnd), ZoneOffset.UTC));
+        row.setSnapshotJson(GSON.toJson(preimage));
+        when(rolloutMapper.selectList(any(Wrapper.class))).thenReturn(List.of(row));
+        TestableRolloutService service = service();
+        Subscription live = subscription("sub_user_changed", SOURCE_PRICE, "brl", periodEnd, false);
+        live.setCurrentPeriodStart(periodStart);
+        live.setSchedule("sub_sched_user_changed");
+        service.subscriptions.put("sub_user_changed", live);
+        service.schedules.put("sub_sched_user_changed", scheduleWithTrial("sub_sched_user_changed",
+                Map.of("change_type", "zone_price_rollout", "rollout_batch", batchId),
+                new TestPhase(periodStart, periodEnd, SOURCE_PRICE, 1L, null),
+                new TestPhase(periodEnd, null, "price_user_downgrade", 1L, null)));
+
+        SubscriptionPriceRolloutService.CancelSummary summary = service.cancel(batchId);
+
+        assertEquals(1, summary.failed());
+        assertTrue(service.updateParams.isEmpty());
+        assertEquals("remote_schedule_changed", row.getStatusReason());
+    }
+
+    @Test
+    void cancelConflictsWhenFutureQuantityDriftedWithoutWrite() throws Exception {
+        long periodStart = Instant.now().getEpochSecond();
+        long periodEnd = periodStart + 30L * 24 * 3600;
+        String batchId = "rollout-" + ZONE + "-20261115-v2-20261018";
+        Map<String, Object> preimage = new LinkedHashMap<>();
+        preimage.put("snapshot_version", 2);
+        preimage.put("schedule_id", "sub_sched_qty");
+        preimage.put("preimage_phases", List.of(Map.of(
+                "start", periodStart, "end", periodEnd, "priceId", SOURCE_PRICE, "quantity", 1)));
+        SubscriptionPriceRolloutEntity row = ledgerRow(batchId, "sub_qty_drift", SOURCE_PRICE, TARGET_PRICE,
+                "scheduled", LocalDateTime.ofInstant(Instant.ofEpochSecond(periodEnd), ZoneOffset.UTC));
+        row.setSnapshotJson(GSON.toJson(preimage));
+        when(rolloutMapper.selectList(any(Wrapper.class))).thenReturn(List.of(row));
+        TestableRolloutService service = service();
+        Subscription live = subscription("sub_qty_drift", SOURCE_PRICE, "brl", periodEnd, false);
+        live.setCurrentPeriodStart(periodStart);
+        live.setSchedule("sub_sched_qty");
+        service.subscriptions.put("sub_qty_drift", live);
+        service.schedules.put("sub_sched_qty", scheduleWithTrial("sub_sched_qty",
+                Map.of("change_type", "zone_price_rollout", "rollout_batch", batchId),
+                new TestPhase(periodStart, periodEnd, SOURCE_PRICE, 1L, null),
+                new TestPhase(periodEnd, null, TARGET_PRICE, 2L, null)));
+
+        SubscriptionPriceRolloutService.CancelSummary summary = service.cancel(batchId);
+
+        assertEquals(1, summary.failed());
+        assertTrue(service.updateParams.isEmpty());
+        assertEquals("remote_schedule_changed", row.getStatusReason());
+    }
+
+    @Test
+    void cancelConflictsWhenFuturePhaseEndDriftedWithoutWrite() throws Exception {
+        long periodStart = Instant.now().getEpochSecond();
+        long periodEnd = periodStart + 30L * 24 * 3600;
+        String batchId = "rollout-" + ZONE + "-20261115-v2-20261018";
+        Map<String, Object> preimage = new LinkedHashMap<>();
+        preimage.put("snapshot_version", 2);
+        preimage.put("schedule_id", "sub_sched_end_drift");
+        preimage.put("preimage_phases", List.of(Map.of(
+                "start", periodStart, "end", periodEnd, "priceId", SOURCE_PRICE, "quantity", 1)));
+        SubscriptionPriceRolloutEntity row = ledgerRow(batchId, "sub_end_drift", SOURCE_PRICE, TARGET_PRICE,
+                "scheduled", LocalDateTime.ofInstant(Instant.ofEpochSecond(periodEnd), ZoneOffset.UTC));
+        row.setSnapshotJson(GSON.toJson(preimage));
+        when(rolloutMapper.selectList(any(Wrapper.class))).thenReturn(List.of(row));
+        TestableRolloutService service = service();
+        Subscription live = subscription("sub_end_drift", SOURCE_PRICE, "brl", periodEnd, false);
+        live.setCurrentPeriodStart(periodStart);
+        live.setSchedule("sub_sched_end_drift");
+        service.subscriptions.put("sub_end_drift", live);
+        service.schedules.put("sub_sched_end_drift", scheduleWithTrial("sub_sched_end_drift",
+                Map.of("change_type", "zone_price_rollout", "rollout_batch", batchId),
+                new TestPhase(periodStart, periodEnd, SOURCE_PRICE, 1L, null),
+                new TestPhase(periodEnd, periodEnd + 3600L, TARGET_PRICE, 1L, null)));
+
+        SubscriptionPriceRolloutService.CancelSummary summary = service.cancel(batchId);
+
+        assertEquals(1, summary.failed());
+        assertTrue(service.updateParams.isEmpty());
+        assertEquals("remote_schedule_changed", row.getStatusReason());
+    }
+
+    @Test
+    void cancelConflictsWhenCurrentPhaseTrialEndDriftedWithoutWrite() throws Exception {
+        long periodStart = Instant.now().getEpochSecond();
+        long periodEnd = periodStart + 30L * 24 * 3600;
+        long trialEnd = periodEnd;
+        String batchId = "rollout-" + ZONE + "-20261115-v2-20261018";
+        Map<String, Object> preimage = new LinkedHashMap<>();
+        preimage.put("snapshot_version", 2);
+        preimage.put("schedule_id", "sub_sched_trial_drift");
+        Map<String, Object> phase = new LinkedHashMap<>();
+        phase.put("start", periodStart);
+        phase.put("end", periodEnd);
+        phase.put("priceId", SOURCE_PRICE);
+        phase.put("quantity", 1);
+        phase.put("trialEnd", trialEnd);
+        preimage.put("preimage_phases", List.of(phase));
+        SubscriptionPriceRolloutEntity row = ledgerRow(batchId, "sub_trial_drift", SOURCE_PRICE, TARGET_PRICE,
+                "scheduled", LocalDateTime.ofInstant(Instant.ofEpochSecond(periodEnd), ZoneOffset.UTC));
+        row.setSnapshotJson(GSON.toJson(preimage));
+        when(rolloutMapper.selectList(any(Wrapper.class))).thenReturn(List.of(row));
+        TestableRolloutService service = service();
+        Subscription live = subscription("sub_trial_drift", SOURCE_PRICE, "brl", periodEnd, false);
+        live.setCurrentPeriodStart(periodStart);
+        live.setTrialEnd(trialEnd);
+        live.setStatus("trialing");
+        live.setSchedule("sub_sched_trial_drift");
+        service.subscriptions.put("sub_trial_drift", live);
+        service.schedules.put("sub_sched_trial_drift", scheduleWithTrial("sub_sched_trial_drift",
+                Map.of("change_type", "zone_price_rollout", "rollout_batch", batchId),
+                new TestPhase(periodStart, periodEnd, SOURCE_PRICE, 1L, null),
+                new TestPhase(periodEnd, null, TARGET_PRICE, 1L, null)));
+
+        SubscriptionPriceRolloutService.CancelSummary summary = service.cancel(batchId);
+
+        assertEquals(1, summary.failed());
+        assertTrue(service.updateParams.isEmpty());
+        assertEquals("remote_schedule_changed", row.getStatusReason());
+    }
+
     // ------------------------------------------------------------------
     // verify
     // ------------------------------------------------------------------
@@ -732,8 +1054,11 @@ class SubscriptionPriceRolloutServiceTest {
         row.setSnapshotJson(GSON.toJson(preimage));
         when(rolloutMapper.selectList(any(Wrapper.class))).thenReturn(List.of(row));
         TestableRolloutService service = service();
+        service.subscriptions.put("sub_zone1", subscription("sub_zone1", SOURCE_PRICE, "brl", periodEnd, false));
+        service.subscriptions.get("sub_zone1").setSchedule("sub_sched_1");
         service.schedules.put("sub_sched_1", schedule("sub_sched_1",
                 Map.of("change_type", "zone_price_rollout", "rollout_batch", batchId, "clerk_user_id", "user_sub_zone1"),
+                new SubscriptionPriceRolloutService.PhaseSpec(periodStart, periodEnd, SOURCE_PRICE, 1L),
                 new SubscriptionPriceRolloutService.PhaseSpec(periodEnd, null, TARGET_PRICE, 1L)));
 
         SubscriptionPriceRolloutService.CancelSummary summary = service.cancel(batchId);
@@ -948,6 +1273,37 @@ class SubscriptionPriceRolloutServiceTest {
         return subscription;
     }
 
+    private record TestPhase(Long start, Long end, String priceId, Long quantity, Long trialEnd) {
+    }
+
+    private static SubscriptionSchedule scheduleWithTrial(String id, Map<String, String> metadata,
+                                                          TestPhase... phases) {
+        SubscriptionSchedule schedule = new SubscriptionSchedule();
+        schedule.setId(id);
+        schedule.setStatus("active");
+        schedule.setMetadata(metadata);
+        List<SubscriptionSchedule.Phase> phaseList = new ArrayList<>();
+        for (TestPhase spec : phases) {
+            SubscriptionSchedule.Phase phase = new SubscriptionSchedule.Phase();
+            phase.setStartDate(spec.start());
+            phase.setEndDate(spec.end());
+            phase.setTrialEnd(spec.trialEnd());
+            SubscriptionSchedule.Phase.Item item = new SubscriptionSchedule.Phase.Item();
+            item.setPrice(spec.priceId());
+            item.setQuantity(spec.quantity());
+            phase.setItems(List.of(item));
+            phaseList.add(phase);
+        }
+        schedule.setPhases(phaseList);
+        if (!phaseList.isEmpty()) {
+            SubscriptionSchedule.CurrentPhase currentPhase = new SubscriptionSchedule.CurrentPhase();
+            currentPhase.setStartDate(phaseList.get(0).getStartDate());
+            currentPhase.setEndDate(phaseList.get(0).getEndDate());
+            schedule.setCurrentPhase(currentPhase);
+        }
+        return schedule;
+    }
+
     private static SubscriptionSchedule schedule(String id, Map<String, String> metadata,
                                                  SubscriptionPriceRolloutService.PhaseSpec... phases) {
         SubscriptionSchedule schedule = new SubscriptionSchedule();
@@ -1016,7 +1372,62 @@ class SubscriptionPriceRolloutServiceTest {
             updateIdempotencyKeys.add(idempotencyKey);
             SubscriptionSchedule updated = new SubscriptionSchedule();
             updated.setId(schedule.getId());
+            updated.setStatus("active");
+            Object metadataObject = params.getMetadata();
+            if (metadataObject instanceof Map<?, ?> rawMetadata) {
+                Map<String, String> metadata = new LinkedHashMap<>();
+                for (Map.Entry<?, ?> entry : rawMetadata.entrySet()) {
+                    metadata.put(String.valueOf(entry.getKey()),
+                            entry.getValue() == null ? null : entry.getValue().toString());
+                }
+                updated.setMetadata(metadata);
+            }
+            List<SubscriptionSchedule.Phase> phases = new ArrayList<>();
+            if (params.getPhases() != null) {
+                for (SubscriptionScheduleUpdateParams.Phase source : params.getPhases()) {
+                    SubscriptionSchedule.Phase phase = new SubscriptionSchedule.Phase();
+                    phase.setStartDate(asLong(source.getStartDate()));
+                    phase.setEndDate(asLong(source.getEndDate()));
+                    phase.setCurrency(source.getCurrency() == null ? null : source.getCurrency().toString());
+                    Object trialEnd = source.getTrialEnd();
+                    phase.setTrialEnd(trialEnd instanceof Number number ? number.longValue() : null);
+                    List<SubscriptionSchedule.Phase.Item> items = new ArrayList<>();
+                    if (source.getItems() != null) {
+                        for (SubscriptionScheduleUpdateParams.Phase.Item sourceItem : source.getItems()) {
+                            SubscriptionSchedule.Phase.Item item = new SubscriptionSchedule.Phase.Item();
+                            Object price = sourceItem.getPrice();
+                            item.setPrice(price == null ? null : price.toString());
+                            item.setQuantity(sourceItem.getQuantity());
+                            items.add(item);
+                        }
+                    }
+                    phase.setItems(items);
+                    phases.add(phase);
+                }
+            }
+            updated.setPhases(phases);
+            if (!phases.isEmpty()) {
+                SubscriptionSchedule.CurrentPhase currentPhase = new SubscriptionSchedule.CurrentPhase();
+                currentPhase.setStartDate(phases.get(0).getStartDate());
+                currentPhase.setEndDate(phases.get(0).getEndDate());
+                updated.setCurrentPhase(currentPhase);
+            }
+            schedules.put(updated.getId(), updated);
             return updated;
+        }
+
+        private Long asLong(Object value) {
+            if (value instanceof Number number) {
+                return number.longValue();
+            }
+            if (value == null) {
+                return null;
+            }
+            try {
+                return Long.parseLong(String.valueOf(value));
+            } catch (NumberFormatException e) {
+                return null;
+            }
         }
 
         @Override

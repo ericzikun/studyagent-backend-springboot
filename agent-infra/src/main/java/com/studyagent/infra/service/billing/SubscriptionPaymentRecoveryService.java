@@ -342,9 +342,17 @@ public class SubscriptionPaymentRecoveryService {
         if(history.stream().noneMatch(i->Objects.equals(i.getId(),current.invoice().getId())))history.add(current.invoice());
         var facts=new ArrayList<SourceInvoice>();
         for(var listed:history){
-            if("draft".equals(listed.getStatus()))continue;
-            Invoice invoice=listed;List<InvoiceLineItem> lines;
-            if(Objects.equals(listed.getId(),current.invoice().getId()))lines=current.lines();
+            boolean target=Objects.equals(listed.getId(),current.invoice().getId());
+            Invoice invoice=target?current.invoice():listed;
+            // The TEST operator checks the upcoming cycle before finalizing it.
+            // No draft can serve as historical payment evidence.
+            if ("draft".equals(invoice.getStatus()) && !(target
+                    && "subscription_cycle".equals(invoice.getBillingReason())
+                    && Boolean.FALSE.equals(invoice.getLivemode())
+                    && Boolean.FALSE.equals(current.subscription().getLivemode())
+                    && current.subscription().getTestClock()!=null)) continue;
+            List<InvoiceLineItem> lines;
+            if(target)lines=current.lines();
             else if(listed.getLines()!=null && Boolean.FALSE.equals(listed.getLines().getHasMore()))lines=listed.getLines().getData();
             else{var complete=stripe.readInvoice(listed.getId());if(complete==null)throw new IllegalStateException(unknown);invoice=complete.invoice();lines=complete.lines();}
             if(!Objects.equals(current.invoice().getCustomer(),invoice.getCustomer()) || !Objects.equals(current.subscription().getId(),invoice.getSubscription()))throw new IllegalStateException(unknown);

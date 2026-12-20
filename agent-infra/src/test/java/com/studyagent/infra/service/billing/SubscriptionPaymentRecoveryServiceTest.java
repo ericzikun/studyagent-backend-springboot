@@ -331,6 +331,133 @@ class SubscriptionPaymentRecoveryServiceTest {
         verify(recoveries,never()).insert(any(SubscriptionPaymentRecoveryEntity.class));verify(actions,never()).insert(any(SubscriptionRecoveryActionEntity.class));verify(replacements,never()).insert(any(SubscriptionRecoveryReplacementEntity.class));verify(users,never()).update(any(UserSubscriptionEntity.class),any());verify(users,never()).selectByUserForUpdate(anyString());verify(stripe,never()).execute(any());verify(stripe,never()).readFirstFailure(any(),any());
     }
 
+    // LIVE Link failures can report captured=true and the attempted amount as amount_captured,
+    // even though the charge failed, paid=false, amount_received=0 and no balance transaction exists.
+    private void failedLinkCaptureMetadata(SubscriptionRecoveryStripeGateway.Snapshot snap, boolean captured) {
+        snap.paymentIntent().setAmountReceived(0L);
+        snap.charge().setCaptured(captured);
+        snap.charge().setAmountCaptured(snap.invoice().getAmountRemaining());
+        snap.charge().setPaymentMethodDetails(ApiResource.GSON.fromJson("{\"type\":\"link\"}", Charge.PaymentMethodDetails.class));
+        assertEquals("requires_payment_method", snap.paymentIntent().getStatus());
+        assertEquals("failed", snap.charge().getStatus());
+        assertEquals(Boolean.FALSE, snap.charge().getPaid());
+        assertNull(snap.charge().getBalanceTransaction());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void failedLinkCaptureMetadataDoesNotBlockTheOriginalDueRetry(boolean captured) {
+        var f=retryGuardFixture();failedLinkCaptureMetadata(f.snapshot(),captured);
+        bindSequenceActions(f.ledger());
+        var scheduled=f.slot().getScheduledAt();var deadline=f.root().getDeadlineAt();
+        String key=f.slot().getProviderIdempotencyKey(),payload=f.slot().getPayloadJson();
+        service.runDueAction(10L);service.runDueAction(10L);
+        verify(stripe,times(1)).execute(f.slot());
+        verify(actions,times(1)).claim(eq(10L),anyInt(),anyString(),any(),any());
+        assertEquals("UNKNOWN",f.slot().getStatus()); // Simulated lost receipt must not cause a second transport.
+        assertEquals(scheduled,f.slot().getScheduledAt());assertEquals(deadline,f.root().getDeadlineAt());
+        assertEquals(key,f.slot().getProviderIdempotencyKey());assertEquals(payload,f.slot().getPayloadJson());
+        assertEquals("READY",f.ledger().get(1).getStatus());verifyNoInteractions(orders);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void failedLinkCaptureMetadataAllowsOneNaturallyPreparedReminder(boolean captured) {
+        var action=unknownMailFixture(10);action.setStatus("READY");action.setFirstDispatchedAt(null);
+        action.setActionKey(action.getProviderIdempotencyKey());action.setPayloadJson("{\"recovery_id\":1}");
+        var root=recoveries.selectById(1L);failedLinkCaptureMetadata(stripe.readInvoice("in_old"),captured);
+        var ledger=failureLedger();ledger.add(action);bindSequenceActions(ledger);
+        var sender=mock(com.studyagent.infra.notification.BillingPaymentRecoveryEmailSender.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"emailSender",sender);
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"frontendUrl","https://app.example.test");
+        String frozen="{\"from\":\"billing@example.test\",\"to\":[\"own@example.test\"],\"subject\":\"Subscription payment pending\",\"text\":\"Frozen body\"}";
+        when(sender.prepare(root,"https://app.example.test/billing/recovery/"+root.getPublicReference())).thenReturn(frozen);
+        when(sender.send(frozen,action.getProviderIdempotencyKey())).thenReturn(
+                new com.studyagent.infra.notification.BillingPaymentRecoveryEmailSender.SendResult("SUCCEEDED","msg_link_once",null));
+        service.runDueAction(10L);service.runDueAction(10L);
+        assertEquals("SUCCEEDED",action.getStatus());assertEquals(frozen,action.getPayloadJson());
+        assertTrue(action.getResultJson().contains("msg_link_once"));
+        verify(sender,times(1)).prepare(root,"https://app.example.test/billing/recovery/"+root.getPublicReference());
+        verify(sender,times(1)).send(frozen,"recovery:in_old:manual-email");
+        verify(actions,times(1)).claim(eq(10L),anyInt(),anyString(),any(),any());
+        verify(stripe,never()).execute(any());verifyNoInteractions(orders);
+    }
+
+    @Test void failedLinkCaptureMetadataAllowsTheOwnedHostedInvoice() {
+        var f=retryGuardFixture();failedLinkCaptureMetadata(f.snapshot(),true);
+        f.snapshot().invoice().setHostedInvoiceUrl("https://invoice.stripe.com/owned_test_invoice");
+        assertEquals("https://invoice.stripe.com/owned_test_invoice",assertDoesNotThrow(()->service.createHostedInvoice("user",1L)).getUrl());
+        verify(stripe,never()).execute(any());
+    }
+
+    @Test void failedLinkCaptureMetadataDoesNotBlockDeadlineClosure() {
+        var f=retryGuardFixture();failedLinkCaptureMetadata(f.snapshot(),true);
+        f.root().setDeadlineAt(com.studyagent.common.datetime.DateTimeFormats.fromInstant(now.minusSeconds(1)));
+        service.reconcile(1L);
+        assertEquals("CLOSING",f.root().getStatus());assertEquals("DEADLINE",f.root().getCloseReason());
+        assertNotEquals("PAYMENT_IN_FLIGHT_AT_CLOSE",f.root().getReviewReason());
+        assertEquals(1,f.ledger().stream().filter(a->"CANCEL_SUBSCRIPTION".equals(a.getActionType())).count());
+        verify(stripe,never()).execute(any());verifyNoInteractions(orders);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"late","already_skipped","deadline"})
+    void failedLinkFixCannotBackfillOrExtendAnExpiredRetrySlot(String state) {
+        var f=retryGuardFixture();failedLinkCaptureMetadata(f.snapshot(),true);
+        var scheduled=f.slot().getScheduledAt();var deadline=f.root().getDeadlineAt();
+        if("already_skipped".equals(state)){f.slot().setStatus("SKIPPED");f.slot().setSkipReason("SKIPPED_LATE");}
+        else if("deadline".equals(state))f.root().setDeadlineAt(com.studyagent.common.datetime.DateTimeFormats.fromInstant(now));
+        else when(stripe.readInvoice("in_old")).thenReturn(new SubscriptionRecoveryStripeGateway.Snapshot(
+                f.snapshot().invoice(),f.snapshot().subscription(),null,f.snapshot().lines(),f.snapshot().paymentIntent(),f.snapshot().charge(),now.plusSeconds(3601)));
+        service.runDueAction(10L);
+        assertEquals("SKIPPED",f.slot().getStatus());assertEquals("SKIPPED_LATE",f.slot().getSkipReason());
+        assertEquals(scheduled,f.slot().getScheduledAt());
+        if(!"deadline".equals(state))assertEquals(deadline,f.root().getDeadlineAt());
+        verify(stripe,never()).execute(any());verify(actions,never()).claim(anyLong(),anyInt(),anyString(),any(),any());
+    }
+
+    private static java.util.stream.Stream<String> unsettledLinkPaymentStates() {
+        return java.util.stream.Stream.of("processing","requires_capture","pi_succeeded","pi_received",
+                "charge_paid","charge_succeeded","charge_status_missing","charge_paid_missing",
+                "balance_transaction","pi_received_missing","pi_unknown","pi_missing");
+    }
+    private SubscriptionRecoveryStripeGateway.Snapshot unsettledLinkPayment(SubscriptionRecoveryStripeGateway.Snapshot snap,String state) {
+        failedLinkCaptureMetadata(snap,true);
+        switch(state){
+            case "processing","requires_capture" -> snap.paymentIntent().setStatus(state);
+            case "pi_succeeded" -> snap.paymentIntent().setStatus("succeeded");
+            case "pi_received" -> snap.paymentIntent().setAmountReceived(100L);
+            case "charge_paid" -> snap.charge().setPaid(true);
+            case "charge_succeeded" -> snap.charge().setStatus("succeeded");
+            case "charge_status_missing" -> snap.charge().setStatus(null);
+            case "charge_paid_missing" -> snap.charge().setPaid(null);
+            case "balance_transaction" -> snap.charge().setBalanceTransaction("txn_unreconciled");
+            case "pi_received_missing" -> snap.paymentIntent().setAmountReceived(null);
+            case "pi_unknown" -> snap.paymentIntent().setStatus("unknown");
+            case "pi_missing" -> {return new SubscriptionRecoveryStripeGateway.Snapshot(snap.invoice(),snap.subscription(),snap.schedule(),snap.lines(),null,snap.charge(),snap.businessNow());}
+            default -> throw new AssertionError(state);
+        }
+        return snap;
+    }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.MethodSource("unsettledLinkPaymentStates")
+    void unsettledLinkPaymentStillBlocksRetryBeforeClaim(String state) {
+        var f=retryGuardFixture();when(stripe.readInvoice("in_old")).thenReturn(unsettledLinkPayment(f.snapshot(),state));
+        service.runDueAction(10L);assertEquals("pi_missing".equals(state)?"SKIPPED":"READY",f.slot().getStatus());
+        verify(actions,never()).claim(anyLong(),anyInt(),anyString(),any(),any());verify(stripe,never()).execute(any());
+    }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.MethodSource("unsettledLinkPaymentStates")
+    void unsettledLinkPaymentStillBlocksReminderBeforePreparation(String state) {
+        var action=unknownMailFixture(10);action.setStatus("READY");action.setFirstDispatchedAt(null);action.setPayloadJson("{\"recovery_id\":1}");
+        var snap=unsettledLinkPayment(stripe.readInvoice("in_old"),state);
+        when(stripe.readInvoice("in_old")).thenReturn(snap);
+        var sender=mock(com.studyagent.infra.notification.BillingPaymentRecoveryEmailSender.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"emailSender",sender);
+        service.runDueAction(10L);assertEquals("READY",action.getStatus());verifyNoInteractions(sender);
+        verify(actions,never()).claim(anyLong(),anyInt(),anyString(),any(),any());verify(stripe,never()).execute(any());
+    }
+
     private record RetryGuardFixture(SubscriptionRecoveryStripeGateway.Snapshot snapshot,SubscriptionPaymentRecoveryEntity root,SubscriptionRecoveryActionEntity slot,List<SubscriptionRecoveryActionEntity> ledger,UserSubscriptionEntity user){}
     private RetryGuardFixture retryGuardFixture(){
         enable();properties.setAutomaticPayEnabled(true);var snap=snapshot();var pause=new Subscription.PauseCollection();pause.setBehavior("keep_as_draft");snap.subscription().setPauseCollection(pause);
@@ -1065,6 +1192,8 @@ class SubscriptionPaymentRecoveryServiceTest {
         bindSequenceActions(ledger);
         assertTrue(service.tryProcessEvent(failureEvent("evt_first_funds","ch_old")));
         var root=persistedRoot.get();assertNotNull(root);assertEquals(1L,account.getPaymentRecoveryId());assertNull(account.getGraceEndAt());
+        // Dispatch eligibility uses wall time; keep this fixed historical fixture inside its mail window.
+        root.setDeadlineAt(com.studyagent.common.datetime.DateTimeFormats.now().plusDays(1));
         assertEquals(4,ledger.stream().filter(a->"RETRY_PAY".equals(a.getActionType())).count());
         assertEquals("OPEN_AUTO",root.getStatus());assertEquals("insufficient_funds",root.getLatestDeclineCode());
         assertEquals(0,ledger.stream().filter(a->"SEND_EMAIL".equals(a.getActionType())).count());
@@ -1089,8 +1218,10 @@ class SubscriptionPaymentRecoveryServiceTest {
         String frozen=reminder.getPayloadJson();
         var body=new com.fasterxml.jackson.databind.ObjectMapper().readTree(frozen);
         assertEquals("own@example.test",body.path("to").get(0).asText());assertEquals("billing@example.test",body.path("from").asText());
-        assertTrue(body.path("text").asText().contains("29.00 USD"));
-        assertTrue(body.path("text").asText().endsWith("https://app.example.test/billing/recovery/"+root.getPublicReference()+""));
+        assertEquals("Action needed: complete your Verla subscription payment",body.path("subject").asText());
+        assertTrue(body.path("text").asText().contains("Amount due: USD 29.00"));
+        assertTrue(body.path("text").asText().contains("Review payment\nhttps://app.example.test/billing/recovery/"+root.getPublicReference()+"\n"));
+        assertTrue(body.path("html").asText().contains("href=\"https://app.example.test/billing/recovery/"+root.getPublicReference()+"\""));
         assertTrue(service.tryProcessEvent(manualFailure));assertTrue(service.tryProcessEvent(failureEvent("evt_manual_replayed","ch_manual")));
         service.runDueAction(reminder.getId());service.reconcile(1L);service.runDueAction(reminder.getId());
         assertSame(reminder,ledger.stream().filter(a->"SEND_EMAIL".equals(a.getActionType())).findFirst().orElseThrow());

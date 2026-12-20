@@ -232,7 +232,7 @@ public class VerlaVideoTutorController {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("conversationId", cid);
         data.put("messages", state.messages());
-        data.put("events", state.events());
+        data.put("events", state.playbackEvents());
         return Result.success(data);
     }
 

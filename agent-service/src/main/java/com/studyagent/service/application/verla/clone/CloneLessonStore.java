@@ -108,6 +108,20 @@ public class CloneLessonStore {
             return new State(List.of(), List.of());
         }
 
+        /** Project old figures at read time. Never persist the presentation override in the lesson log. */
+        public List<Map<String, Object>> playbackEvents() {
+            return events.stream().map(event -> {
+                if (!"draw".equals(event.get("commandName")) || !(event.get("svg") instanceof String svg)
+                        || "graph".equals(event.get("kind"))) return event;
+                String layout = RetryDiagram.reflow(svg);
+                if (svg.equals(layout)) return event;
+                Map<String, Object> view = new LinkedHashMap<>(event);
+                view.put("svg", layout);
+                view.remove("url");
+                return view;
+            }).toList();
+        }
+
         public State append(List<Map<String, Object>> newMessages, List<Map<String, Object>> newEvents) {
             List<Map<String, Object>> allMessages = new ArrayList<>(messages);
             allMessages.addAll(newMessages);

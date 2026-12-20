@@ -1590,7 +1590,13 @@ public class StripeBillingWebhookService {
                 new LambdaQueryWrapper<RechargeOrderEntity>()
                         .eq(RechargeOrderEntity::getStripeInvoiceId, invoice.getId())
                         .last("LIMIT 1"));
-        RechargeOrderEntity pendingUpgrade = rechargeOrderMapper.selectOne(
+        Long periodStartEpoch = resolvePeriodEpoch(resolveInvoicePeriodStart(invoice), subscription.getCurrentPeriodStart());
+        // Replays arrive after syncSubscription clears the pending plan. Keep the original grant mode.
+        boolean intervalRenewal = isSubscriptionUpdateBillingReason(invoice)
+                && (existingInvoiceOrder != null
+                    ? isOrderType(existingInvoiceOrder, "subscription_renewal")
+                    : isScheduledMonthlyToAnnual(existing, plan, subscriptionId, periodStartEpoch));
+        RechargeOrderEntity pendingUpgrade = intervalRenewal ? null : rechargeOrderMapper.selectOne(
                 new LambdaQueryWrapper<RechargeOrderEntity>()
                         .eq(RechargeOrderEntity::getClerkUserId, clerkUserId)
                         .eq(RechargeOrderEntity::getOrderType, "subscription_upgrade")
@@ -1598,7 +1604,7 @@ public class StripeBillingWebhookService {
                         .eq(RechargeOrderEntity::getStatus, "pending")
                         .orderByDesc(RechargeOrderEntity::getCreatedAt)
                         .last("LIMIT 1"));
-        RechargeOrderEntity pendingInitial = rechargeOrderMapper.selectOne(
+        RechargeOrderEntity pendingInitial = intervalRenewal ? null : rechargeOrderMapper.selectOne(
                 new LambdaQueryWrapper<RechargeOrderEntity>()
                         .eq(RechargeOrderEntity::getClerkUserId, clerkUserId)
                         .in(RechargeOrderEntity::getOrderType,
@@ -1620,20 +1626,19 @@ public class StripeBillingWebhookService {
                         : null,
                 pendingInitial,
                 subscriptionId);
-        boolean upgrade = isSubscriptionUpgradeInvoice(invoice, firstNonNull(selectedUpgradeOrder, existingInvoiceOrder))
+        boolean upgrade = !intervalRenewal && (isSubscriptionUpgradeInvoice(invoice, firstNonNull(selectedUpgradeOrder, existingInvoiceOrder))
                 || isPendingPlanActivationUpgrade(
                 existing,
                 plan.getPlanCode(),
                 plan.getTier(),
                 invoice,
-                selectedUpgradeOrder);
+                selectedUpgradeOrder));
         RechargeOrderEntity matchingManualUpgradeOrder = findMatchingManualUpgradeOrder(
                 clerkUserId,
                 subscriptionId,
                 invoice.getPaymentIntent(),
                 plan.getPlanCode());
 
-        Long periodStartEpoch = resolvePeriodEpoch(resolveInvoicePeriodStart(invoice), subscription.getCurrentPeriodStart());
         Long periodEndEpoch = resolvePeriodEpoch(resolveInvoicePeriodEnd(invoice), subscription.getCurrentPeriodEnd());
         Instant periodStart = instant(periodStartEpoch);
         Instant quotaPeriodEnd = "year".equals(plan.getBillingInterval())
@@ -1671,7 +1676,9 @@ public class StripeBillingWebhookService {
         } else if (selectedInitialOrder != null) {
             completeSubscriptionOrder(selectedInitialOrder, invoice, subscriptionId);
         } else {
-            markInvoicePaid(invoice, subscriptionId, clerkUserId, plan, upgrade);
+            String orderType = intervalRenewal ? "subscription_renewal"
+                    : upgrade ? "subscription_upgrade" : resolveInvoiceOrderType(invoice);
+            markInvoicePaid(invoice, subscriptionId, clerkUserId, plan, orderType);
         }
         quotaGateway().resumeEligibleAddons(
                 clerkUserId,
@@ -2483,12 +2490,27 @@ public class StripeBillingWebhookService {
         return props;
     }
 
+    private boolean isScheduledMonthlyToAnnual(UserSubscriptionEntity current, SubscriptionPlanEntity target,
+                                                String subscriptionId, Long periodStartEpoch) {
+        if (current == null || !subscriptionId.equals(current.getStripeSubscriptionId())
+                || !hasText(current.getPlanCode()) || IntroTrialPlans.isIntroTrialPlanCode(current.getPlanCode())
+                || !hasText(target.getTier()) || !target.getTier().equals(current.getTier())
+                || !"year".equals(target.getBillingInterval())
+                || !target.getPlanCode().equals(current.getPendingPlanCode())
+                || current.getPendingEffectiveAt() == null || periodStartEpoch == null
+                // Pending effective times are stored in UTC even for locally shifted recovery periods.
+                || current.getPendingEffectiveAt().toEpochSecond(ZoneOffset.UTC) != periodStartEpoch) {
+            return false;
+        }
+        return "month".equals(requirePlan(current.getPlanCode()).getBillingInterval());
+    }
+
     private void markInvoicePaid(
             Invoice invoice,
             String subscriptionId,
             String clerkUserId,
             SubscriptionPlanEntity plan,
-            boolean upgrade) {
+            String orderType) {
         RechargeOrderEntity existing = rechargeOrderMapper.selectOne(
                 new LambdaQueryWrapper<RechargeOrderEntity>()
                         .eq(RechargeOrderEntity::getStripeInvoiceId, invoice.getId())
@@ -2500,7 +2522,7 @@ public class StripeBillingWebhookService {
         RechargeOrderEntity order = new RechargeOrderEntity();
         LocalDateTime now = LocalDateTime.now();
         order.setOrderNo(generateOrderNo());
-        order.setOrderType(upgrade ? "subscription_upgrade" : resolveInvoiceOrderType(invoice));
+        order.setOrderType(orderType);
         order.setClerkUserId(clerkUserId);
         order.setFeatureCode("subscription");
         order.setPackageCode(plan.getPlanCode());

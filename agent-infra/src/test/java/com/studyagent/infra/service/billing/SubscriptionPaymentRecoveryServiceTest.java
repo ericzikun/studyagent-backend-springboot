@@ -696,6 +696,25 @@ class SubscriptionPaymentRecoveryServiceTest {
         verify(actions,never()).insert(any(SubscriptionRecoveryActionEntity.class));
     }
 
+    @Test void earlyUpgradePreflightIncludesOnlyCurrentTestClockDraft() {
+        var snap=earlyUpgrade("hkd","valid");
+        snap.invoice().setStatus("draft");
+        snap.subscription().setTestClock("clock_early");
+        snap.subscription().setLivemode(false);
+        var user=user(); user.setStripeCustomerId("cus_old");
+        when(users.selectByUser("user")).thenReturn(user);
+        var history=new ArrayList<>(stripe.listInvoices("sub_old"));
+        var other=new Invoice();other.setId("in_unrelated");other.setStatus("draft");
+        history.add(other);
+        when(stripe.listInvoices("sub_old")).thenReturn(history);
+        assertEquals("formal:pro_monthly:month_1:NO_SCHEDULE:RENEW",
+                service.requireTestClockAdmission("user","in_old"));
+        snap.subscription().setTestClock(null);
+        assertThrows(IllegalStateException.class,()->service.requireTestClockAdmission("user","in_old"));
+        verify(stripe,never()).execute(any());
+        verifyNoInteractions(recoveries,actions);
+    }
+
     @Test void earlyUpgradeDoesNotBypassFormalCohortGate() {
         earlyUpgrade("hkd","valid");
         properties.setVerifiedCohorts(Set.of("pro_trial_to_monthly:pro_monthly:month_1:NO_SCHEDULE:RENEW"));

@@ -67,6 +67,8 @@ public class VideoTutorCloneAgentService {
             按内容替换节点，2 至 6 步，每步最多 11 字。仅回路在末尾重复要返回的节点。不附说明。简单二分支用“判断图：信息够用吗？｜是｜回答用户｜否｜继续查询”，按实际内容和课堂语言替换各项，
             问题不超过 12 字，分支条件不超过 5 字，结果不超过 8 字。复杂分支、多回路和实物示意图改用自然语言描述。
             示意图能用以下固定模板时优先使用，分隔符固定用全角｜，标题和标签按当前课程替换，用授课语言。不要输出字段名或增加字段。
+            对执行、检查、失败重试、成功退出的流程，优先用复检图，禁止重复判断节点。格式为“复检图：执行一步｜自检目标｜完成了吗？｜否｜继续执行｜是｜输出结果”。
+            依次为起点、检查、问题、重试条件、重试动作、退出条件、结果。条件最多3字，重试动作最多7字，其他最多9字。重试动作自动连回检查。按实际任务替换内容。
             闭环图：用户目标｜模型判断｜信息够了吗？｜还不够｜调用工具｜回传结果｜足够｜给出答案｜本轮结束
             上述9项依次是输入、判断节点、问题、回路条件、执行动作、反馈、结束条件、输出、终点。每项最多6字。
             对比图：查询杭州天气｜含糊描述｜查询信息｜query｜类型未说明｜可能漏填城市｜明确描述｜查询城市天气｜city 必填｜示例「杭州」｜可校验参数
@@ -83,7 +85,7 @@ public class VideoTutorCloneAgentService {
             - 本轮输出 8-10 条命令：至少 3 条 speak；必须写 1 个 h1 标题 + 1 个「今日路线」块 + 2-4 个要点/公式块；按需 1 张示意图或函数图；至少 2 次 highlight / circle_annotate。板书要把画面填满，但不能互相压住。
             - 先说话，再板书；speak 是自然口语，不要念符号，不要书面语。
             - 板书要短：标题用 <h1>，要点用 <b> 和 <br>，步骤用 <ol><li>；数学公式一律用 write_latex，不要塞进 write_text。
-            - 需要示意图时用 kind:"diagram"，流程图、判断图遵循上面的短格式，其余 prompt 用课堂语言把画面描述清楚（对象、箭头方向、标注文字、相对位置）；绝对不要自己输出 SVG。
+            - 需要示意图时用 kind:"diagram"，流程图、判断图、复检图、闭环图、对比图、策略图遵循上面的短格式，其余 prompt 用课堂语言把画面描述清楚（对象、箭头方向、标注文字、相对位置）；绝对不要自己输出 SVG。
             - 需要函数图像时用 kind:"graph"，spec.expr 支持 x^2、2*x+3、sin(x)。
             - highlight / circle_annotate **必须带 textToMatch**：填白板上真实出现的、要强调的最短短语（≤12 字）；绝对不要整段高亮。
             - 布局：main 列只放「标题 + 今日路线 + 最多 1 个要点」；其余要点和公式放 notes；示意图/函数图放 visual。不要把 4 个以上元素堆在 main 列。
@@ -108,7 +110,10 @@ public class VideoTutorCloneAgentService {
 
     private static final String SVG_SYSTEM = """
             You are an expert SVG illustrator for a hand-drawn educational whiteboard.
-            Output ONLY one complete <svg>...</svg> document. No markdown, no code fences, no commentary.
+            For a retry loop with one decision, return ONLY this compact format, replacing each field in the requested language:
+            复检图：执行一步｜自检目标｜完成了吗？｜否｜继续执行｜是｜输出结果
+            The first branch retries and the second exits. Use at most 3 characters per condition, 7 for the retry action, 9 elsewhere.
+            For all other drawings output ONLY one complete <svg>...</svg> document. No markdown, no code fences, no commentary.
             Canvas 440x330, viewBox="0 0 440 330". Transparent background.
             Style: precise editorial textbook illustration on warm paper. Transparent on ivory #FFFBF0. Graphite #30394B for text, pine #116E62 for the main idea, amber #996117 for contrast. Muted gray #90939A for construction lines.
             Use 2.5–3px round strokes, open arrowheads, precise geometry. Emphasize one key result with a slightly curved golden #FBE39A marker stroke behind the text OR a loose red ellipse. Avoid gradients, shadows and decorative clutter.
@@ -413,13 +418,20 @@ public class VideoTutorCloneAgentService {
             } catch (Exception e) {
                 log.info("[video-tutor/clone] raw svg provider {} failed: {}", provider.name(), e.getMessage());
             }
+            if (!started[0] && pending.toString().strip().startsWith("复检图：")) {
+                String layout = CloneDiagramRenderer.flow(pending.toString().strip());
+                if (!layout.isEmpty()) {
+                    streamSvg(turn, elementId, layout);
+                    return layout;
+                }
+            }
             String svg = full.toString();
             int end = svg.toLowerCase().indexOf("</svg>");
             if (end >= 0) {
                 svg = svg.substring(0, end + 6);
             }
             if (started[0] && CloneDiagramRenderer.valid(svg)) {
-                return CloneDiagramRenderer.stripFullCanvasFrames(svg);
+                return RetryDiagram.reflow(CloneDiagramRenderer.stripFullCanvasFrames(svg));
             }
         }
         return "";

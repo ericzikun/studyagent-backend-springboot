@@ -108,6 +108,7 @@ class VerlaContextQueryServiceRedisTest {
                         .cachedAt(java.time.OffsetDateTime.now())
                         .data(new TurnMetaCacheValue(turn))
                         .build()));
+        when(redisContextCache.getConversationLatestVersion(keyFactory.convLatestVersionKey(101L))).thenReturn(Optional.of(7L));
         when(redisContextCache.getConversationSummary(keyFactory.convSummaryKey(101L, 7L, 20))).thenReturn(Optional.of(
                 VerlaCacheJsonCodec.CacheEnvelope.<ConversationSummaryCacheValue>builder()
                         .schemaVersion(1)
@@ -219,6 +220,7 @@ class VerlaContextQueryServiceRedisTest {
                         .cachedAt(java.time.OffsetDateTime.now())
                         .data(new TurnMetaCacheValue(turn))
                         .build()));
+        when(redisContextCache.getConversationLatestVersion(keyFactory.convLatestVersionKey(101L))).thenReturn(Optional.of(7L));
         when(redisContextCache.getConversationSummary(keyFactory.convSummaryKey(101L, 7L, 20))).thenReturn(Optional.of(
                 VerlaCacheJsonCodec.CacheEnvelope.<ConversationSummaryCacheValue>builder()
                         .schemaVersion(1)
@@ -334,6 +336,7 @@ class VerlaContextQueryServiceRedisTest {
                         .cachedAt(java.time.OffsetDateTime.now())
                         .data(new TurnMetaCacheValue(turn))
                         .build()));
+        when(redisContextCache.getConversationLatestVersion(keyFactory.convLatestVersionKey(101L))).thenReturn(Optional.of(7L));
         when(redisContextCache.getConversationSummary(keyFactory.convSummaryKey(101L, 7L, 20))).thenReturn(Optional.of(
                 VerlaCacheJsonCodec.CacheEnvelope.<ConversationSummaryCacheValue>builder()
                         .schemaVersion(1)
@@ -422,6 +425,7 @@ class VerlaContextQueryServiceRedisTest {
                         .cachedAt(java.time.OffsetDateTime.now())
                         .data(new ConversationSummaryCacheValue(conversation, List.of(recentMessage)))
                         .build();
+        when(redisContextCache.getConversationLatestVersion(keyFactory.convLatestVersionKey(101L))).thenReturn(Optional.of(7L));
         when(redisContextCache.getConversationSummary(summaryKey)).thenReturn(Optional.of(envelope));
 
         VerlaContextQueryService service = new VerlaContextQueryService(
@@ -569,6 +573,7 @@ class VerlaContextQueryServiceRedisTest {
                         .cachedAt(java.time.OffsetDateTime.now())
                         .data(new ConversationSummaryCacheValue(conversation, List.of(recentMessage)))
                         .build();
+        when(redisContextCache.getConversationLatestVersion(keyFactory.convLatestVersionKey(101L))).thenReturn(Optional.of(7L));
         when(redisContextCache.getConversationSummary(summaryKey)).thenReturn(Optional.of(envelope));
 
         VerlaContextQueryService service = new VerlaContextQueryService(
@@ -645,6 +650,7 @@ class VerlaContextQueryServiceRedisTest {
 
         String summaryKey20 = keyFactory.convSummaryKey(101L, 7L, 20);
         String summaryKey50 = keyFactory.convSummaryKey(101L, 7L, 50);
+        when(redisContextCache.getConversationLatestVersion(keyFactory.convLatestVersionKey(101L))).thenReturn(Optional.of(7L));
         when(redisContextCache.getConversationSummary(summaryKey20)).thenReturn(Optional.of(
                 VerlaCacheJsonCodec.CacheEnvelope.<ConversationSummaryCacheValue>builder()
                         .schemaVersion(1)
@@ -737,6 +743,7 @@ class VerlaContextQueryServiceRedisTest {
 
         String summaryKey = keyFactory.convSummaryKey(101L, 7L, 20);
         String pageKey = keyFactory.convMessagesKey(101L, 7L, 9001L, 20);
+        when(redisContextCache.getConversationLatestVersion(keyFactory.convLatestVersionKey(101L))).thenReturn(Optional.of(7L));
         when(redisContextCache.getConversationSummary(summaryKey)).thenReturn(Optional.of(
                 VerlaCacheJsonCodec.CacheEnvelope.<ConversationSummaryCacheValue>builder()
                         .schemaVersion(1)

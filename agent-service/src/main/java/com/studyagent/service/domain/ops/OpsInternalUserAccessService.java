@@ -22,17 +22,12 @@ public class OpsInternalUserAccessService {
 
     private final OpsInternalUserRepository opsInternalUserRepository;
     private final Cache<String, List<String>> activeIdsCache;
-    private final Cache<String, Boolean> membershipCache;
 
     public OpsInternalUserAccessService(OpsInternalUserRepository opsInternalUserRepository) {
         this.opsInternalUserRepository = opsInternalUserRepository;
         this.activeIdsCache = Caffeine.newBuilder()
                 .expireAfterWrite(CACHE_TTL)
                 .maximumSize(8)
-                .build();
-        this.membershipCache = Caffeine.newBuilder()
-                .expireAfterWrite(CACHE_TTL)
-                .maximumSize(10_000L)
                 .build();
     }
 
@@ -55,17 +50,10 @@ public class OpsInternalUserAccessService {
             return false;
         }
         String key = clerkUserId.trim();
-        Boolean cached = membershipCache.getIfPresent(key);
-        if (cached != null) {
-            return cached;
-        }
-        boolean active = opsInternalUserRepository.existsActiveInternal(key);
-        membershipCache.put(key, active);
-        return active;
+        return opsInternalUserRepository.existsActiveInternal(key);
     }
 
     public void invalidateAll() {
         activeIdsCache.invalidateAll();
-        membershipCache.invalidateAll();
     }
 }

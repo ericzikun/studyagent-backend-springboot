@@ -3,7 +3,6 @@ package com.studyagent.service.application.demo.note;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studyagent.service.application.demo.DemoNoteService;
 import com.studyagent.service.domain.demo.note.NoteConversation;
-import com.studyagent.service.domain.file.OssStorageService;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -37,10 +36,7 @@ import java.util.concurrent.TimeUnit;
 @Service
 public class NoteBlogAudioPrefetchService {
 
-    private static final String OSS_PREFIX = "verla/v2/note-blog-audio";
-
     private final NoteBlogTtsService tts;
-    private final OssStorageService oss;
     private final DemoNoteService demoNoteService;
     private final ObjectMapper objectMapper;
     private final NoteBlogAudioProperties props;
@@ -51,13 +47,11 @@ public class NoteBlogAudioPrefetchService {
 
     public NoteBlogAudioPrefetchService(
             NoteBlogTtsService tts,
-            OssStorageService oss,
             DemoNoteService demoNoteService,
             ObjectMapper objectMapper,
             NoteBlogAudioProperties props,
             MeterRegistry meterRegistry) {
         this.tts = tts;
-        this.oss = oss;
         this.demoNoteService = demoNoteService;
         this.objectMapper = objectMapper;
         this.props = props;
@@ -172,24 +166,13 @@ public class NoteBlogAudioPrefetchService {
                 return;
             }
             NoteBlogTtsService.CachedPayload cached = tts.cache(demoId, blogMd, userId);
-            // 先上传整轨 full.wav 到 OSS；前端优先播 fullUrl，分段仅用于段落高亮/时长对齐，
-            // 无需串行上传几十个分段 WAV 到 OSS（可省下十余秒 IO）。仅当整轨未上传成功时才兜底上传分段。
-            String fullUrl = uploadFileToOss(demoId, sourceHash, cached.fullFileName());
-            if (fullUrl == null && cached.fullFileName() != null) {
-                fullUrl = tts.signedUrl(demoId, cached.fullFileName());
-            }
-            boolean uploadSegmentsToOss = (fullUrl == null);
             List<Map<String, Object>> segments = new ArrayList<>(cached.segments().size());
             for (NoteBlogTtsService.CachedSegment segment : cached.segments()) {
-                String url = uploadSegmentsToOss ? uploadToOss(demoId, sourceHash, segment) : null;
-                if (url == null) {
-                    url = tts.signedUrl(demoId, segment.fileName());
-                }
                 Map<String, Object> item = new LinkedHashMap<>();
                 item.put("index", segment.index());
                 item.put("paragraphIndex", segment.paragraphIndex());
                 item.put("text", segment.text());
-                item.put("url", url);
+                item.put("fileName", segment.fileName());
                 item.put("durationMs", segment.durationMs());
                 if (segment.speaker() != null) {
                     item.put("speaker", segment.speaker());
@@ -200,7 +183,7 @@ public class NoteBlogAudioPrefetchService {
             manifest.put("status", "READY");
             manifest.put("voice", cached.voice());
             manifest.put("totalDurationMs", cached.totalDurationMs());
-            manifest.put("fullUrl", fullUrl);
+            manifest.put("fullFileName", cached.fullFileName());
             manifest.put("sourceHash", sourceHash);
             manifest.put("segments", segments);
             demoNoteService.markBlogAudioReady(
@@ -214,31 +197,6 @@ public class NoteBlogAudioPrefetchService {
             } catch (Exception inner) {
                 log.warn("[note/blog-audio] failed to persist FAILED status demoId={}", demoId);
             }
-        }
-    }
-
-    /** 上传单段 WAV；OSS 未启用或失败时返回 null，由调用方退回本地签名 URL。 */
-    private String uploadToOss(long demoId, String sourceHash,
-                               NoteBlogTtsService.CachedSegment segment) {
-        return uploadFileToOss(demoId, sourceHash, segment.fileName());
-    }
-
-    private String uploadFileToOss(long demoId, String sourceHash, String fileName) {
-        if (!oss.isEnabled() || fileName == null || fileName.isBlank()) {
-            return null;
-        }
-        try {
-            byte[] bytes = tts.readCached(demoId, fileName);
-            String ossKey = OSS_PREFIX + "/" + demoId + "/" + sourceHash.substring(0, 16)
-                    + "/" + fileName;
-            if (!oss.putBytesAtKey(ossKey, bytes)) {
-                return null;
-            }
-            return oss.getOssUrl(ossKey);
-        } catch (Exception e) {
-            log.warn("[note/blog-audio] OSS upload failed demoId={} file={}: {}",
-                    demoId, fileName, e.getMessage());
-            return null;
         }
     }
 

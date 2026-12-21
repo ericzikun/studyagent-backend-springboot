@@ -365,6 +365,17 @@ class VerlaConversationDashboardStatusServiceTest {
     }
 
     private static class FakeEventInboxRepository implements VerlaEventInboxRepository {
+        @Override
+        public long assignDelivery(Long cid, List<VerlaEventInbox> rows) { throw new UnsupportedOperationException(); }
+
+        @Override
+        public Long latestDelivery(Long cid) { throw new UnsupportedOperationException(); }
+
+        @Override
+        public List<VerlaEventInbox> findRecentDeliveries(Long cid, int limit) {
+            throw new UnsupportedOperationException();
+        }
+
         final Map<Long, List<VerlaEventInbox>> byConversation = new HashMap<>();
 
         void add(Long conversationId, VerlaEventInbox event) {

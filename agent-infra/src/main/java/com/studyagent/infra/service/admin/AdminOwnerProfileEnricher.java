@@ -60,7 +60,7 @@ public class AdminOwnerProfileEnricher {
             UserProfileEntity profile = profiles.get(clerkUserId);
             UserSubscriptionEntity subscription = subscriptions.get(clerkUserId);
             boolean isAdmin = profile != null && Boolean.TRUE.equals(profile.getIsAdmin());
-            boolean isQuotaVip = quotaVipAccessService.isQuotaVip(clerkUserId);
+            boolean isQuotaVip = quotaVipAccessService.isQuotaVipForDisplay(clerkUserId);
             String tier = subscription == null || blank(subscription.getTier())
                     ? "free"
                     : subscription.getTier().trim().toLowerCase(Locale.ROOT);

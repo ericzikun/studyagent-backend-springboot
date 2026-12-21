@@ -1,5 +1,10 @@
 package com.studyagent.service.application.demo.note;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import com.studyagent.service.domain.file.OssStorageService;
 import com.studyagent.service.application.verla.tts.VideoTutorTtsService;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
@@ -21,6 +26,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -31,7 +37,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
@@ -78,6 +83,10 @@ public class NoteBlogTtsService {
         this.analytics = analytics;
     }
     private final String secret;
+    private final OssStorageService oss;
+    private final ObjectMapper json;
+    private final Cache<String, Boolean> published = Caffeine.newBuilder()
+            .maximumSize(4096).expireAfterWrite(10, TimeUnit.MINUTES).build();
     /**
      * 所有预生成/按需请求共享的合成池：以前每次 cache() 新建 4 线程，
      * 两个预生成任务叠加就是 8 路 CosyVoice 并发，且多副本还会翻倍。
@@ -100,15 +109,15 @@ public class NoteBlogTtsService {
     private final Counter cacheRejected;
 
     public NoteBlogTtsService(VideoTutorTtsService tts, NoteBlogAudioProperties props,
-                              MeterRegistry meterRegistry) {
+                              MeterRegistry meterRegistry, OssStorageService oss, ObjectMapper json) {
         this.tts = tts;
         this.props = props;
         this.meterRegistry = meterRegistry;
-        this.secret = props.getSecret() == null || props.getSecret().isBlank()
-                ? UUID.randomUUID().toString().replace("-", "")
-                : props.getSecret().trim();
-        if (props.isEnabled() && (props.getSecret() == null || props.getSecret().isBlank())) {
-            log.warn("[note/blog-tts] secret is empty; using an ephemeral one (URLs invalid after restart)");
+        this.oss = oss;
+        this.json = json;
+        this.secret = props.getSecret() == null ? "" : props.getSecret().trim();
+        if (props.isEnabled() && secret.isEmpty()) {
+            log.warn("[note/blog-tts] set verla.note.blog-audio.secret to enable signed audio");
         }
         int configuredConcurrency = Math.max(1, props.getSynthConcurrency());
         int ttsConcurrency = tts.maxConcurrency();
@@ -198,7 +207,7 @@ public class NoteBlogTtsService {
     }
 
     public boolean isReady() {
-        return props.isEnabled() && tts.isReady();
+        return props.isEnabled() && !secret.isEmpty() && oss.isEnabled() && tts.isReady();
     }
 
     /** 该会话是否有合成流程在跑；本地清理必须避开正在读写的目录。 */
@@ -220,7 +229,7 @@ public class NoteBlogTtsService {
                           String fullUrl) {
     }
 
-    /** 本地缓存完成后的分段（fileName 用于 OSS 上传与本地签名 URL）。 */
+    /** 已上传的分段，fileName 为稳定的内容摘要文件名。 */
     public record CachedSegment(int index, int paragraphIndex, String text, String fileName,
                                 long durationMs, String speaker) {
     }
@@ -254,7 +263,7 @@ public class NoteBlogTtsService {
 
     /**
      * 合成并落本地缓存（幂等：已存在的 sha 文件直接读时长）。
-     * <p>预生成任务在后台线程调用它，再把 WAV 上传 OSS。
+     * <p>按需合成与预生成均在整轨、分段上传完成后才返回。
      */
     public CachedPayload cache(long conversationId, String blogMd) {
         return cache(conversationId, blogMd, null);
@@ -409,7 +418,7 @@ public class NoteBlogTtsService {
         List<CachedSegment> segments = new ArrayList<>();
         for (int i = 0; i < chunkTexts.size(); i += 1) {
             segments.add(new CachedSegment(
-                    i, chunkParagraphs.get(i), chunkTexts.get(i), fileNames.get(i), durations[i],
+                    i, chunkParagraphs.get(i), chunkTexts.get(i), publish(conversationId, dir.resolve(fileNames.get(i))), durations[i],
                     chunkSpeakers.get(i)));
         }
         if (segments.isEmpty()) {
@@ -425,7 +434,7 @@ public class NoteBlogTtsService {
         String voiceLabel = String.join("+", usedVoices);
         log.info("[note/blog-tts] voices convId={} voices={} speakers={}",
                 conversationId, voiceLabel, speakerVoices.keySet());
-        return new CachedPayload(segments, full.durationMs(), voiceLabel, full.fileName());
+        return new CachedPayload(segments, full.durationMs(), voiceLabel, publish(conversationId, dir.resolve(full.fileName())));
     }
 
     /**
@@ -671,24 +680,112 @@ public class NoteBlogTtsService {
         pcm[offset + 1] = (byte) ((scaled >> 8) & 0xff);
     }
 
-    /** 读取已缓存的 WAV 字节（预生成任务上传 OSS 用）。 */
-    public byte[] readCached(long conversationId, String fileName) throws IOException {
-        Path file = resolveAudio(conversationId, fileName);
-        if (file == null) {
-            throw new IOException("cached audio missing: " + fileName);
-        }
-        return Files.readAllBytes(file);
+    private static String audioKey(long id, String fileName) {
+        return "verla/v2/note-blog-audio/" + id + "/" + fileName;
     }
 
-    public Path resolveAudio(long conversationId, String fileName) {
-        if (!FILE_NAME.matcher(fileName == null ? "" : fileName).matches()) {
+    // 相同文本的两次合成可能产生不同字节，按实际内容命名，避免跨实例覆盖。
+    private String publish(long id, Path source) {
+        try {
+            // 同一段落可能在不同文稿中并发合成。固定本次上传的文件，避免计算摘要后源路径被替换。
+            Path snapshot = Files.createTempFile(source.getParent(), "publish-", ".tmp");
+            try {
+                Files.copy(source, snapshot, StandardCopyOption.REPLACE_EXISTING);
+                return publishSnapshot(id, snapshot);
+            } finally {
+                Files.deleteIfExists(snapshot);
+            }
+        } catch (IOException e) {
+            log.warn("[note/blog-audio] publish failed conversationId={}", id, e);
+            throw new TtsUnavailable("播客音频上传失败，请稍后重试");
+        }
+    }
+
+    private String publishSnapshot(long id, Path snapshot) throws IOException {
+        String name = contentName(snapshot);
+        String key = audioKey(id, name);
+        if (published.getIfPresent(key) == null) {
+            if (!oss.putFileAtKey(key, snapshot)) {
+                throw new IOException("OSS upload failed");
+            }
+            published.put(key, true);
+        }
+        return name;
+    }
+
+    private static String contentName(Path source) throws IOException {
+        try (DigestInputStream in = new DigestInputStream(Files.newInputStream(source),
+                MessageDigest.getInstance("SHA-256"))) {
+            in.transferTo(java.io.OutputStream.nullOutputStream());
+            return HexFormat.of().formatHex(in.getMessageDigest().digest()) + ".wav";
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    public Path resolveAudio(long conversationId, String fileName) throws IOException {
+        if (fileName == null || !FILE_NAME.matcher(fileName).matches()) {
             return null;
         }
-        Path file = storageDir().resolve(String.valueOf(conversationId)).resolve(fileName);
-        return Files.isRegularFile(file) ? file : null;
+        Path dir = storageDir().resolve(String.valueOf(conversationId));
+        Path file = dir.resolve(fileName);
+        if (isValidWavFile(file)) {
+            return file;
+        }
+        Files.createDirectories(dir);
+        Path tmp = Files.createTempFile(dir, "download-", ".tmp");
+        try {
+            String key = audioKey(conversationId, fileName);
+            boolean current = oss.downloadToFile(key, tmp);
+            // 旧清单的文件名是合成输入摘要，迁移时按原名放在独立的 legacy 目录。
+            if (!current && !oss.downloadToFile(audioKey(conversationId, "legacy/" + fileName), tmp)) {
+                return null;
+            }
+            if (!isValidWavFile(tmp) || (current && !fileName.equals(contentName(tmp)))) {
+                throw new IOException("Invalid audio object");
+            }
+            moveAtomic(tmp, file);
+            return file;
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
+    }
+
+    /** 数据库只保存文件名；返回会话时重新签名。旧清单的 OSS URL 保持原样。 */
+    public String playbackManifest(long id, String stored) {
+        if (stored == null || stored.isBlank()) {
+            return stored;
+        }
+        try {
+            ObjectNode manifest = (ObjectNode) json.readTree(stored);
+            signEntry(id, manifest, "fullFileName", "fullUrl");
+            for (var segment : manifest.path("segments")) {
+                signEntry(id, (ObjectNode) segment, "fileName", "url");
+            }
+            return json.writeValueAsString(manifest);
+        } catch (IOException | RuntimeException e) {
+            log.warn("[note/blog-audio] invalid manifest conversationId={}", id, e);
+            return null;
+        }
+    }
+
+    private void signEntry(long id, ObjectNode entry, String field, String urlField) {
+        String name = entry.path(field).asText("");
+        String oldUrl = entry.path(urlField).asText("");
+        String prefix = "/v1/demo/note/blog-audio/" + id + "/";
+        if (name.isEmpty() && oldUrl.startsWith(prefix)) {
+            name = oldUrl.substring(prefix.length()).split("[?]", 2)[0];
+        }
+        if (FILE_NAME.matcher(name).matches()) {
+            entry.remove(field);
+            entry.put(urlField, signedUrl(id, name));
+        }
     }
 
     public String signedUrl(long conversationId, String fileName) {
+        if (secret.isEmpty()) {
+            throw new TtsUnavailable("播客音频签名密钥未配置");
+        }
         long exp = Instant.now().getEpochSecond() + Math.max(60, props.getSignTtlSeconds());
         String signature = sign(conversationId + "/" + fileName + "/" + exp);
         return "/v1/demo/note/blog-audio/" + conversationId + "/" + fileName
@@ -696,7 +793,7 @@ public class NoteBlogTtsService {
     }
 
     public boolean verify(long conversationId, String fileName, Long exp, String sig) {
-        if (exp == null || sig == null || fileName == null) {
+        if (secret.isEmpty() || exp == null || sig == null || fileName == null) {
             return false;
         }
         if (Instant.now().getEpochSecond() > exp) {

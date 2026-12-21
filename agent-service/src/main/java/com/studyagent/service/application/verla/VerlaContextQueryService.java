@@ -258,7 +258,7 @@ public class VerlaContextQueryService {
                 throw new BusinessException(ApiCode.TASK_NOT_FOUND, "conversation=" + conversationId);
             }
             convForResponse = convHead;
-            LoadedMessagesPage pageLoad = loadConversationMessagesPage(conversationId, convVersion, beforeMessageId, msgLimit);
+            LoadedMessagesPage pageLoad = loadConversationMessagesPage(conversationId, convHead.getVersion(), beforeMessageId, msgLimit);
             messages = pageLoad.messages();
             hitLayer = recordHitLayer(pageLoad.layer());
         }
@@ -341,46 +341,73 @@ public class VerlaContextQueryService {
     // ====================================================================
     // session 层
     // ====================================================================
-    private VerlaSession loadSession(Long sessionId) {
-        VerlaSession cached = sessCache.getIfPresent(sessionId);
-        if (cached != null) {
-            return cached;
+    private <T> T loadMeta(Long id, Cache<Long, T> local, ConcurrentMap<Long, CompletableFuture<T>> flights,
+                           String key, String negative,
+                           java.util.function.Function<VerlaRedisContextCache, Optional<T>> read,
+                           Supplier<T> database, java.util.function.Function<T, Object> wrap, boolean refresh) {
+        if (!refresh) {
+            T cached = local.getIfPresent(id);
+            if (cached != null) return cached;
         }
-        if (cacheProperties.isRedisEnabled() && isNegativeCached(redisKeyFactory().sessNegativeKey(sessionId))) {
-            return null;
-        }
-        if (cacheProperties.isRedisEnabled()) {
-            String redisKey = redisKeyFactory().sessMetaKey(sessionId);
-            Optional<VerlaSession> redisHit = safeRedisRead("getSessionMeta", redisKey, () ->
-                    redisContextCache.flatMap(cache ->
-                            cache.getSessionMeta(redisKey)
-                                    .map(envelope -> envelope.getData().session())));
-            if (redisHit.isPresent()) {
-                sessCache.put(sessionId, redisHit.get());
-                return redisHit.get();
+        // Invalidation removes the pending future. Only its current owner may repopulate L1.
+        CompletableFuture<T> mine = new CompletableFuture<>();
+        CompletableFuture<T> previous = refresh ? flights.put(id, mine) : flights.putIfAbsent(id, mine);
+        if (!refresh && previous != null) return previous.join();
+        try {
+            T result = null;
+            boolean populate = !cacheProperties.isRedisEnabled();
+            if (!refresh && cacheProperties.isRedisEnabled()) {
+                if (isNegativeCached(negative)) {
+                    mine.complete(null);
+                    return null;
+                }
+                result = safeRedisRead("getMeta", key, () -> redisContextCache.flatMap(read)).orElse(null);
+                populate = result != null;
             }
-        }
-        return singleFlight(sessInFlight, sessionId, () -> {
-            VerlaSession s = sessionRepository.findById(sessionId);
-            String negativeKey = redisKeyFactory().sessNegativeKey(sessionId);
-            if (s == null) {
-                writeNegativeCache(negativeKey);
-                return null;
+            if (result == null) {
+                String token = UUID.randomUUID().toString();
+                boolean owner = safeRedisRead("beginMeta", key, () ->
+                        redisContextCache.map(cache -> cache.beginMeta(key, negative, token, refresh))).orElse(false);
+                result = database.get();
+                if (owner) {
+                    Object value = result == null ? null : wrap.apply(result);
+                    populate = safeRedisRead("finishMeta", key, () ->
+                            redisContextCache.map(cache -> cache.finishMeta(key, negative, token, id, value))).orElse(false);
+                    if (!populate && !refresh) {
+                        // A newer commit may have superseded this read while MySQL was busy.
+                        result = safeRedisRead("getMeta", key, () -> redisContextCache.flatMap(read)).orElse(result);
+                    }
+                }
             }
-            clearNegativeCache(negativeKey);
-            sessCache.put(sessionId, s);
-            String redisKey = redisKeyFactory().sessMetaKey(sessionId);
-            safeRedisWrite("putSessionMeta", redisKey, () ->
-                    redisContextCache.ifPresent(cache ->
-                            cache.putSessionMeta(redisKey, sessionId, new SessionMetaCacheValue(s))));
-            return s;
-        });
+            if (result != null && populate) {
+                T value = result;
+                flights.computeIfPresent(id, (ignored, active) -> {
+                    if (active == mine) local.put(id, value);
+                    return active;
+                });
+            }
+            mine.complete(result);
+            return result;
+        } catch (RuntimeException e) {
+            mine.completeExceptionally(e);
+            throw e;
+        } finally {
+            flights.remove(id, mine);
+        }
     }
 
-    /** 写 session 后由调用方触发，立即让本地缓存失效。 */
-    public void invalidateSession(Long sessionId) {
-        if (sessionId != null) {
-            sessCache.invalidate(sessionId);
+    private VerlaSession loadSession(Long sessionId) {
+        return loadMeta(sessionId, sessCache, sessInFlight,
+                redisKeyFactory().sessMetaKey(sessionId), redisKeyFactory().sessNegativeKey(sessionId),
+                cache -> cache.getSessionMeta(redisKeyFactory().sessMetaKey(sessionId))
+                        .map(envelope -> envelope.getData().session()),
+                () -> sessionRepository.findById(sessionId), SessionMetaCacheValue::new, false);
+    }
+
+    public void invalidateSession(Long id) {
+        if (id != null) {
+            sessInFlight.remove(id);
+            sessCache.invalidate(id);
         }
     }
 
@@ -393,46 +420,18 @@ public class VerlaContextQueryService {
     // turn 层
     // ====================================================================
     private VerlaTurn loadTurn(Long turnId, Long turnVersion) {
-        VerlaTurn cached = turnCache.getIfPresent(turnId);
-        if (cached != null) {
-            return cached;
-        }
-        if (cacheProperties.isRedisEnabled() && isNegativeCached(redisKeyFactory().turnNegativeKey(turnId))) {
-            return null;
-        }
-        if (cacheProperties.isRedisEnabled()) {
-            String redisKey = redisKeyFactory().turnMetaKey(turnId);
-            Optional<VerlaTurn> redisHit = safeRedisRead("getTurnMeta", redisKey, () ->
-                    redisContextCache.flatMap(cache ->
-                            cache.getTurnMeta(redisKey)
-                                    .map(envelope -> envelope.getData().turn())));
-            if (redisHit.isPresent()) {
-                turnCache.put(turnId, redisHit.get());
-                return redisHit.get();
-            }
-        }
-        return singleFlight(turnInFlight, turnId, () -> {
-            VerlaTurn t = turnRepository.findById(turnId);
-            String negativeKey = redisKeyFactory().turnNegativeKey(turnId);
-            if (t == null) {
-                writeNegativeCache(negativeKey);
-                return null;
-            }
-            clearNegativeCache(negativeKey);
-            turnCache.put(turnId, t);
-            String redisKey = redisKeyFactory().turnMetaKey(turnId);
-            safeRedisWrite("putTurnMeta", redisKey, () ->
-                    redisContextCache.ifPresent(cache ->
-                            cache.putTurnMeta(redisKey, turnId, new TurnMetaCacheValue(t))));
-            return t;
-        });
+        return loadMeta(turnId, turnCache, turnInFlight,
+                redisKeyFactory().turnMetaKey(turnId), redisKeyFactory().turnNegativeKey(turnId),
+                cache -> cache.getTurnMeta(redisKeyFactory().turnMetaKey(turnId))
+                        .map(envelope -> envelope.getData().turn()),
+                () -> turnRepository.findById(turnId), TurnMetaCacheValue::new, false);
     }
 
-    public void invalidateTurn(Long turnId) {
-        if (turnId == null) {
-            return;
+    public void invalidateTurn(Long id) {
+        if (id != null) {
+            turnInFlight.remove(id);
+            turnCache.invalidate(id);
         }
-        turnCache.invalidate(turnId);
     }
 
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
@@ -447,55 +446,40 @@ public class VerlaContextQueryService {
         if (cacheProperties.isRedisEnabled() && isNegativeCached(redisKeyFactory().convNegativeKey(convId))) {
             return null;
         }
-        if (convVersion != null) {
-            String key = convSummaryLocalKey(convId, convVersion, messageLimit);
-            ConvSummary cached = convCache.getIfPresent(key);
-            if (cached != null) {
-                return new LoadedConvSummary(cached, "l1");
-            }
-
-            Optional<LoadedConvSummary> redisHit = loadConvSummaryFromRedis(convId, convVersion, messageLimit, key);
-            if (redisHit.isPresent()) {
-                return redisHit.get();
-            }
-
-            return singleFlight(convInFlight, key, () ->
-                    loadConvSummaryWithRedisLock(convId, convVersion, messageLimit, key));
-        }
-
+        Long version = convVersion;
         if (cacheProperties.isRedisEnabled()) {
-            String latestVersionKey = redisKeyFactory().convLatestVersionKey(convId);
-            Optional<Long> latestVersion = safeRedisRead("getConversationLatestVersion", latestVersionKey, () ->
-                    redisContextCache.flatMap(cache ->
-                            cache.getConversationLatestVersion(latestVersionKey)));
-            if (latestVersion.isPresent()) {
-                String key = convSummaryLocalKey(convId, latestVersion.get(), messageLimit);
-                ConvSummary cached = convCache.getIfPresent(key);
-                if (cached != null) {
-                    return new LoadedConvSummary(cached, "l1");
-                }
-                Optional<LoadedConvSummary> redisHit = loadConvSummaryFromRedis(convId, latestVersion.get(), messageLimit, key);
-                if (redisHit.isPresent()) {
-                    return redisHit.get();
-                }
+            String latestKey = redisKeyFactory().convLatestVersionKey(convId);
+            version = safeRedisRead("getConversationLatestVersion", latestKey,
+                    () -> redisContextCache.flatMap(cache -> cache.getConversationLatestVersion(latestKey))).orElse(null);
+        }
+        if (version == null) {
+            // A caller's hint can outlive the Redis version key. Verify it before using any summary.
+            VerlaConversation peek = loadConversationEntity(convId);
+            if (peek == null) return null;
+            version = peek.getVersion() == null ? 0L : peek.getVersion();
+            if (cacheProperties.isRedisEnabled()) {
+                String latestKey = redisKeyFactory().convLatestVersionKey(convId);
+                Long current = version;
+                safeRedisWrite("putConversationLatestVersion", latestKey, () ->
+                        redisContextCache.ifPresent(cache -> cache.putConversationLatestVersion(convId, current)));
             }
         }
-
-        VerlaConversation peek = loadConversationEntity(convId);
-        if (peek == null) {
-            return null;
-        }
-        Long realVer = peek.getVersion() == null ? 0L : peek.getVersion();
-        long usedVer = (convVersion == null) ? realVer : convVersion;
-
-        String key = convSummaryLocalKey(convId, usedVer, messageLimit);
+        Long currentVersion = version;
+        String key = convSummaryLocalKey(convId, currentVersion, messageLimit);
         ConvSummary cached = convCache.getIfPresent(key);
-        if (cached != null && Objects.equals(cached.conversation.getVersion(), realVer)) {
-            return new LoadedConvSummary(cached, "l1");
-        }
+        if (cached != null) return new LoadedConvSummary(cached, "l1");
+        Optional<LoadedConvSummary> redisHit = loadConvSummaryFromRedis(convId, currentVersion, messageLimit, key);
+        return redisHit.orElseGet(() -> singleFlight(convInFlight, key, () ->
+                loadConvSummaryWithRedisLock(convId, currentVersion, messageLimit, key)));
+    }
 
-        return singleFlight(convInFlight, key, () ->
-                loadConvSummaryWithRedisLock(convId, usedVer, messageLimit, key));
+    public void clearLocalContext() {
+        sessInFlight.clear();
+        turnInFlight.clear();
+        convInFlight.clear();
+        sessCache.invalidateAll();
+        turnCache.invalidateAll();
+        convCache.invalidateAll();
     }
 
     public void invalidateConv(Long convId) {
@@ -532,50 +516,22 @@ public class VerlaContextQueryService {
         }
     }
 
-    void refreshSessionCache(Long sessionId) {
-        if (sessionId == null) {
-            return;
-        }
-        VerlaSession session = sessionRepository.findById(sessionId);
-        if (session == null) {
-            invalidateSession(sessionId);
-            String redisKey = redisKeyFactory().sessMetaKey(sessionId);
-            safeRedisWrite("deleteSessionMeta", redisKey, () ->
-                    redisContextCache.ifPresent(cache -> cache.delete(redisKey)));
-            writeNegativeCache(redisKeyFactory().sessNegativeKey(sessionId));
-            publishInvalidation("session", sessionId);
-            return;
-        }
-        clearNegativeCache(redisKeyFactory().sessNegativeKey(sessionId));
-        sessCache.put(sessionId, session);
-        String redisKey = redisKeyFactory().sessMetaKey(sessionId);
-        safeRedisWrite("putSessionMeta", redisKey, () ->
-                redisContextCache.ifPresent(cache ->
-                        cache.putSessionMeta(redisKey, sessionId, new SessionMetaCacheValue(session))));
-        publishInvalidation("session", sessionId);
+    void refreshSessionCache(Long id) {
+        if (id == null) return;
+        invalidateSession(id);
+        loadMeta(id, sessCache, sessInFlight, redisKeyFactory().sessMetaKey(id),
+                redisKeyFactory().sessNegativeKey(id), cache -> Optional.empty(),
+                () -> sessionRepository.findById(id), SessionMetaCacheValue::new, true);
+        publishInvalidation("session", id);
     }
 
-    void refreshTurnCache(Long turnId) {
-        if (turnId == null) {
-            return;
-        }
-        VerlaTurn turn = turnRepository.findById(turnId);
-        if (turn == null) {
-            invalidateTurn(turnId);
-            String redisKey = redisKeyFactory().turnMetaKey(turnId);
-            safeRedisWrite("deleteTurnMeta", redisKey, () ->
-                    redisContextCache.ifPresent(cache -> cache.delete(redisKey)));
-            writeNegativeCache(redisKeyFactory().turnNegativeKey(turnId));
-            publishInvalidation("turn", turnId);
-            return;
-        }
-        clearNegativeCache(redisKeyFactory().turnNegativeKey(turnId));
-        turnCache.put(turnId, turn);
-        String redisKey = redisKeyFactory().turnMetaKey(turnId);
-        safeRedisWrite("putTurnMeta", redisKey, () ->
-                redisContextCache.ifPresent(cache ->
-                        cache.putTurnMeta(redisKey, turnId, new TurnMetaCacheValue(turn))));
-        publishInvalidation("turn", turnId);
+    void refreshTurnCache(Long id) {
+        if (id == null) return;
+        invalidateTurn(id);
+        loadMeta(id, turnCache, turnInFlight, redisKeyFactory().turnMetaKey(id),
+                redisKeyFactory().turnNegativeKey(id), cache -> Optional.empty(),
+                () -> turnRepository.findById(id), TurnMetaCacheValue::new, true);
+        publishInvalidation("turn", id);
     }
 
     void refreshConversationCache(Long convId) {
@@ -588,17 +544,17 @@ public class VerlaContextQueryService {
         }
         VerlaConversation conversation = conversationRepository.findById(convId);
         String latestVersionKey = redisKeyFactory().convLatestVersionKey(convId);
-        if (conversation == null || conversation.getVersion() == null) {
+        if (conversation == null || "deleted".equalsIgnoreCase(conversation.getStatus()) || conversation.getVersion() == null) {
             safeRedisWrite("deleteConversationLatestVersion", latestVersionKey, () ->
                     redisContextCache.ifPresent(cache -> cache.delete(latestVersionKey)));
-            writeNegativeCache(redisKeyFactory().convNegativeKey(convId));
+            writeNegativeCache(convId);
             publishInvalidation("conversation", convId);
             return;
         }
         clearNegativeCache(redisKeyFactory().convNegativeKey(convId));
         safeRedisWrite("putConversationLatestVersion", latestVersionKey, () ->
                 redisContextCache.ifPresent(cache ->
-                        cache.putConversationLatestVersion(latestVersionKey, conversation.getVersion())));
+                        cache.putConversationLatestVersion(convId, conversation.getVersion())));
         publishInvalidation("conversation", convId);
     }
 
@@ -654,36 +610,24 @@ public class VerlaContextQueryService {
                                                            Long convVersion,
                                                            int messageLimit,
                                                            String localKey) {
-        String redisKey = redisKeyFactory().convSummaryKey(convId, convVersion, messageLimit);
+        if (!cacheProperties.isRedisEnabled() || redisContextCache.isEmpty() || isRedisCircuitOpen()) {
+            return loadConvSummaryFromDb(convId, messageLimit);
+        }
         String lockKey = redisKeyFactory().convSummaryLockKey(convId, convVersion, messageLimit);
-
-        if (isRedisCircuitOpen()) {
-            return loadConvSummaryFromDb(convId, convVersion, messageLimit, localKey);
+        String token = UUID.randomUUID().toString();
+        if (!safeRedisTryLock(lockKey, token)) {
+            lockContention.increment();
+            return retryConversationSummaryAfterLockLoss(convId, convVersion, messageLimit, localKey)
+                    .orElseGet(() -> loadConvSummaryFromDb(convId, messageLimit));
         }
-
-        if (cacheProperties.isRedisEnabled()) {
-            Optional<VerlaRedisContextCache> cacheOpt = redisContextCache;
-            if (cacheOpt.isPresent()) {
-                String token = UUID.randomUUID().toString();
-                boolean locked = safeRedisTryLock(lockKey, token);
-                if (!locked) {
-                    lockContention.increment();
-                    Optional<LoadedConvSummary> retryHit = retryConversationSummaryAfterLockLoss(
-                            convId, convVersion, messageLimit, localKey);
-                    if (retryHit.isPresent()) {
-                        return retryHit.get();
-                    }
-                    return loadConvSummaryFromDb(convId, convVersion, messageLimit, localKey);
-                }
-            }
+        try {
+            return loadConvSummaryFromDb(convId, messageLimit);
+        } finally {
+            safeRedisWrite("unlock", lockKey, () -> redisContextCache.ifPresent(cache -> cache.unlock(lockKey, token)));
         }
-        return loadConvSummaryFromDb(convId, convVersion, messageLimit, localKey);
     }
 
-    private LoadedConvSummary loadConvSummaryFromDb(Long convId,
-                                                    Long convVersion,
-                                                    int messageLimit,
-                                                    String localKey) {
+    private LoadedConvSummary loadConvSummaryFromDb(Long convId, int messageLimit) {
         VerlaConversation conv = loadConversationEntity(convId);
         if (conv == null) {
             return null;
@@ -691,12 +635,12 @@ public class VerlaContextQueryService {
         List<VerlaMessage> recent = messageRepository.findByCursor(convId, null, messageLimit);
         ConvSummary summary = new ConvSummary(conv, recent);
         Long latestVersion = conv.getVersion() == null ? 0L : conv.getVersion();
-        convCache.put(localKey == null ? convSummaryLocalKey(convId, latestVersion, messageLimit) : localKey, summary);
+        convCache.put(convSummaryLocalKey(convId, latestVersion, messageLimit), summary);
         if (cacheProperties.isRedisEnabled()) {
             String latestVersionKey = redisKeyFactory().convLatestVersionKey(convId);
             safeRedisWrite("putConversationLatestVersion", latestVersionKey, () ->
                     redisContextCache.ifPresent(cache ->
-                            cache.putConversationLatestVersion(latestVersionKey, latestVersion)));
+                            cache.putConversationLatestVersion(convId, latestVersion)));
             String summaryKey = redisKeyFactory().convSummaryKey(convId, latestVersion, messageLimit);
             safeRedisWrite("putConversationSummary", summaryKey, () ->
                     redisContextCache.ifPresent(cache -> cache.putConversationSummary(
@@ -714,11 +658,10 @@ public class VerlaContextQueryService {
             return null;
         }
         VerlaConversation conversation = conversationRepository.findById(convId);
-        if (conversation == null) {
-            writeNegativeCache(negativeKey);
+        if (conversation == null || "deleted".equalsIgnoreCase(conversation.getStatus())) {
+            writeNegativeCache(convId);
             return null;
         }
-        clearNegativeCache(negativeKey);
         return conversation;
     }
 
@@ -866,10 +809,11 @@ public class VerlaContextQueryService {
                 redisContextCache.flatMap(cache -> cache.getRaw(key))).isPresent();
     }
 
-    private void writeNegativeCache(String key) {
+    private void writeNegativeCache(Long id) {
+        String key = redisKeyFactory().convNegativeKey(id);
         safeRedisWrite("putNegativeCache", key, () ->
                 redisContextCache.ifPresent(cache ->
-                        cache.putRaw(key, "1", cacheProperties.getNegativeTtl())));
+                        cache.putConversationMissing(redisKeyFactory().convLatestVersionKey(id), key)));
     }
 
     private void clearNegativeCache(String key) {

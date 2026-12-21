@@ -11,7 +11,7 @@ import java.time.Duration;
  * Quota VIP access: unlimited product experience (no quota consume + unlimited entitlements),
  * without admin console access.
  * <p>
- * Short local cache so SQL updates take effect within ~30s without restart.
+ * Only owner profile display uses the short local cache.
  */
 @Slf4j
 @Service
@@ -35,6 +35,11 @@ public class QuotaVipAccessService {
      * @return true if clerk user is an active Quota VIP
      */
     public boolean isQuotaVip(String clerkUserId) {
+        return clerkUserId != null && !clerkUserId.isBlank()
+                && quotaVipRepository.existsActiveVip(clerkUserId.trim());
+    }
+
+    public boolean isQuotaVipForDisplay(String clerkUserId) {
         if (clerkUserId == null || clerkUserId.isBlank()) {
             return false;
         }

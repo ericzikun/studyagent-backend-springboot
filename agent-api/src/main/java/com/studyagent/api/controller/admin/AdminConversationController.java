@@ -249,7 +249,7 @@ public class AdminConversationController {
             throw new BusinessException(ApiCode.TASK_NOT_FOUND.getCode(),
                     "note conversation not found");
         }
-        return Result.success(NoteConversationVO.from(
+        return Result.success(NoteConversationVO.from(blogTtsService,
                 conv, demoNoteService.listMessages(conv.getId()), demoNoteService.parsePendingProposal(conv)));
     }
 

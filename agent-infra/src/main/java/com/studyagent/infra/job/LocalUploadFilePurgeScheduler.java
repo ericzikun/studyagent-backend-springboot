@@ -60,7 +60,7 @@ public class LocalUploadFilePurgeScheduler {
             for (FileEntity e : batch) {
                 cursor = e.getId();
                 String sp = e.getStoragePath();
-                if (sp == null || sp.isBlank()) {
+                if (sp == null || sp.isBlank() || sp.startsWith("oss://")) {
                     continue;
                 }
                 try {

@@ -147,6 +147,7 @@ class VerlaRedisCachePubSubLiveTest {
                 keyFactory.turnMetaKey(201L),
                 201L,
                 new TurnMetaCacheValue(turn));
+        redisContextCache.putConversationLatestVersion(101L, 7L);
         redisContextCache.putConversationSummary(
                 keyFactory.convSummaryKey(101L, 7L, 20),
                 7L,

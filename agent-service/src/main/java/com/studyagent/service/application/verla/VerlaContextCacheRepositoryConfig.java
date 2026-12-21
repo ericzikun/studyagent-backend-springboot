@@ -247,7 +247,11 @@ public class VerlaContextCacheRepositoryConfig {
 
             @Override
             public int updateTitle(Long id, String title) {
-                return delegate.updateTitle(id, title);
+                int updated = delegate.updateTitle(id, title);
+                if (updated > 0) {
+                    publisher.publishEvent(new VerlaConversationCacheSyncEvent(id));
+                }
+                return updated;
             }
 
             @Override

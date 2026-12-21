@@ -8,6 +8,8 @@ import com.studyagent.service.domain.verla.repo.VerlaEventInboxRepository;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.Collections;
@@ -43,6 +45,31 @@ public class VerlaEventInboxRepositoryImpl
     @Override
     public VerlaEventInbox findReady(Long sessionId, Long expectedSeq) {
         return toDomain(this.baseMapper.selectReady(sessionId, expectedSeq));
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public long assignDelivery(Long conversationId, List<VerlaEventInbox> rows) {
+        baseMapper.reserve(conversationId, rows.size());
+        long first = baseMapper.reservedThrough(conversationId) - rows.size() + 1;
+        long next = first;
+        for (VerlaEventInbox row : rows) {
+            if (baseMapper.assign(conversationId, row.getId(), next++, row.getDeliveryProgress()) != 1) {
+                throw new IllegalStateException("Invalid SSE delivery row " + row.getId());
+            }
+        }
+        return first;
+    }
+
+    @Override
+    public List<VerlaEventInbox> findRecentDeliveries(Long conversationId, int limit) {
+        return baseMapper.recentDeliveries(conversationId, Math.max(1, Math.min(limit, 500)))
+                .stream().map(this::toDomain).toList();
+    }
+
+    @Override
+    public Long latestDelivery(Long conversationId) {
+        return baseMapper.latestDelivery(conversationId);
     }
 
     @Override
@@ -121,6 +148,8 @@ public class VerlaEventInboxRepositoryImpl
         }
         return VerlaEventInbox.builder()
                 .id(e.getId())
+                .deliverySeq(e.getDeliverySeq())
+                .deliveryProgress(e.getDeliveryProgress())
                 .messageId(e.getMessageId())
                 .correlationId(e.getCorrelationId())
                 .conversationId(e.getConversationId())

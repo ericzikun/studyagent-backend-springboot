@@ -69,6 +69,17 @@ class AssignmentRuntimeSnapshotServiceTest {
     }
 
     @Test
+    void resumeCursorUsesDeliveryOrderWhenPrimaryKeysAreReversed() {
+        var last = event(100L, 42L, VerlaAgentEventType.ASSIGNMENT_CLARIFY_FORM_READY, "{}");
+        last.setDeliverySeq(103L);
+        var first = event(101L, 42L, VerlaAgentEventType.ASSIGNMENT_INIT_COMPLETED, "{}");
+        first.setDeliverySeq(102L);
+        eventInboxRepository.add(42L, first);
+        eventInboxRepository.add(42L, last);
+        assertEquals(103L, service.getSnapshot(42L).resumeAfterEventId());
+    }
+
+    @Test
     void getSnapshot_returnsSingleFormReadyStateAndChronologicalMessages() {
         messageRepository.messagesByConversation.put(42L, List.of(
                 message(20L, 42L, "assistant", "need details"),
@@ -500,6 +511,7 @@ class AssignmentRuntimeSnapshotServiceTest {
             String payloadJson) {
         return VerlaEventInbox.builder()
                 .id(id)
+                .deliverySeq(id)
                 .conversationId(conversationId)
                 .sessionId(sessionId)
                 .eventType(eventType.name())
@@ -598,6 +610,19 @@ class AssignmentRuntimeSnapshotServiceTest {
     }
 
     private static class FakeEventInboxRepository implements VerlaEventInboxRepository {
+        @Override
+        public long assignDelivery(Long cid, List<VerlaEventInbox> rows) { throw new UnsupportedOperationException(); }
+
+        @Override
+        public Long latestDelivery(Long cid) { throw new UnsupportedOperationException(); }
+
+        @Override
+        public List<VerlaEventInbox> findRecentDeliveries(Long cid, int limit) {
+            return eventsByConversation.getOrDefault(cid, List.of()).stream()
+                    .sorted((a, b) -> Long.compare(b.getDeliverySeq(), a.getDeliverySeq()))
+                    .limit(limit).toList();
+        }
+
         private final Map<Long, List<VerlaEventInbox>> eventsByConversation = new HashMap<>();
 
         void add(Long conversationId, VerlaEventInbox event) {

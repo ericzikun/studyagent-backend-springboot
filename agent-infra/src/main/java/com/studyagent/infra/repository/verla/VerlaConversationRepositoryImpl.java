@@ -18,7 +18,10 @@ public class VerlaConversationRepositoryImpl
     @Override
     public VerlaConversation save(VerlaConversation conversation) {
         VerlaConversationEntity entity = toEntity(conversation);
-        this.saveOrUpdate(entity);
+        if (entity.getId() != null && this.updateById(entity)) {
+            return findById(entity.getId());
+        }
+        this.save(entity);
         conversation.setId(entity.getId());
         return toDomain(entity);
     }

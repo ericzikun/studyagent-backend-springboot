@@ -50,6 +50,7 @@ public class VerlaConversationEntity {
     private LocalDateTime lastActiveAt;
 
     /** Redis 缓存 key 版本号（写时 +1） */
+    @TableField(update = "%s + 1", updateStrategy = com.baomidou.mybatisplus.annotation.FieldStrategy.ALWAYS)
     private Long version;
 
     @TableField(fill = FieldFill.INSERT)

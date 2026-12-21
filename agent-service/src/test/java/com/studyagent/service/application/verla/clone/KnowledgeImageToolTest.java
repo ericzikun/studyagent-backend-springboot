@@ -41,6 +41,23 @@ class KnowledgeImageToolTest {
             return state.updateAndGet(op);
         });
     }
+    @Test void originalOnlyReadsCompletedLessonObjectsEvenAfterOptOut() {
+        String key = "studyagent/video_tutor/knowledge/first.png";
+        var entries = List.of(
+                new KnowledgeImageTool.Entry(new KnowledgeImageTool.Image("first","a","ready",key,1,true), List.of(),""),
+                new KnowledgeImageTool.Entry(new KnowledgeImageTool.Image("other","b","ready",key,2,true), List.of(),""),
+                new KnowledgeImageTool.Entry(new KnowledgeImageTool.Image("wait","c","pending",null,3,true), List.of(),""));
+        state.set(new KnowledgeImageTool.State(false,entries,null));
+        when(store.read(2L)).thenReturn(KnowledgeImageTool.State.empty());
+        when(provider.available()).thenReturn(false);
+        when(provider.original(key)).thenReturn(new byte[]{1,2});
+        assertThat(tool.original(2L,"first")).isEmpty();
+        assertThat(tool.original(1L,"other")).isEmpty();
+        assertThat(tool.original(1L,"wait")).isEmpty();
+        assertThat(tool.original(1L,"first").orElseThrow().mime()).isEqualTo("image/png");
+        verify(provider, times(1)).original(anyString());
+    }
+
     @AfterEach void stop() { tool.destroy(); }
 
     @Test void optOutRechecksAlreadyIssuedListenerAndManualStillWorks() throws Exception {

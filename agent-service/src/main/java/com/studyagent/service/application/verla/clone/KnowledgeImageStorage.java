@@ -4,5 +4,6 @@ package com.studyagent.service.application.verla.clone;
 public interface KnowledgeImageStorage {
     boolean isEnabled();
     void putPrivateImage(String key, byte[] bytes, String mime);
+    byte[] getObjectBytes(String key);
     String signImage(String key);
 }

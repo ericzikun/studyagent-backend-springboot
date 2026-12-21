@@ -19,13 +19,18 @@ public class KnowledgeImageTool implements DisposableBean {
                     + (confusion ? 20 : 0) + (summary ? 25 : 0) - (svgEnough ? 40 : 0);
         }
     }
-    public record Image(String id, String topic, String status, String url, long createdAt, boolean automatic) {}
+    public record Image(String id, String topic, String status, String url, long createdAt, boolean automatic,
+                        KnowledgeDiagram diagram) {
+        public Image(String id, String topic, String status, String url, long createdAt, boolean automatic) {
+            this(id, topic, status, url, createdAt, automatic, null);
+        }
+    }
     record Entry(Image image, List<String> points, String source) {
         boolean pending() { return "pending".equals(image.status()); }
         boolean failed() { return "failed".equals(image.status()); }
-        Entry finish(String url) {
+        Entry finish(String url, KnowledgeDiagram diagram) {
             return new Entry(new Image(image.id(), image.topic(), url == null ? "failed" : "ready",
-                    url, image.createdAt(), image.automatic()), points, source);
+                    url, image.createdAt(), image.automatic(), url == null ? null : diagram), points, source);
         }
     }
     public record State(boolean automatic, List<Entry> items, Proposal suggestion) {
@@ -36,11 +41,12 @@ public class KnowledgeImageTool implements DisposableBean {
         State expire(long now) {
             if (items.stream().noneMatch(i -> i.pending() && now - i.image.createdAt() >= 240_000)) return this;
             return new State(automatic, items.stream().map(i -> i.pending() && now - i.image.createdAt() >= 240_000
-                    ? i.finish(null) : i).toList(), suggestion);
+                    ? i.finish(null, null) : i).toList(), suggestion);
         }
     }
     public record View(boolean available, boolean automatic, List<Image> items, String suggestion, int remaining) {}
 
+    private final VideoTutorCloneAgentService agent;
     private final KnowledgeImageProvider provider;
     private final KnowledgeImageStore store;
     private final Set<String> users;
@@ -52,9 +58,10 @@ public class KnowledgeImageTool implements DisposableBean {
                 return t;
             });
 
-    public KnowledgeImageTool(KnowledgeImageProvider provider, KnowledgeImageStore store,
+    public KnowledgeImageTool(KnowledgeImageProvider provider, KnowledgeImageStore store, VideoTutorCloneAgentService agent,
             @Value("${verla.video-tutor.knowledge.users:default}") String users,
             @Value("${verla.video-tutor.knowledge.auto-limit:2}") int limit) {
+        this.agent = agent;
         this.provider = provider;
         this.store = store;
         if ("default".equals(users)) users = provider.defaultUsers();
@@ -66,17 +73,22 @@ public class KnowledgeImageTool implements DisposableBean {
         return user != null && !user.isBlank() && provider.available() && (users.contains("*") || users.contains(user));
     }
 
-    public record Listener(boolean first, Consumer<Proposal> submitter) {
-        public void accept(Proposal proposal) { submitter.accept(proposal); }
+    public record Listener(boolean first, List<KnowledgeDiagram> diagrams, Consumer<Proposal> submitter) {
+        public Listener(boolean first, Consumer<Proposal> submitter) { this(first, List.of(), submitter); }
+        public boolean canGenerate() { return submitter != null; }
+        public void accept(Proposal proposal) { if (canGenerate()) submitter.accept(proposal); }
     }
 
     public Listener listener(Long cid, String user, String language) {
         try {
-            if (!enabled(user) || limit == 0) return null;
+            if (user == null || user.isBlank()) return null;
             State state = store.read(cid).expire(System.currentTimeMillis());
-            if (!state.automatic() || state.items.stream().anyMatch(Entry::pending)) return null;
+            var diagrams = state.items.stream().map(Entry::image).filter(i -> "ready".equals(i.status))
+                    .map(Image::diagram).filter(Objects::nonNull).limit(6).toList();
+            if (!enabled(user) || limit == 0 || !state.automatic() || state.items.stream().anyMatch(Entry::pending))
+                return diagrams.isEmpty() ? null : new Listener(false, diagrams, null);
             boolean first = state.items.stream().allMatch(Entry::failed);
-            return new Listener(first, proposal -> {
+            return new Listener(first, diagrams, proposal -> {
                 if (proposal == null || proposal.points() == null) return;
                 var points = proposal.points().stream().filter(Objects::nonNull).map(String::strip)
                         .filter(s -> !s.isBlank() && s.length() <= 180).distinct().limit(8).toList();
@@ -102,7 +114,7 @@ public class KnowledgeImageTool implements DisposableBean {
     private View view(State state, String user) {
         return new View(enabled(user), state.automatic(), state.items.stream().map(Entry::image)
                 .map(i -> i.url == null ? i : new Image(i.id, i.topic, i.status,
-                        provider.sign(i.url), i.createdAt, i.automatic)).toList(),
+                        provider.sign(i.url), i.createdAt, i.automatic, i.diagram)).toList(),
                 state.suggestion == null ? null : state.suggestion.topic(), 3 - state.count(false));
     }
 
@@ -217,29 +229,34 @@ public class KnowledgeImageTool implements DisposableBean {
             try {
                 workers.execute(() -> {
                     String key = null;
+                    KnowledgeDiagram diagram = null;
                     try {
-                        // Leave 180s for the model plus a margin for upload before the reservation expires.
-                        if (System.currentTimeMillis() - job.image.createdAt() < 45_000)
-                            key = provider.generate(id, job.image.topic(),
-                                    job.points.isEmpty() ? notes : String.join("\n", job.points), language != null && language.matches("[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8}){0,2}") ? language : "zh-CN");
+                        String content = job.points.isEmpty() ? notes : String.join("\n", job.points);
+                        String lang = language != null && language.matches("[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8}){0,2}")
+                                ? language : "zh-CN";
+                        long age = System.currentTimeMillis() - job.image.createdAt();
+                        if (age < 45_000) diagram = agent.planKnowledge(job.image.topic(), content, lang);
+                        // Leave 180s for rendering plus a margin for upload before the reservation expires.
+                        if (diagram != null && System.currentTimeMillis() - job.image.createdAt() < 45_000)
+                            key = provider.generate(id, diagram, content, lang);
                     } catch (Exception e) {
                         log.warn("knowledge image failed cid={} type={}", cid, e.getClass().getSimpleName());
                     }
-                    complete(cid, id, key);
+                    complete(cid, id, key, diagram);
                 });
             } catch (RejectedExecutionException e) {
-                complete(cid, id, null);
+                complete(cid, id, null, null);
             }
         });
         return reserved;
     }
 
-    private void complete(Long cid, String id, String key) {
+    private void complete(Long cid, String id, String key, KnowledgeDiagram diagram) {
         store.change(cid, old -> {
             State s = old.expire(System.currentTimeMillis());
             if (s.items.stream().noneMatch(i -> i.pending() && id.equals(i.image.id()))) return s;
             return new State(s.automatic, s.items.stream().map(i ->
-                    id.equals(i.image.id()) ? i.finish(key) : i).toList(), s.suggestion);
+                    id.equals(i.image.id()) ? i.finish(key, diagram) : i).toList(), s.suggestion);
         });
     }
 

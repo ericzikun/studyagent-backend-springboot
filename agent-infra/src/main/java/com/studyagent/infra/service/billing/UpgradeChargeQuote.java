@@ -3,8 +3,10 @@ package com.studyagent.infra.service.billing;
 import lombok.Builder;
 import lombok.Value;
 
+import java.time.LocalDateTime;
+
 @Value
-@Builder
+@Builder(toBuilder = true)
 public class UpgradeChargeQuote {
     int amountCents;
     String chargeType;
@@ -12,4 +14,14 @@ public class UpgradeChargeQuote {
     String pricingFormula;
     int currentNetPaidCents;
     String sourceInvoiceId;
+    int snapshotVersion;
+    String sourceType;
+    String sourceOrderNo;
+    String sourcePaymentIntentId;
+    String subscriptionLatestInvoiceId;
+    LocalDateTime oldPeriodStart;
+    LocalDateTime oldPeriodEnd;
+    String oldPeriodTimeZone;
+    int creditCents;
+    String switchStrategy;
 }

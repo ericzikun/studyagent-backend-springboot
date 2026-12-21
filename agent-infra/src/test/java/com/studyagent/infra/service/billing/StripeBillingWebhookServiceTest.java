@@ -69,6 +69,7 @@ class StripeBillingWebhookServiceTest {
         MybatisPlusTableInfoTestHelper.initTableInfo(RechargeOrderEntity.class);
         MybatisPlusTableInfoTestHelper.initTableInfo(UserSubscriptionEntity.class);
         MybatisPlusTableInfoTestHelper.initTableInfo(StripeWebhookEventEntity.class);
+        MybatisPlusTableInfoTestHelper.initTableInfo(SubscriptionPlanEntity.class);
     }
 
     @Mock
@@ -2030,6 +2031,8 @@ class StripeBillingWebhookServiceTest {
         subscription.setCurrency("usd");
         subscription.setId("sub_annual");
         subscription.setLatestInvoice("in_newer_cycle");
+        subscription.setCurrentPeriodStart(LocalDateTime.parse("2026-01-01T00:00").toEpochSecond(ZoneOffset.UTC));
+        subscription.setCurrentPeriodEnd(LocalDateTime.parse("2027-01-01T00:00").toEpochSecond(ZoneOffset.UTC));
         SubscriptionItem item = new SubscriptionItem();
         Price price = new Price();
         price.setId("price_plus_yearly");
@@ -2090,6 +2093,672 @@ class StripeBillingWebhookServiceTest {
         assertFalse(switched.get());
         assertTrue(updateValues.stream().anyMatch(
                 value -> value instanceof String text && text.contains("source_invoice_changed")));
+    }
+
+    @Test
+    void paidAnnualUpgradeWithTechnicalInvoiceChangedButRealSourceUnchangedContinuesSwitch() {
+        AnnualSwitchHarness harness = new AnnualSwitchHarness();
+        harness.order.setBizContext(harness.newVersionSnapshot("in_plus_zero_old"));
+
+        boolean switched = harness.service.attemptManualUpgradeSwitch(
+                harness.order, "user_1", "cs_pro", "pi_pro");
+
+        assertTrue(switched);
+        assertFalse(harness.refunded.get());
+        assertTrue(harness.switched.get());
+        verify(harness.billingQuotaGateway).grantUpgradeFromCheckout(
+                eq("user_1"), eq("sub_annual"), eq("pro_yearly"), any(), any(), eq("RO_PRO_PAID"));
+    }
+
+    @Test
+    void paidAnnualUpgradeWithChangedNetPaidIsRefundedWithoutSwitching() {
+        AnnualSwitchHarness harness = new AnnualSwitchHarness();
+        harness.order.setBizContext(harness.newVersionSnapshot("in_plus_zero_old"));
+        harness.charges.get("ch_plus_paid").setAmountRefunded(13159L);
+        harness.charges.get("ch_plus_paid").setRefunded(true);
+
+        boolean switched = harness.service.attemptManualUpgradeSwitch(
+                harness.order, "user_1", "cs_pro", "pi_pro");
+
+        assertFalse(switched);
+        assertTrue(harness.refunded.get());
+        assertFalse(harness.switched.get());
+        assertTrue(harness.updateValues.stream().anyMatch(
+                value -> value instanceof String text && text.contains("upgrade_source_credit_changed")));
+        verify(harness.billingQuotaGateway, never()).grantUpgradeFromCheckout(any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void paidLegacyZeroCreditAnnualUpgradeIsMarkedReviewWithoutRefundSwitchOrQuota() {
+        AnnualSwitchHarness harness = new AnnualSwitchHarness();
+        harness.order.setBizContext("""
+                {
+                  "current_interval":"year",
+                  "target_interval":"year",
+                  "remaining_annual_months_excluding_current":11,
+                  "source_invoice_id":"null",
+                  "current_net_paid_cents":0,
+                  "old_period_start":"%s",
+                  "old_period_end":"%s"
+                }
+                """.formatted(harness.periodStart, harness.periodEnd));
+
+        boolean switched = harness.service.attemptManualUpgradeSwitch(
+                harness.order, "user_1", "cs_pro", "pi_pro");
+
+        assertFalse(switched);
+        assertFalse(harness.refunded.get());
+        assertFalse(harness.switched.get());
+        assertTrue(harness.updateValues.stream().anyMatch(
+                value -> value instanceof String text && text.contains("legacy_zero_credit_quote_review")));
+        verify(harness.billingQuotaGateway, never()).grantUpgradeFromCheckout(any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void paidAnnualUpgradeReadTimeoutDoesNotRefundSwitchOrGrantQuota() {
+        AnnualSwitchHarness harness = new AnnualSwitchHarness();
+        harness.order.setBizContext(harness.newVersionSnapshot("in_plus_zero_old"));
+        harness.throwOnPaidInvoiceRead = true;
+
+        boolean switched = harness.service.attemptManualUpgradeSwitch(
+                harness.order, "user_1", "cs_pro", "pi_pro");
+
+        assertFalse(switched);
+        assertFalse(harness.refunded.get());
+        assertFalse(harness.switched.get());
+        verify(harness.billingQuotaGateway, never()).grantUpgradeFromCheckout(any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void paidAnnualUpgradeWithTechnicalZeroInvoicePeriodMismatchStillContinuesSwitch() {
+        AnnualSwitchHarness harness = new AnnualSwitchHarness();
+        harness.order.setBizContext(harness.newVersionSnapshot("in_plus_zero_old"));
+        harness.invoices.get("in_plus_zero_new").setPeriodStart(harness.startEpoch);
+        harness.invoices.get("in_plus_zero_new").setPeriodEnd(harness.startEpoch);
+
+        boolean switched = harness.service.attemptManualUpgradeSwitch(
+                harness.order, "user_1", "cs_pro", "pi_pro");
+
+        assertTrue(switched);
+        assertFalse(harness.refunded.get());
+        assertTrue(harness.switched.get());
+    }
+
+    @Test
+    void paidLegacyZeroCreditAnnualUpgradeWithNonEmptySourceInvoiceIsReviewRequired() {
+        AnnualSwitchHarness harness = new AnnualSwitchHarness();
+        harness.order.setBizContext("""
+                {
+                  "source_invoice_id":"in_plus_zero_new",
+                  "current_net_paid_cents":0,
+                  "remaining_annual_months_excluding_current":11,
+                  "old_period_start":"%s",
+                  "old_period_end":"%s"
+                }
+                """.formatted(harness.periodStart, harness.periodEnd));
+
+        boolean switched = harness.service.attemptManualUpgradeSwitch(
+                harness.order, "user_1", "cs_pro", "pi_pro");
+
+        assertFalse(switched);
+        assertFalse(harness.refunded.get());
+        assertFalse(harness.switched.get());
+        assertTrue(harness.updateValues.stream().anyMatch(
+                value -> value instanceof String text && text.contains("legacy_zero_credit_quote_review")));
+        verify(harness.billingQuotaGateway, never()).grantUpgradeFromCheckout(any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void monthToYearManualUpgradeWithNonAnnualSnapshotContinuesSwitch() {
+        AnnualSwitchHarness harness = new AnnualSwitchHarness();
+        harness.current.setPlanCode("plus_monthly");
+        harness.plusPlan.setPlanCode("plus_monthly");
+        harness.plusPlan.setBillingInterval("month");
+        harness.plusPlan.setStripePriceId("price_plus_monthly");
+        harness.subscription.getItems().getData().get(0).getPrice().setId("price_plus_monthly");
+        harness.order.setPlanCode("plus_monthly");
+        harness.order.setUpgradeChargeType("annual_full");
+        harness.order.setPriceCents(226800);
+        harness.order.setQuotedAmountCents(226800);
+        harness.order.setBizContext("""
+                {
+                  "snapshot_version":2,
+                  "source_type":"not_applicable",
+                  "source_invoice_id":"null",
+                  "source_order_no":null,
+                  "source_payment_intent_id":null,
+                  "subscription_latest_invoice_id":"in_plus_zero_new",
+                  "current_net_paid_cents":0,
+                  "remaining_annual_months_excluding_current":0,
+                  "credit_cents":0,
+                  "switch_strategy":"annual_full",
+                  "current_interval":"month",
+                  "target_interval":"year",
+                  "old_period_start":"%s",
+                  "old_period_end":"%s"
+                }
+                """.formatted(harness.periodStart, harness.periodEnd));
+
+        boolean switched = harness.service.attemptManualUpgradeSwitch(
+                harness.order, "user_1", "cs_pro", "pi_pro");
+
+        assertTrue(switched);
+        assertFalse(harness.refunded.get());
+        assertTrue(harness.switched.get());
+    }
+
+    @Test
+    void paidAnnualUpgradeWithFailedChargeDoesNotSwitchRefundOrGrantQuota() {
+        AnnualSwitchHarness harness = new AnnualSwitchHarness();
+        harness.order.setBizContext(harness.newVersionSnapshot("in_plus_zero_old"));
+        com.stripe.model.Charge charge = harness.charges.get("ch_plus_paid");
+        charge.setPaid(false);
+        charge.setStatus("failed");
+        charge.setAmountCaptured(0L);
+
+        boolean switched = harness.service.attemptManualUpgradeSwitch(
+                harness.order, "user_1", "cs_pro", "pi_pro");
+
+        assertFalse(switched);
+        assertFalse(harness.refunded.get());
+        assertFalse(harness.switched.get());
+        assertTrue(harness.updateValues.stream().anyMatch(
+                value -> value instanceof String text && text.contains("upgrade_source_unavailable")));
+        verify(harness.billingQuotaGateway, never()).grantUpgradeFromCheckout(any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void paidAnnualUpgradeWithInvoiceAmountConflictDoesNotSwitchRefundOrGrantQuota() {
+        for (long conflictingAmount : new long[]{90000L, 50000L}) {
+            AnnualSwitchHarness harness = new AnnualSwitchHarness();
+            harness.order.setBizContext(harness.newVersionSnapshot("in_plus_zero_old"));
+            harness.invoices.get("in_plus_paid").setAmountPaid(conflictingAmount);
+
+            boolean switched = harness.service.attemptManualUpgradeSwitch(
+                    harness.order, "user_1", "cs_pro", "pi_pro");
+
+            assertFalse(switched, "amount=" + conflictingAmount);
+            assertFalse(harness.refunded.get(), "amount=" + conflictingAmount);
+            assertFalse(harness.switched.get(), "amount=" + conflictingAmount);
+            assertTrue(harness.updateValues.stream().anyMatch(
+                    value -> value instanceof String text && text.contains("upgrade_source_unavailable")));
+            verify(harness.billingQuotaGateway, never()).grantUpgradeFromCheckout(any(), any(), any(), any(), any(), any());
+        }
+    }
+
+    @Test
+    void paidAnnualUpgradeWithConsistentlyChangedNetPaidIsStillRefunded() {
+        AnnualSwitchHarness harness = new AnnualSwitchHarness();
+        harness.order.setBizContext(harness.newVersionSnapshot("in_plus_zero_old"));
+        harness.invoices.get("in_plus_paid").setAmountPaid(50000L);
+        harness.invoices.get("in_plus_paid").setSubtotal(63159L);
+        harness.invoices.get("in_plus_paid").setSubtotalExcludingTax(63159L);
+        harness.paymentIntents.get("pi_plus").setAmountReceived(50000L);
+        harness.charges.get("ch_plus_paid").setAmountCaptured(50000L);
+
+        boolean switched = harness.service.attemptManualUpgradeSwitch(
+                harness.order, "user_1", "cs_pro", "pi_pro");
+
+        assertFalse(switched);
+        assertTrue(harness.refunded.get());
+        assertFalse(harness.switched.get());
+        assertTrue(harness.updateValues.stream().anyMatch(
+                value -> value instanceof String text && text.contains("upgrade_source_credit_changed")));
+    }
+
+    @Test
+    void monthToYearCallbackPeriodMatchesInUtcAndAppZone() {
+        for (java.time.ZoneId zone : List.of(ZoneOffset.UTC,
+                com.studyagent.common.datetime.DateTimeFormats.APP_ZONE)) {
+            AnnualSwitchHarness harness = new AnnualSwitchHarness();
+            harness.current.setPlanCode("plus_monthly");
+            harness.plusPlan.setPlanCode("plus_monthly");
+            harness.plusPlan.setBillingInterval("month");
+            harness.plusPlan.setStripePriceId("price_plus_monthly");
+            harness.subscription.getItems().getData().get(0).getPrice().setId("price_plus_monthly");
+            harness.order.setPlanCode("plus_monthly");
+            harness.order.setUpgradeChargeType("annual_full");
+            harness.order.setPriceCents(226800);
+            harness.order.setQuotedAmountCents(226800);
+            LocalDateTime monthEnd = harness.periodStart.plusMonths(1);
+            long startEpoch = harness.periodStart.toEpochSecond(ZoneOffset.UTC);
+            long endEpoch = monthEnd.toEpochSecond(ZoneOffset.UTC);
+            harness.subscription.setCurrentPeriodStart(startEpoch);
+            harness.subscription.setCurrentPeriodEnd(endEpoch);
+            harness.current.setCurrentPeriodTimeZone(zone.getId());
+            harness.current.setCurrentPeriodStart(
+                    Instant.ofEpochSecond(startEpoch).atZone(zone).toLocalDateTime());
+            harness.current.setCurrentPeriodEnd(
+                    Instant.ofEpochSecond(endEpoch).atZone(zone).toLocalDateTime());
+            harness.order.setBizContext("""
+                    {
+                      "snapshot_version":2,
+                      "source_type":"not_applicable",
+                      "source_invoice_id":"null",
+                      "source_order_no":null,
+                      "source_payment_intent_id":null,
+                      "subscription_latest_invoice_id":"in_plus_zero_new",
+                      "current_net_paid_cents":0,
+                      "remaining_annual_months_excluding_current":0,
+                      "credit_cents":0,
+                      "switch_strategy":"annual_full",
+                      "current_interval":"month",
+                      "target_interval":"year",
+                      "old_period_start":"%s",
+                      "old_period_end":"%s"
+                    }
+                    """.formatted(harness.current.getCurrentPeriodStart(), harness.current.getCurrentPeriodEnd()));
+
+            boolean switched = harness.service.attemptManualUpgradeSwitch(
+                    harness.order, "user_1", "cs_pro", "pi_pro");
+
+            assertTrue(switched, zone.getId());
+            assertFalse(harness.refunded.get(), zone.getId());
+            assertTrue(harness.switched.get(), zone.getId());
+        }
+    }
+
+    @Test
+    void annualCallbackSnapshotMatchesWhenUserRowTimezoneChangesButInstantSame() {
+        for (java.time.ZoneId zone : List.of(ZoneOffset.UTC,
+                com.studyagent.common.datetime.DateTimeFormats.APP_ZONE)) {
+            AnnualSwitchHarness harness = new AnnualSwitchHarness();
+            harness.current.setCurrentPeriodTimeZone(zone.getId());
+            harness.current.setCurrentPeriodStart(
+                    Instant.ofEpochSecond(harness.startEpoch).atZone(zone).toLocalDateTime());
+            harness.current.setCurrentPeriodEnd(
+                    Instant.ofEpochSecond(harness.endEpoch).atZone(zone).toLocalDateTime());
+            harness.order.setBizContext(harness.newVersionSnapshot("in_plus_zero_old"));
+
+            boolean switched = harness.service.attemptManualUpgradeSwitch(
+                    harness.order, "user_1", "cs_pro", "pi_pro");
+
+            assertTrue(switched, zone.getId());
+            assertFalse(harness.refunded.get(), zone.getId());
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "missingRemoteEnd", "invertedRemote", "localDrift", "invalidLocalZone",
+            "missingLocalEnd", "invalidSnapshotZone", "malformedStart", "missingStart", "ambiguousZone", "legacyDefaultUtc"
+    })
+    void unverifiedPeriodNeverTriggersRefundOrSwitch(String scenario) {
+        AnnualSwitchHarness h = new AnnualSwitchHarness();
+        h.current.setCurrentPeriodTimeZone("UTC");
+        var snapshot = com.stripe.net.ApiResource.GSON.fromJson(
+                h.newVersionSnapshot("in_plus_zero_old"), com.google.gson.JsonObject.class);
+        snapshot.addProperty("old_period_time_zone", "UTC");
+        switch (scenario) {
+            case "missingRemoteEnd" -> h.subscription.setCurrentPeriodEnd(null);
+            case "invertedRemote" -> h.subscription.setCurrentPeriodEnd(h.startEpoch);
+            case "localDrift" -> h.current.setCurrentPeriodStart(h.periodStart.plusMinutes(1));
+            case "invalidLocalZone" -> h.current.setCurrentPeriodTimeZone("Invalid/Zone");
+            case "missingLocalEnd" -> h.current.setCurrentPeriodEnd(null);
+            case "invalidSnapshotZone" -> snapshot.addProperty("old_period_time_zone", "Invalid/Zone");
+            case "malformedStart" -> snapshot.addProperty("old_period_start", "bad-date");
+            case "missingStart" -> snapshot.remove("old_period_start");
+            case "legacyDefaultUtc" -> {
+                h.current.setCurrentPeriodTimeZone(null);
+                h.current.setCurrentPeriodStart(h.periodStart.plusHours(8));
+                h.current.setCurrentPeriodEnd(h.periodEnd.plusHours(8));
+                snapshot.addProperty("old_period_start", h.current.getCurrentPeriodStart().toString());
+                snapshot.addProperty("old_period_end", h.current.getCurrentPeriodEnd().toString());
+            }
+            case "ambiguousZone" -> {
+                snapshot.remove("old_period_time_zone");
+                snapshot.addProperty("old_period_start", h.periodStart.minusHours(2).toString());
+            }
+            default -> throw new AssertionError(scenario);
+        }
+        h.order.setBizContext(snapshot.toString());
+        assertFalse(h.service.attemptManualUpgradeSwitch(h.order, "user_1", "cs_pro", "pi_pro"));
+        assertFalse(h.refunded.get());
+        assertFalse(h.switched.get());
+        assertTrue(h.updateValues.contains("switch_failed"));
+        org.mockito.Mockito.verifyNoInteractions(h.billingQuotaGateway);
+    }
+
+    @Test
+    void versionedSnapshotWithConfirmedPeriodChangeIsRefundedWithoutSwitching() {
+        AnnualSwitchHarness harness = new AnnualSwitchHarness();
+        harness.order.setBizContext(harness.newVersionSnapshot("in_plus_zero_old")
+                .replace("{", "{\"old_period_time_zone\":\"UTC\","));
+        LocalDateTime newStart = harness.periodStart.plusDays(1);
+        LocalDateTime newEnd = harness.periodEnd.plusDays(1);
+        harness.current.setCurrentPeriodTimeZone("UTC");
+        harness.current.setCurrentPeriodStart(newStart);
+        harness.current.setCurrentPeriodEnd(newEnd);
+        harness.subscription.setCurrentPeriodStart(newStart.toEpochSecond(ZoneOffset.UTC));
+        harness.subscription.setCurrentPeriodEnd(newEnd.toEpochSecond(ZoneOffset.UTC));
+
+        boolean switched = harness.service.attemptManualUpgradeSwitch(
+                harness.order, "user_1", "cs_pro", "pi_pro");
+
+        assertFalse(switched);
+        assertTrue(harness.refunded.get());
+        assertFalse(harness.switched.get());
+        assertTrue(harness.updateValues.stream().anyMatch(
+                value -> value instanceof String text && text.contains("upgrade_source_period_changed")));
+    }
+
+    @Test
+    void legacySnapshotWithAmbiguousPeriodChangeIsBlockedWithoutRefund() {
+        AnnualSwitchHarness harness = new AnnualSwitchHarness();
+        harness.order.setBizContext("""
+                {
+                  "source_invoice_id":"in_plus_paid",
+                  "current_net_paid_cents":63159,
+                  "old_period_start":"2020-01-01T00:00",
+                  "old_period_end":"2021-01-01T00:00"
+                }
+                """);
+
+        boolean switched = harness.service.attemptManualUpgradeSwitch(
+                harness.order, "user_1", "cs_pro", "pi_pro");
+
+        assertFalse(switched);
+        assertFalse(harness.refunded.get());
+        assertFalse(harness.switched.get());
+        assertTrue(harness.updateValues.stream().anyMatch(
+                value -> value instanceof String text && text.contains("upgrade_source_period_unverified")));
+    }
+
+    @Test
+    void duplicateCompletedManualUpgradeEventDoesNotRefundSwitchOrGrantQuota() {
+        AnnualSwitchHarness harness = new AnnualSwitchHarness();
+        harness.order.setStatus("completed");
+        harness.order.setBizContext(harness.newVersionSnapshot("in_plus_zero_old"));
+        harness.markSwitchingResult = 0;
+
+        boolean switched = harness.service.attemptManualUpgradeSwitch(
+                harness.order, "user_1", "cs_pro", "pi_pro");
+
+        assertFalse(switched);
+        assertFalse(harness.refunded.get());
+        assertFalse(harness.switched.get());
+        verify(harness.billingQuotaGateway, never()).grantUpgradeFromCheckout(any(), any(), any(), any(), any(), any());
+    }
+
+    private final class AnnualSwitchHarness {
+        private final LocalDateTime periodStart = LocalDateTime.now().minusDays(19).withNano(0);
+        private final LocalDateTime periodEnd = periodStart.plusYears(1);
+        private final long startEpoch = periodStart.toEpochSecond(ZoneOffset.UTC);
+        private final long endEpoch = periodEnd.toEpochSecond(ZoneOffset.UTC);
+        private final UserSubscriptionEntity current = new UserSubscriptionEntity();
+        private final SubscriptionPlanEntity plusPlan = new SubscriptionPlanEntity();
+        private final SubscriptionPlanEntity proPlan = new SubscriptionPlanEntity();
+        private final Subscription subscription = new Subscription();
+        private final Subscription switchedSubscription = new Subscription();
+        private final RechargeOrderEntity order = new RechargeOrderEntity();
+        private final RechargeOrderEntity sourceOrder = new RechargeOrderEntity();
+        private final Map<String, Invoice> invoices = new java.util.LinkedHashMap<>();
+        private final Map<String, com.stripe.model.Charge> charges = new java.util.LinkedHashMap<>();
+        private final Map<String, Session> sessions = new java.util.LinkedHashMap<>();
+        private final Map<String, com.stripe.model.PaymentIntent> paymentIntents = new java.util.LinkedHashMap<>();
+        private final AtomicBoolean refunded = new AtomicBoolean(false);
+        private final AtomicBoolean switched = new AtomicBoolean(false);
+        private final List<Object> updateValues = new ArrayList<>();
+        private final BillingQuotaGateway billingQuotaGateway = org.mockito.Mockito.mock(BillingQuotaGateway.class);
+        private boolean throwOnPaidInvoiceRead;
+        private int markSwitchingResult = 1;
+        private final StripeBillingWebhookService service;
+
+        private AnnualSwitchHarness() {
+            current.setId(60L);
+            current.setClerkUserId("user_1");
+            current.setPlanCode("plus_yearly");
+            current.setTier("plus");
+            current.setStatus("active");
+            current.setStripeCustomerId("cus_123");
+            current.setStripeSubscriptionId("sub_annual");
+            current.setCurrentPeriodStart(periodStart);
+            current.setCurrentPeriodEnd(periodEnd);
+            current.setCurrency("hkd");
+
+            plusPlan.setPlanCode("plus_yearly");
+            plusPlan.setTier("plus");
+            plusPlan.setBillingInterval("year");
+            plusPlan.setPriceCents(119900);
+            plusPlan.setCurrency("hkd");
+            plusPlan.setStripePriceId("price_plus_yearly");
+            plusPlan.setIsActive(true);
+            proPlan.setPlanCode("pro_yearly");
+            proPlan.setTier("pro");
+            proPlan.setBillingInterval("year");
+            proPlan.setPriceCents(226800);
+            proPlan.setCurrency("hkd");
+            proPlan.setStripePriceId("price_pro_yearly");
+            proPlan.setIsActive(true);
+
+            order.setId(61L);
+            order.setOrderNo("RO_PRO_PAID");
+            order.setOrderType("subscription_upgrade_manual");
+            order.setClerkUserId("user_1");
+            order.setPlanCode("plus_yearly");
+            order.setTargetPlanCode("pro_yearly");
+            order.setStripeSubscriptionId("sub_annual");
+            order.setStripeSessionId("cs_pro");
+            order.setStripePaymentIntentId("pi_pro");
+            order.setCurrency("hkd");
+            order.setPriceCents(168905);
+            order.setQuotedAmountCents(168905);
+            order.setUpgradeChargeType("annual_diff");
+            order.setStatus("paid");
+
+            sourceOrder.setId(62L);
+            sourceOrder.setOrderNo("RO_PLUS_PAID");
+            sourceOrder.setOrderType("subscription_upgrade_manual");
+            sourceOrder.setClerkUserId("user_1");
+            sourceOrder.setPlanCode("basic_yearly");
+            sourceOrder.setTargetPlanCode("plus_yearly");
+            sourceOrder.setStripeSubscriptionId("sub_annual");
+            sourceOrder.setStripeSessionId("cs_plus");
+            sourceOrder.setStripePaymentIntentId(null);
+            sourceOrder.setStripeInvoiceId(null);
+            sourceOrder.setCurrency("hkd");
+            sourceOrder.setPriceCents(63159);
+            sourceOrder.setQuotedAmountCents(63159);
+            sourceOrder.setUpgradeChargeType("annual_diff");
+            sourceOrder.setStatus("completed");
+            sourceOrder.setUpgradeEffectiveAt(periodStart);
+            sourceOrder.setPaidAt(periodStart);
+
+            subscription.setId("sub_annual");
+            subscription.setCurrency("hkd");
+            subscription.setCustomer("cus_123");
+            subscription.setStatus("active");
+            subscription.setCurrentPeriodStart(startEpoch);
+            subscription.setCurrentPeriodEnd(endEpoch);
+            subscription.setLatestInvoice("in_plus_zero_new");
+            SubscriptionItem item = new SubscriptionItem();
+            item.setId("si_annual");
+            item.setQuantity(1L);
+            Price price = new Price();
+            price.setId("price_plus_yearly");
+            item.setPrice(price);
+            subscription.setItems(new com.stripe.model.SubscriptionItemCollection());
+            subscription.getItems().setData(List.of(item));
+
+            switchedSubscription.setId("sub_annual");
+            switchedSubscription.setCurrency("hkd");
+            switchedSubscription.setCustomer("cus_123");
+            switchedSubscription.setStatus("active");
+            switchedSubscription.setCurrentPeriodStart(startEpoch);
+            switchedSubscription.setCurrentPeriodEnd(endEpoch);
+            switchedSubscription.setMetadata(Map.of("clerk_user_id", "user_1"));
+            SubscriptionItem switchedItem = new SubscriptionItem();
+            switchedItem.setId("si_annual");
+            switchedItem.setQuantity(1L);
+            Price switchedPrice = new Price();
+            switchedPrice.setId("price_pro_yearly");
+            switchedItem.setPrice(switchedPrice);
+            switchedSubscription.setItems(new com.stripe.model.SubscriptionItemCollection());
+            switchedSubscription.getItems().setData(List.of(switchedItem));
+
+            addInvoice("in_plus_paid", 63159L, 63159L, "hkd", null, "ch_plus_paid");
+            addInvoice("in_plus_zero_new", 0L, 0L, "hkd", "sub_annual", null);
+            addInvoice("in_plus_zero_old", 0L, 0L, "hkd", "sub_annual", null);
+            com.stripe.model.Charge charge = new com.stripe.model.Charge();
+            charge.setId("ch_plus_paid");
+            charge.setAmountRefunded(0L);
+            charge.setDisputed(false);
+            charge.setPaid(true);
+            charge.setStatus("succeeded");
+            charge.setAmount(63159L);
+            charge.setAmountCaptured(63159L);
+            charge.setCurrency("hkd");
+            charges.put("ch_plus_paid", charge);
+
+            Session plusSession = new Session();
+            plusSession.setId("cs_plus");
+            plusSession.setPaymentStatus("paid");
+            plusSession.setStatus("complete");
+            plusSession.setCustomer("cus_123");
+            plusSession.setCurrency("hkd");
+            plusSession.setPaymentIntent("pi_plus");
+            plusSession.setInvoice("in_plus_paid");
+            plusSession.setAmountTotal(63159L);
+            plusSession.setMetadata(Map.of(
+                    "purchase_type", "subscription_upgrade_manual",
+                    "upgrade_order_no", "RO_PLUS_PAID",
+                    "clerk_user_id", "user_1",
+                    "current_subscription_id", "sub_annual",
+                    "target_plan_code", "plus_yearly"));
+            sessions.put("cs_plus", plusSession);
+
+            com.stripe.model.PaymentIntent pi = new com.stripe.model.PaymentIntent();
+            pi.setId("pi_plus");
+            pi.setStatus("succeeded");
+            pi.setCurrency("hkd");
+            pi.setCustomer("cus_123");
+            pi.setAmount(63159L);
+            pi.setAmountReceived(63159L);
+            pi.setInvoice("in_plus_paid");
+            paymentIntents.put("pi_plus", pi);
+
+            org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
+            org.mockito.Mockito.lenient().when(subscriptionPlanMapper.selectOne(any())).thenAnswer(invocation -> {
+                Object w = invocation.getArgument(0);
+                String condition = "";
+                if (w instanceof LambdaQueryWrapper<?> q) {
+                    q.getSqlSegment();
+                    condition = String.valueOf(q.getParamNameValuePairs().values());
+                }
+                return condition.contains("pro_yearly") || condition.contains("price_pro_yearly")
+                        ? proPlan : plusPlan;
+            });
+            org.mockito.Mockito.lenient().when(rechargeOrderMapper.selectList(any())).thenReturn(List.of(sourceOrder));
+            org.mockito.Mockito.lenient().when(rechargeOrderMapper.update(isNull(), any())).thenAnswer(invocation -> {
+                Object wrapperObject = invocation.getArgument(1);
+                if (wrapperObject instanceof LambdaUpdateWrapper<?> wrapper) {
+                    updateValues.addAll(wrapper.getParamNameValuePairs().values());
+                }
+                return markSwitchingResult;
+            });
+            org.mockito.Mockito.lenient().when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
+
+            service = new StripeBillingWebhookService(
+                    webhookEventMapper,
+                    userSubscriptionMapper,
+                    subscriptionPlanMapper,
+                    addonPackageDefMapper,
+                    rechargeOrderMapper,
+                    analyticsService,
+                    quotaGatewayProvider,
+                    billingRobotNotifyGatewayProvider,
+                    billingDomainServiceProvider,
+                    transactionManager,
+                    new com.studyagent.infra.service.billing.BillingPricingService(
+                            org.mockito.Mockito.mock(com.studyagent.infra.service.billing.StripePriceGateway.class),
+                            new com.studyagent.infra.service.billing.BillingRegionalPricingProperties()),
+                    zonePricing) {
+                @Override
+                Subscription retrieveStripeSubscription(String subscriptionId) {
+                    return subscription;
+                }
+
+                @Override
+                Invoice retrieveStripeInvoice(String invoiceId) throws com.stripe.exception.StripeException {
+                    if (throwOnPaidInvoiceRead && "in_plus_paid".equals(invoiceId)) {
+                        throw new com.stripe.exception.ApiConnectionException("timeout");
+                    }
+                    return invoices.get(invoiceId);
+                }
+
+                @Override
+                com.stripe.model.Charge retrieveStripeCharge(String chargeId) {
+                    return charges.get(chargeId);
+                }
+
+                @Override
+                Session retrieveStripeCheckoutSession(String sessionId) {
+                    return sessions.get(sessionId);
+                }
+
+                @Override
+                com.stripe.model.PaymentIntent retrieveStripePaymentIntent(String paymentIntentId) {
+                    return paymentIntents.get(paymentIntentId);
+                }
+
+                @Override
+                void refundCheckoutPayment(
+                        String paymentIntentId,
+                        String stripeReferenceId,
+                        String reason,
+                        String idempotencyPrefix) {
+                    refunded.set(true);
+                }
+
+                @Override
+                Subscription updateStripeSubscription(
+                        Subscription source,
+                        SubscriptionUpdateParams params,
+                        com.stripe.net.RequestOptions options) {
+                    switched.set(true);
+                    return switchedSubscription;
+                }
+            };
+        }
+
+        private void addInvoice(String id, long amountPaid, long subtotal, String currency,
+                                String subscriptionId, String chargeId) {
+            Invoice invoice = new Invoice();
+            invoice.setId(id);
+            invoice.setCurrency(currency);
+            invoice.setAmountPaid(amountPaid);
+            invoice.setSubtotal(subtotal);
+            invoice.setSubtotalExcludingTax(subtotal);
+            invoice.setPaid(true);
+            invoice.setStatus("paid");
+            invoice.setCustomer("cus_123");
+            invoice.setSubscription(subscriptionId);
+            invoice.setCharge(chargeId);
+            invoice.setPeriodStart(startEpoch);
+            invoice.setPeriodEnd(endEpoch);
+            invoices.put(id, invoice);
+        }
+
+        private String newVersionSnapshot(String latestInvoiceId) {
+            return """
+                    {
+                      "snapshot_version":2,
+                      "source_type":"manual_upgrade",
+                      "source_order_no":"RO_PLUS_PAID",
+                      "source_invoice_id":"in_plus_paid",
+                      "source_payment_intent_id":"pi_plus",
+                      "subscription_latest_invoice_id":"%s",
+                      "current_net_paid_cents":63159,
+                      "remaining_annual_months_excluding_current":11,
+                      "credit_cents":57895,
+                      "switch_strategy":"annual_diff",
+                      "current_interval":"year",
+                      "target_interval":"year",
+                      "old_period_start":"%s",
+                      "old_period_end":"%s"
+                    }
+                    """.formatted(latestInvoiceId, periodStart, periodEnd);
+        }
     }
 
     @Test
@@ -2217,6 +2886,29 @@ class StripeBillingWebhookServiceTest {
     }
 
     @Test
+    void explicitAnnualDiffStrategyIsNotOverriddenByAmountEqualToTargetPrice() {
+        RechargeOrderEntity order = new RechargeOrderEntity();
+        order.setUpgradeChargeType("annual_diff");
+        order.setQuotedAmountCents(226800);
+
+        SubscriptionPlanEntity currentPlan = new SubscriptionPlanEntity();
+        currentPlan.setCurrency("hkd");
+        currentPlan.setBillingInterval("year");
+        SubscriptionPlanEntity targetPlan = new SubscriptionPlanEntity();
+        targetPlan.setCurrency("hkd");
+        targetPlan.setBillingInterval("year");
+        targetPlan.setPriceCents(226800);
+
+        StripeBillingWebhookService.ManualUpgradeSwitchStrategy strategy =
+                StripeBillingWebhookService.resolveManualUpgradeSwitchStrategy(
+                        order, currentPlan, targetPlan,
+                        LocalDateTime.parse("2026-12-19T10:00:00"));
+
+        assertEquals(StripeBillingWebhookService.ManualUpgradeSwitchMode.KEEP_BILLING_CYCLE, strategy.mode());
+        assertNull(strategy.trialEndEpoch());
+    }
+
+    @Test
     void historicalAnnualFullManualUpgradeWithoutChargeTypeStillResetsCycle() {
         RechargeOrderEntity order = new RechargeOrderEntity();
         order.setQuotedAmountCents(23988);
@@ -2263,6 +2955,27 @@ class StripeBillingWebhookServiceTest {
 
         assertEquals(StripeBillingWebhookService.ManualUpgradeSwitchMode.RESET_CYCLE_WITH_TRIAL, strategy.mode());
         assertEquals(now.plusMonths(1).toEpochSecond(java.time.ZoneOffset.UTC), strategy.trialEndEpoch());
+    }
+
+    @Test
+    void annualResetFreezesTheVerifiedMonthlyReceiptAndPriceBeforeSwitching() {
+        var harness = new AnnualSwitchHarness();
+        var order = harness.order;
+        order.setUpgradeChargeType("annual_full");
+        order.setBizContext("""
+                {"old_period_time_zone":"UTC","subscription_latest_invoice_id":null,"credit_cents":0}
+                """);
+        var item = harness.subscription.getItems().getData().get(0);
+        item.getPrice().setId("price_month");
+        harness.subscription.setLatestInvoice("in_month");
+        var saved = com.google.gson.JsonParser.parseString(harness.service.annualResetEvidence(
+                order,harness.subscription,item)).getAsJsonObject();
+        assertEquals("in_month", saved.get("subscription_latest_invoice_id").getAsString());
+        assertEquals("price_month", saved.get("old_price_id").getAsString());
+        assertEquals(0, saved.get("credit_cents").getAsInt());
+        order.setBizContext(saved.toString());
+        harness.subscription.setLatestInvoice("in_different");
+        assertNull(harness.service.annualResetEvidence(order,harness.subscription,item));
     }
 
     @Test
@@ -3098,6 +3811,70 @@ class StripeBillingWebhookServiceTest {
                 Long.class);
         method.setAccessible(true);
         method.invoke(service, eventId, invoice, eventType, eventSubscriptionId, eventCreated);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"basic", "plus"})
+    void annualActivationResetsSameTierButAddsForHigherTier(String tier) throws Exception {
+        UserSubscriptionEntity current = new UserSubscriptionEntity();
+        current.setClerkUserId("user_1");
+        current.setStripeSubscriptionId("sub_interval");
+        current.setPlanCode("basic_monthly");
+        current.setTier("basic");
+        current.setPendingPlanCode(tier + "_yearly");
+        current.setPendingEffectiveAt(LocalDateTime.of(2027, 2, 26, 12, 0));
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
+        when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
+        SubscriptionPlanEntity target = new SubscriptionPlanEntity();
+        target.setTier(tier);
+        target.setPlanCode(tier + "_yearly");
+        target.setBillingInterval("year");
+        target.setStripePriceId("price_year");
+        SubscriptionPlanEntity source = new SubscriptionPlanEntity();
+        source.setBillingInterval("month");
+        when(subscriptionPlanMapper.selectOne(any())).thenReturn(target, "basic".equals(tier) ? source : target, target);
+        Subscription sub = new Subscription();
+        sub.setCurrency("sgd");
+        sub.setId("sub_interval");
+        sub.setCustomer("cus_interval");
+        sub.setStatus("active");
+        sub.setMetadata(Map.of("clerk_user_id", "user_1"));
+        sub.setLatestInvoice("in_interval");
+        sub.setCurrentPeriodStart(1803643200L);
+        sub.setCurrentPeriodEnd(1835179200L);
+        SubscriptionItem item = new SubscriptionItem();
+        Price price = new Price();
+        price.setId("price_year");
+        item.setPrice(price);
+        sub.setItems(new com.stripe.model.SubscriptionItemCollection());
+        sub.getItems().setData(List.of(item));
+        StripeBillingWebhookService handler = org.mockito.Mockito.spy(service());
+        org.mockito.Mockito.doReturn(sub).when(handler).retrieveStripeSubscription(sub.getId());
+        Invoice invoice = new Invoice();
+        invoice.setId("in_interval");
+        invoice.setSubscription(sub.getId());
+        invoice.setBillingReason("subscription_update");
+        invoice.setCurrency("sgd");
+        invoice.setAmountPaid(10999L);
+        invokeHandleInvoicePaid(handler, invoice, sub.getId(), 1803646800L);
+        Instant start = Instant.parse("2027-02-26T12:00:00Z");
+        Instant end = Instant.parse("2027-03-26T12:00:00Z");
+        var order = org.mockito.ArgumentCaptor.forClass(RechargeOrderEntity.class);
+        verify(rechargeOrderMapper).insert(order.capture());
+        if ("basic".equals(tier)) {
+            assertEquals("subscription_renewal", order.getValue().getOrderType());
+            current.setPendingPlanCode(null);
+            current.setPendingEffectiveAt(null);
+            when(rechargeOrderMapper.selectOne(any())).thenReturn(null, order.getValue(), null);
+            invokeHandleInvoicePaid(handler, invoice, sub.getId(), 1803646801L);
+            verify(billingQuotaGateway, org.mockito.Mockito.times(2)).resetFromPaidInvoice(
+                    "user_1", sub.getId(), target.getPlanCode(), start, end, invoice.getId(), "subscription_renewal");
+            verify(billingQuotaGateway, never()).addFullPlanForUpgrade(any(), any(), any(), any(), any(), any());
+        } else {
+            assertEquals("subscription_upgrade", order.getValue().getOrderType());
+            verify(billingQuotaGateway).addFullPlanForUpgrade(
+                    "user_1", sub.getId(), target.getPlanCode(), start, end, invoice.getId());
+        }
     }
 
     private void invokeHandleInvoicePaid(

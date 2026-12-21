@@ -48,6 +48,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Video Tutor：交互式白板教学（左栏对话 + 右栏白板）。
@@ -369,23 +370,31 @@ public class VerlaVideoTutorController {
                     assistant.put("role", "assistant");
                     if (run.id != null) assistant.put("turnId", run.id);
                     assistant.put("text", result.assistantText());
+                    if (!result.completed()) assistant.put("incomplete", true);
                     assistant.put("at", Instant.now().toString());
                     messages.add(assistant);
                 }
+                var saved = new AtomicReference<CloneLessonStore.State>();
                 synchronized (runs.lock(cid)) {
                     if (runs.get(cid) == run) {
                         if (run.id == null) {
-                            cloneStore.save(cid, before.append(messages, result.commands()));
+                            saved.set(before.append(messages, result.commands()));
+                            cloneStore.save(cid, saved.get());
                         } else {
                             cloneStore.update(cid, state -> {
                                 if (!ClonePlayback.latest(state, run.id)) return state;
                                 var last = state.messages().get(state.messages().size()-1);
                                 if (Boolean.TRUE.equals(last.get("interrupted"))) return state;
-                                return before.append(messages, run.snapshot());
+                                saved.set(before.append(messages, run.snapshot()));
+                                return saved.get();
                             });
                         }
                         runs.end(cid, run);
                     }
+                }
+                if (saved.get() != null && result.completed() && !result.assistantText().isBlank()
+                        && input.knowledge() != null && input.knowledge().first()) {
+                    knowledgeImages.ensureFirst(cid, input.language(), input.title(), saved.get().messages());
                 }
             } catch (Exception e) {
                 if (e instanceof java.util.concurrent.CancellationException || Thread.currentThread().isInterrupted()) return;

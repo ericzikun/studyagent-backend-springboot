@@ -635,12 +635,13 @@ public class VideoTutorCloneAgentService {
         }
     }
 
-    public record TurnResult(List<Map<String, Object>> commands, String assistantText, String model) {
+    public record TurnResult(List<Map<String, Object>> commands, String assistantText, String model, boolean completed) {
     }
 
     private final class Turn {
         private final TurnInput input;
         private boolean proposed;
+        private boolean completed;
         private final CloneEmitter emitter;
         private final Object lock = new Object();
         private final StringBuilder assistantText = new StringBuilder();
@@ -706,6 +707,7 @@ public class VideoTutorCloneAgentService {
             end.put("ms", 0);
             end.put("note", note);
             send(end);
+            completed = note.isEmpty();
         }
 
         void resetForRetry() {
@@ -718,7 +720,7 @@ public class VideoTutorCloneAgentService {
         }
 
         TurnResult result() {
-            return new TurnResult(commands, assistantText.toString(), model);
+            return new TurnResult(commands, assistantText.toString(), model, completed);
         }
     }
 

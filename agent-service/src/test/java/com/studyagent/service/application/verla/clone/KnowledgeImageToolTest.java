@@ -95,6 +95,38 @@ class KnowledgeImageToolTest {
         assertThat(state.get().count(true)).isEqualTo(2);
     }
 
+    @Test void fallbackUsesTwoCompletedTeacherTurnsAndOnlyReservesFirstSlot() throws Exception {
+        var history = new ArrayList<>(messages);
+        history.add(Map.of("role","assistant","text","partial","interrupted",true));
+        history.add(Map.of("role","assistant","text","error","incomplete",true));
+        tool.ensureFirst(1L,"zh","lesson",history);
+        assertThat(state.get().items()).isEmpty();
+        history.add(Map.of("role","assistant","text","second"));
+        when(provider.generate(any(),eq("lesson"),eq("facts\nsecond"),eq("zh"))).thenReturn("url");
+        tool.ensureFirst(1L,"zh","lesson",history);
+        tool.ensureFirst(1L,"zh","lesson",history);
+        awaitStatus("ready");
+        tool.ensureFirst(1L,"zh","lesson",history);
+        assertThat(state.get().count(true)).isOne();
+        assertThat(tool.read(1L,"test").remaining()).isEqualTo(3);
+        verify(provider,times(1)).generate(any(),any(),any(),any());
+    }
+
+    @Test void fallbackRespectsOptOutManualImagesAndLaterScoring() throws Exception {
+        var history = new ArrayList<>(messages);
+        history.add(Map.of("role","assistant","text","second"));
+        tool.toggle(1L,"test",false);
+        tool.ensureFirst(1L,"zh","lesson",history);
+        assertThat(state.get().items()).isEmpty();
+        when(provider.generate(any(),any(),any(),any())).thenReturn("url");
+        tool.manual(1L,"test","zh","lesson",history);
+        awaitStatus("ready");
+        tool.toggle(1L,"test",true);
+        tool.ensureFirst(1L,"zh","lesson",history);
+        assertThat(state.get().count(true)).isZero();
+        verify(provider,times(1)).generate(any(),any(),any(),any());
+    }
+
     @Test void slowImageIsIndependentAndNoOverlap() throws Exception {
         var release = new CountDownLatch(1);
         when(provider.generate(any(),any(),any(),any())).thenAnswer(i -> {
@@ -197,6 +229,7 @@ class KnowledgeImageToolTest {
         var plans = new ArrayList<KnowledgeImageTool.Proposal>();
         var input = new VideoTutorCloneAgentService.TurnInput(1L,"tree","why","en","guided","","QUESTION",new KnowledgeImageTool.Listener(true, plans::add));
         var result = agent.run(input, e -> {});
+        assertThat(result.completed()).isTrue();
         assertThat(result.commands()).hasSize(2);
         assertThat(plans).extracting(KnowledgeImageTool.Proposal::topic).containsExactly("tree");
     }

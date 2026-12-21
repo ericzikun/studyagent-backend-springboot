@@ -84,7 +84,7 @@ public class KnowledgeImageTool implements DisposableBean {
                 if (topic.isEmpty() || points.size() < 3) return;
                 var clean = new Proposal(topic, points, proposal.complex(), proposal.visual(),
                         proposal.confusion(), proposal.summary(), proposal.svgEnough());
-                submit(cid, clean, language, null, null);
+                submit(cid, Trigger.MODEL, clean, language, null, null);
             });
         } catch (RuntimeException e) {
             log.warn("knowledge image unavailable cid={}", cid);
@@ -142,7 +142,7 @@ public class KnowledgeImageTool implements DisposableBean {
                 notes.insert(0, trim(text, 3200 - notes.length()) + "\n");
         }
         if (notes.toString().isBlank()) return read(cid, user);
-        return view(submit(cid, null, language, trim(title, 80), notes.toString()), user);
+        return view(submit(cid, Trigger.MANUAL, null, language, trim(title, 80), notes.toString()), user);
     }
 
     private static String trim(String s, int max) {
@@ -153,8 +153,30 @@ public class KnowledgeImageTool implements DisposableBean {
         return s.toLowerCase(Locale.ROOT).replaceAll("[\\p{P}\\s]+", "");
     }
 
-    private State submit(Long cid, Proposal proposal, String language, String title, String notes) {
-        boolean auto = proposal != null;
+    private enum Trigger { MODEL, MANUAL, FIRST_MISSING }
+
+    /** Called only after a completed lesson turn with an enabled first-image listener. */
+    public void ensureFirst(Long cid, String language, String title, List<Map<String, Object>> messages) {
+        if (limit == 0) return;
+        var turns = new ArrayDeque<String>();
+        for (int i = messages.size() - 1; i >= 0 && turns.size() < 2; i--) {
+            var message = messages.get(i);
+            if ("assistant".equals(message.get("role")) && !Boolean.TRUE.equals(message.get("interrupted"))
+                    && !Boolean.TRUE.equals(message.get("incomplete"))
+                    && message.get("text") instanceof String text && !text.isBlank()) {
+                turns.addFirst(trim(text, 1600));
+            }
+        }
+        if (turns.size() < 2) return;
+        try {
+            submit(cid, Trigger.FIRST_MISSING, null, language, trim(title, 80), String.join("\n", turns));
+        } catch (RuntimeException e) {
+            log.warn("knowledge fallback unavailable cid={} type={}", cid, e.getClass().getSimpleName());
+        }
+    }
+
+    private State submit(Long cid, Trigger trigger, Proposal proposal, String language, String title, String notes) {
+        boolean auto = trigger != Trigger.MANUAL;
         String id = UUID.randomUUID().toString();
         String digest = auto ? null : UUID.nameUUIDFromBytes(notes.getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
         State reserved = store.change(cid, old -> {
@@ -162,7 +184,10 @@ public class KnowledgeImageTool implements DisposableBean {
             State s = old.expire(now);
             if (s.items.stream().anyMatch(Entry::pending) || (auto && !s.automatic)) return s;
             var previous = s.items.stream().filter(i -> !i.failed()).toList();
-            if (auto) {
+            if (trigger == Trigger.FIRST_MISSING) {
+                // A model proposal or manual request may have reserved the first image during this turn.
+                if (!previous.isEmpty()) return s;
+            } else if (trigger == Trigger.MODEL) {
                 if (previous.stream().anyMatch(i -> normalized(i.image.topic()).equals(normalized(proposal.topic()))))
                     return s;
                 var seen = new HashSet<String>();
@@ -188,6 +213,7 @@ public class KnowledgeImageTool implements DisposableBean {
             return new State(s.automatic, entries, null);
         });
         reserved.items.stream().filter(i -> id.equals(i.image.id())).findFirst().ifPresent(job -> {
+            if (trigger == Trigger.FIRST_MISSING) log.info("knowledge first image fallback cid={}", cid);
             try {
                 workers.execute(() -> {
                     String key = null;

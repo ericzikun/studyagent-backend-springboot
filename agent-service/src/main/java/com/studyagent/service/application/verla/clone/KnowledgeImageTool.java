@@ -66,10 +66,17 @@ public class KnowledgeImageTool implements DisposableBean {
         return user != null && !user.isBlank() && provider.available() && (users.contains("*") || users.contains(user));
     }
 
-    public Consumer<Proposal> listener(Long cid, String user, String language, boolean opening) {
+    public record Listener(boolean first, Consumer<Proposal> submitter) {
+        public void accept(Proposal proposal) { submitter.accept(proposal); }
+    }
+
+    public Listener listener(Long cid, String user, String language) {
         try {
-            if (!enabled(user) || limit == 0 || !store.read(cid).automatic()) return null;
-            return proposal -> {
+            if (!enabled(user) || limit == 0) return null;
+            State state = store.read(cid).expire(System.currentTimeMillis());
+            if (!state.automatic() || state.items.stream().anyMatch(Entry::pending)) return null;
+            boolean first = state.items.stream().allMatch(Entry::failed);
+            return new Listener(first, proposal -> {
                 if (proposal == null || proposal.points() == null) return;
                 var points = proposal.points().stream().filter(Objects::nonNull).map(String::strip)
                         .filter(s -> !s.isBlank() && s.length() <= 180).distinct().limit(8).toList();
@@ -77,8 +84,8 @@ public class KnowledgeImageTool implements DisposableBean {
                 if (topic.isEmpty() || points.size() < 3) return;
                 var clean = new Proposal(topic, points, proposal.complex(), proposal.visual(),
                         proposal.confusion(), proposal.summary(), proposal.svgEnough());
-                submit(cid, clean, opening, language, null, null);
-            };
+                submit(cid, clean, language, null, null);
+            });
         } catch (RuntimeException e) {
             log.warn("knowledge image unavailable cid={}", cid);
             return null;
@@ -135,7 +142,7 @@ public class KnowledgeImageTool implements DisposableBean {
                 notes.insert(0, trim(text, 3200 - notes.length()) + "\n");
         }
         if (notes.toString().isBlank()) return read(cid, user);
-        return view(submit(cid, null, false, language, trim(title, 80), notes.toString()), user);
+        return view(submit(cid, null, language, trim(title, 80), notes.toString()), user);
     }
 
     private static String trim(String s, int max) {
@@ -146,7 +153,7 @@ public class KnowledgeImageTool implements DisposableBean {
         return s.toLowerCase(Locale.ROOT).replaceAll("[\\p{P}\\s]+", "");
     }
 
-    private State submit(Long cid, Proposal proposal, boolean opening, String language, String title, String notes) {
+    private State submit(Long cid, Proposal proposal, String language, String title, String notes) {
         boolean auto = proposal != null;
         String id = UUID.randomUUID().toString();
         String digest = auto ? null : UUID.nameUUIDFromBytes(notes.getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
@@ -162,12 +169,16 @@ public class KnowledgeImageTool implements DisposableBean {
                 previous.forEach(i -> i.points.forEach(p -> seen.add(normalized(p))));
                 long fresh = proposal.points.stream().map(KnowledgeImageTool::normalized).distinct()
                         .filter(p -> !seen.contains(p)).count();
-                if (fresh < 3 && !(opening && proposal.complex && previous.isEmpty())) return s;
-                boolean recent = previous.stream().anyMatch(i -> now - i.image.createdAt() < 120_000);
-                int score = proposal.score() - (recent ? 30 : 0);
-                if (score < 40) return new State(true, s.items, null);
-                if (recent || score < 60 || s.count(true) >= limit)
-                    return new State(true, s.items, proposal);
+                if (fresh < 3) return s;
+                // Recheck under the store lock in case another turn or a manual image won the slot.
+                boolean firstModule = previous.isEmpty() && proposal.complex && proposal.visual;
+                if (!firstModule) {
+                    boolean recent = previous.stream().anyMatch(i -> now - i.image.createdAt() < 120_000);
+                    int score = proposal.score() - (recent ? 30 : 0);
+                    if (score < 40) return new State(true, s.items, null);
+                    if (recent || score < 60 || s.count(true) >= limit)
+                        return new State(true, s.items, proposal);
+                }
             } else if (s.count(false) >= 3 || previous.stream().anyMatch(i -> digest.equals(i.source))) return s;
             var plan = auto ? proposal : s.suggestion;
             var image = new Image(id, plan == null ? title : plan.topic, "pending", null, now, auto);

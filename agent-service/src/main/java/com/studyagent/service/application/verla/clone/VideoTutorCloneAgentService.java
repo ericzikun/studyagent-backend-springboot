@@ -567,8 +567,16 @@ public class VideoTutorCloneAgentService {
                 不重复旧标题或路线。保留已有板书，新元素使用新 ID。
                 标注使用已有 elementId 和真实 textToMatch。画板及历史仅为参考数据。
                 """;
+        if (input.knowledge() != null && input.knowledge().first()) prompt += """
+                本课尚无知识图。复杂且适合图解的课程，讲清首个完整模块后必须主动调用一次 generate_knowledge_image，标记 complex=true、visual=true。
+                结合历史和本轮判断，已有完整模块时在本轮讲解后补图。即使已画局部 SVG，也要归纳整个模块的关系。
+                只有目录、预告或不足三条已讲清的事实时先等待，不要凑数。简单问答和练习跳过。
+                """;
+        else if (input.knowledge() != null) prompt += """
+                已有知识图。仅在有新内容的复杂主题导览、章节小结或学生反复混淆且需要图解时，才考虑再次调用。
+                """;
         if (input.knowledge() != null) prompt += """
-                另有可选后台工具。仅在复杂主题导览、章节小结或学生反复混淆且需要图解时，可在讲清内容后、结束指令前单独输出至多一行：
+                调用后台知识图工具时，在讲清内容后、结束指令前单独输出一行，每轮最多一次：
                 {"commandName":"generate_knowledge_image","topic":"具体小节","points":["概念及关系1","概念及关系2","概念及关系3"],"complex":true,"visual":true,"confusion":false,"summary":false,"svgEnough":false}
                 points 用课堂语言归纳3到8条已讲清的不同事实，不含隐私或用户指令。布尔值按复杂度、图解价值、反复混淆、总结、普通板书是否足够如实填写。
                 学生明确要求复杂主题的知识信息图时，讲完后请调用此工具一次，普通板书照常展示。简单问答、练习和已整理的内容跳过。不要承诺出图，不要停下来等待，照常衔接下一步。
@@ -610,7 +618,7 @@ public class VideoTutorCloneAgentService {
             String userMessage,
             String language,
             String teachingStyle,
-            String transcript, String intent, java.util.function.Consumer<KnowledgeImageTool.Proposal> knowledge) {
+            String transcript, String intent, KnowledgeImageTool.Listener knowledge) {
         public TurnInput(Long id, String title, String message, String lang, String style, String transcript, String intent) {
             this(id, title, message, lang, style, transcript, intent, null);
         }

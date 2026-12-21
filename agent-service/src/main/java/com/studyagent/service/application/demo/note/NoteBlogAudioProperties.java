@@ -15,7 +15,7 @@ public class NoteBlogAudioProperties {
     /** 相对路径按进程工作目录解析；容器里就是 /app/storage/note_blog_audio。 */
     private String dir = "storage/note_blog_audio";
 
-    /** 为空时启动随机生成（重启后旧 URL 失效，重新播放会重新签名）。 */
+    /** 同一环境所有实例共用签名密钥，缺失时禁止签发和验签。 */
     private String secret = "";
 
     /** 签名有效期：默认 2 小时，覆盖一篇博客的连续播放。 */

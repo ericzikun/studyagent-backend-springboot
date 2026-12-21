@@ -10,6 +10,9 @@ import org.apache.ibatis.annotations.Select;
  */
 public interface VerlaEditorAssetMapper extends BaseMapper<VerlaEditorAssetEntity> {
 
+    @Select("SELECT * FROM verla_editor_assets WHERE asset_id = #{assetId} LIMIT 1 FOR UPDATE")
+    VerlaEditorAssetEntity selectByAssetIdForUpdate(@Param("assetId") String assetId);
+
     @Select("SELECT * FROM verla_editor_assets WHERE asset_id = #{assetId} LIMIT 1")
     VerlaEditorAssetEntity selectByAssetId(@Param("assetId") String assetId);
 }

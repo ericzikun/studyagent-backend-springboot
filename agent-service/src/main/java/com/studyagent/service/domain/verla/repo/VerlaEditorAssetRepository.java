@@ -11,5 +11,7 @@ public interface VerlaEditorAssetRepository {
 
     VerlaEditorAsset findByAssetId(String assetId);
 
+    VerlaEditorAsset findByAssetIdForUpdate(String assetId);
+
     VerlaEditorAsset updateByAssetIdSelective(VerlaEditorAsset patch);
 }

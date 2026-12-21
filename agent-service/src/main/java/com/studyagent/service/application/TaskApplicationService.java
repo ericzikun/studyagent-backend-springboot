@@ -45,8 +45,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
+import java.time.Duration;
 
 import com.studyagent.common.api.ApiCode;
 import com.studyagent.common.exception.BusinessException;
@@ -86,19 +85,7 @@ public class TaskApplicationService {
     private final QuotaDomainService quotaDomainService;
     private final Gson gson = new Gson();
 
-    /**
-     * 新建草稿短时间幂等：key = clerkUserId + '#' + sha256(内容指纹)，value 为已提交成功的草稿 id 与过期时间。
-     * 仅 JVM 内有效；多实例部署可日后换 Redis。
-     */
-    private final ConcurrentHashMap<String, SaveDraftIdemEntry> saveDraftIdemCache = new ConcurrentHashMap<>();
-
-    private final ConcurrentHashMap<String, Object> saveDraftIdemLocks = new ConcurrentHashMap<>();
-
-    /** 新建草稿写入进行中，供并发请求在提交完成前自旋等待，避免重复 INSERT */
-    private final ConcurrentHashMap<String, Boolean> saveDraftIdemInflight = new ConcurrentHashMap<>();
-
-    private record SaveDraftIdemEntry(long draftId, long expireAtMillis) {
-    }
+    private final VerlaSharedState shared;
 
     /** 提交任务结果 */
     public record SubmitTaskResult(long taskId, QuotaInfo quota, boolean quotaConsumed) {
@@ -413,59 +400,38 @@ public class TaskApplicationService {
             int ttlSec = taskSubmitConfig.getSaveDraftIdempotencyTtlSeconds();
             if (ttlSec > 0) {
                 String idemKey = buildSaveDraftIdempotencyKey(userInfo.clerkUserId, request, mergedRequirementJson);
-                Object lock = saveDraftIdemLocks.computeIfAbsent(idemKey, k -> new Object());
-                synchronized (lock) {
-                    try {
-                        evictExpiredSaveDraftIdemEntries();
-                        SaveDraftIdemEntry hit = saveDraftIdemCache.get(idemKey);
-                        if (hit != null && hit.expireAtMillis >= System.currentTimeMillis()
-                                && isDraftOwnedByUser(hit.draftId, userInfo.clerkUserId)) {
-                            log.debug("save-draft idempotent hit: keyEnding={}, draftId={}",
-                                    idemKey.substring(Math.max(0, idemKey.length() - 12)), hit.draftId);
-                            return new SaveDraftResult(hit.draftId, true);
-                        }
-                        if (hit != null) {
-                            saveDraftIdemCache.remove(idemKey);
-                        }
-
-                        long spinDeadline = System.currentTimeMillis() + 10_000;
-                        while (saveDraftIdemInflight.containsKey(idemKey) && System.currentTimeMillis() < spinDeadline) {
-                            try {
-                                Thread.sleep(20);
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                                break;
-                            }
-                            evictExpiredSaveDraftIdemEntries();
-                            hit = saveDraftIdemCache.get(idemKey);
-                            if (hit != null && hit.expireAtMillis >= System.currentTimeMillis()
-                                    && isDraftOwnedByUser(hit.draftId, userInfo.clerkUserId)) {
-                                return new SaveDraftResult(hit.draftId, true);
-                            }
-                        }
-
-                        hit = saveDraftIdemCache.get(idemKey);
-                        if (hit != null && hit.expireAtMillis >= System.currentTimeMillis()
-                                && isDraftOwnedByUser(hit.draftId, userInfo.clerkUserId)) {
-                            return new SaveDraftResult(hit.draftId, true);
-                        }
-                        if (hit != null) {
-                            saveDraftIdemCache.remove(idemKey);
-                        }
-
-                        saveDraftIdemInflight.put(idemKey, Boolean.TRUE);
+                String key = "draft:" + idemKey;
+                long deadline = System.nanoTime() + Duration.ofSeconds(8).toNanos();
+                while (System.nanoTime() < deadline) {
+                    String owner = shared.claim(key, Duration.ofSeconds(Math.max(15, ttlSec)));
+                    if (owner != null) {
                         try {
-                            Long draftId = persistDraftRowAndFiles(request, userInfo, null, dueDate, mergedRequirementJson);
-                            registerSaveDraftIdemCallbacks(idemKey, draftId, ttlSec);
-                            return new SaveDraftResult(draftId, false);
+                            long id = persistDraftRowAndFiles(request, userInfo, null, dueDate, mergedRequirementJson);
+                            registerSaveDraftIdemCallbacks(key, owner, id, ttlSec);
+                            return new SaveDraftResult(id, false);
                         } catch (RuntimeException e) {
-                            saveDraftIdemInflight.remove(idemKey);
+                            shared.release(key, owner);
                             throw e;
                         }
-                    } finally {
-                        saveDraftIdemLocks.remove(idemKey, lock);
+                    }
+                    String value = shared.read(key);
+                    if (value == null) continue;
+                    if (!value.startsWith("pending:")) {
+                        long id = Long.parseLong(value);
+                        if (isDraftOwnedByUser(id, userInfo.clerkUserId)) {
+                            return new SaveDraftResult(id, true);
+                        }
+                        shared.release(key, value);
+                        continue;
+                    }
+                    try {
+                        Thread.sleep(50);
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException("Draft wait interrupted", ex);
                     }
                 }
+                throw new IllegalStateException("Draft creation still in progress");
             }
         }
 
@@ -524,11 +490,6 @@ public class TaskApplicationService {
         }
     }
 
-    private void evictExpiredSaveDraftIdemEntries() {
-        long now = System.currentTimeMillis();
-        saveDraftIdemCache.entrySet().removeIf(e -> e.getValue().expireAtMillis < now);
-    }
-
     /**
      * 与即将落库的字段一致；请求未带 dueDate 时用固定占位，避免「默认截止日」随当前时间变化导致指纹不一致。
      */
@@ -568,24 +529,14 @@ public class TaskApplicationService {
         }
     }
 
-    private void registerSaveDraftIdemCallbacks(String idemKey, long draftId, int ttlSeconds) {
-        long ttlMs = TimeUnit.SECONDS.toMillis(ttlSeconds);
-        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
-            saveDraftIdemCache.put(idemKey, new SaveDraftIdemEntry(draftId, System.currentTimeMillis() + ttlMs));
-            saveDraftIdemInflight.remove(idemKey);
-            return;
-        }
+    private void registerSaveDraftIdemCallbacks(String key, String owner, long id, int ttlSeconds) {
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
-            public void afterCommit() {
-                saveDraftIdemCache.put(idemKey, new SaveDraftIdemEntry(draftId, System.currentTimeMillis() + ttlMs));
-                saveDraftIdemInflight.remove(idemKey);
-            }
-
-            @Override
             public void afterCompletion(int status) {
-                if (status != TransactionSynchronization.STATUS_COMMITTED) {
-                    saveDraftIdemInflight.remove(idemKey);
+                if (status == STATUS_COMMITTED) {
+                    shared.commitDraft(key, owner, id, ttlSeconds);
+                } else if (status == STATUS_ROLLED_BACK) {
+                    shared.release(key, owner);
                 }
             }
         });

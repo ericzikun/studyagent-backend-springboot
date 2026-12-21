@@ -7,7 +7,7 @@ package com.studyagent.service.application.verla.sse;
  * 把已 PROCESSED 的事件实时广播到所有 register 在该 conversation 上的 SseEmitter。\
  * <p>
  * 接口放在 agent-service 是为了不让 service 模块依赖 spring-web；
- * 真正的 emitter 注册 / 广播 / replay 实现在 {@code com.studyagent.api.sse.VerlaSseGateway}。\
+ * Redis 只广播会话和投递序号，由持有连接的网关从 Inbox 读取正文。\
  */
 public interface VerlaSsePublisher {
 

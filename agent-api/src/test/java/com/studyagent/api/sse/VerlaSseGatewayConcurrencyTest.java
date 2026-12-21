@@ -2,7 +2,6 @@ package com.studyagent.api.sse;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studyagent.api.config.VerlaSseProperties;
-import com.studyagent.service.application.verla.sse.VerlaSseEventPayload;
 import com.studyagent.service.domain.verla.VerlaEventInbox;
 import com.studyagent.service.domain.verla.repo.VerlaEventInboxRepository;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -40,7 +39,7 @@ class VerlaSseGatewayConcurrencyTest {
         CountDownLatch replayQueryEntered = new CountDownLatch(1);
         CountDownLatch allowReplayToContinue = new CountDownLatch(1);
         VerlaEventInbox replayRow = VerlaEventInbox.builder()
-                .id(100L)
+                .id(101L).deliverySeq(100L)
                 .conversationId(CONVERSATION_ID)
                 .eventType("AGENT_PROGRESS")
                 .status(VerlaEventInbox.STATUS_PROCESSED)
@@ -55,11 +54,18 @@ class VerlaSseGatewayConcurrencyTest {
                     return List.of(replayRow);
                 });
 
+        when(inboxRepository.latestDelivery(CONVERSATION_ID)).thenReturn(100L);
+        when(inboxRepository.findReplayByConversation(CONVERSATION_ID, 100L, 200)).thenReturn(List.of(
+                VerlaEventInbox.builder().id(100L).deliverySeq(101L).conversationId(CONVERSATION_ID)
+                        .eventType("ASSIGNMENT_AGENT_FLOW_COMPLETED").build()));
+        var leases = org.mockito.Mockito.mock(com.studyagent.api.sse.VerlaSseLeases.class);
+        org.mockito.Mockito.when(leases.open(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                .thenReturn("lease");
         VerlaSseGateway gateway = new VerlaSseGateway(
                 inboxRepository,
                 new ObjectMapper(),
                 new SimpleMeterRegistry(),
-                new VerlaSseProperties());
+                new VerlaSseProperties(), leases, mock(VerlaSseRedis.class));
 
         SseEmitter emitter;
         ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -68,11 +74,7 @@ class VerlaSseGatewayConcurrencyTest {
                     () -> gateway.register(CONVERSATION_ID, 99L, "user_1"));
             assertTrue(replayQueryEntered.await(5, TimeUnit.SECONDS));
 
-            gateway.publish(CONVERSATION_ID, VerlaSseEventPayload.builder()
-                    .id(101L)
-                    .type("ASSIGNMENT_AGENT_FLOW_COMPLETED")
-                    .conversationId(CONVERSATION_ID)
-                    .build());
+            gateway.onProgress(CONVERSATION_ID, 101L);
             allowReplayToContinue.countDown();
             emitter = registration.get(5, TimeUnit.SECONDS);
         } finally {

@@ -62,13 +62,13 @@ class DemoNoteServiceTest {
         when(repo.findLatestDraft("user_1")).thenReturn(Optional.empty());
         when(verlaConversationService.create(eq("user_1"), anyString(), anyString(), eq("NOTE_MAKER")))
                 .thenReturn(VerlaConversation.builder().id(VERLA_CONVERSATION_ID).build());
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         NoteConversation created = service.getOrCreateDraft("user_1", "zh-CN");
 
         assertEquals("draft", created.getStatus());
         assertEquals(VERLA_CONVERSATION_ID, created.getVerlaConversationId());
-        verify(repo).saveConversation(any(NoteConversation.class));
+        verify(repo).saveConversation(any(NoteConversation.class), any());
     }
 
     @Test
@@ -83,13 +83,13 @@ class DemoNoteServiceTest {
 
         assertEquals(NOTE_CONVERSATION_ID, reused.getId());
         verify(verlaConversationService, never()).create(any(), any(), any(), any());
-        verify(repo, never()).saveConversation(any(NoteConversation.class));
+        verify(repo, never()).saveConversation(any(NoteConversation.class), any());
     }
 
     @Test
     void first_turn_infers_source_type_and_records_query_as_first_message() {
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(draft()));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         NoteTurnPreparation prepared = service.prepareFirstTurn(
                 "user_1", NOTE_CONVERSATION_ID, null, "obj_9", null, "lecture.pdf",
@@ -119,7 +119,7 @@ class DemoNoteServiceTest {
     @Test
     void first_turn_persists_infographic_style_and_falls_back_to_classic() {
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(draft()));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         NoteConversation styled = service.prepareFirstTurn(
                 "user_1", NOTE_CONVERSATION_ID, "text", null, "材料", null,
@@ -136,7 +136,7 @@ class DemoNoteServiceTest {
     @Test
     void first_turn_persists_selected_features_and_normalizes_unknown() {
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(draft()));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         NoteConversation selected = service.prepareFirstTurn(
                 "user_1", NOTE_CONVERSATION_ID, "text", null, "材料", null,
@@ -160,13 +160,13 @@ class DemoNoteServiceTest {
     @Test
     void rename_title_updates_demo_and_mainline_titles() {
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(draft()));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         NoteConversation renamed = service.renameTitle(
                 "user_1", NOTE_CONVERSATION_ID, "  细胞呼吸复习笔记  ");
 
         assertEquals("细胞呼吸复习笔记", renamed.getTitle());
-        verify(repo).saveConversation(renamed);
+        verify(repo).saveConversation(renamed, DemoNoteRepository.Change.TITLE);
         verify(verlaConversationService).rename("user_1", VERLA_CONVERSATION_ID, "细胞呼吸复习笔记");
     }
 
@@ -177,14 +177,14 @@ class DemoNoteServiceTest {
         assertThrows(BusinessException.class,
                 () -> service.renameTitle("user_1", NOTE_CONVERSATION_ID, "   "));
 
-        verify(repo, never()).saveConversation(any(NoteConversation.class));
+        verify(repo, never()).saveConversation(any(NoteConversation.class), any());
         verify(verlaConversationService, never()).rename(any(), any(), any());
     }
 
     @Test
     void first_turn_syncs_the_filename_to_the_mainline_conversation_title() {
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(draft()));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         service.prepareFirstTurn("user_1", NOTE_CONVERSATION_ID, "file", "obj_9", null, "lecture.pdf",
                 null, null, null, null);
@@ -196,7 +196,7 @@ class DemoNoteServiceTest {
     @Test
     void first_turn_without_filename_keeps_the_mainline_title_untouched() {
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(draft()));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         // 没有文件名 → demo title 仍是「未命名笔记」占位，没必要写主线
         service.prepareFirstTurn("user_1", NOTE_CONVERSATION_ID, "file", "obj_9", null, null,
@@ -210,7 +210,7 @@ class DemoNoteServiceTest {
         NoteConversation conversation = draft();
         conversation.setStatus("completed");
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(conversation));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         service.prepareFollowUpTurn("user_1", NOTE_CONVERSATION_ID, "再补充一点");
 
@@ -220,7 +220,7 @@ class DemoNoteServiceTest {
     @Test
     void first_turn_with_blank_query_records_no_message() {
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(draft()));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         service.prepareFirstTurn("user_1", NOTE_CONVERSATION_ID, "file", "obj_9", null, "a.pdf",
                 null, null, null, "   ");
@@ -232,7 +232,7 @@ class DemoNoteServiceTest {
     @Test
     void first_turn_normalizes_text_source_and_default_goal() {
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(draft()));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         NoteConversation textNote = service.prepareFirstTurn(
                 "user_1", NOTE_CONVERSATION_ID, null, null, "  一段材料  ", null, null, null, null, null)
@@ -250,7 +250,7 @@ class DemoNoteServiceTest {
     @Test
     void first_turn_accepts_youtube_source_and_stores_url() {
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(draft()));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         NoteConversation note = service.prepareFirstTurn(
                 "user_1", NOTE_CONVERSATION_ID, "youtube", null,
@@ -281,7 +281,7 @@ class DemoNoteServiceTest {
     @Test
     void first_turn_keeps_free_text_learning_goal() {
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(draft()));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         NoteConversation note = service.prepareFirstTurn(
                 "user_1", NOTE_CONVERSATION_ID, "text", null, "材料", null, null,
@@ -297,7 +297,7 @@ class DemoNoteServiceTest {
         conv.setId(NOTE_CONVERSATION_ID);
         conv.setVerlaConversationId(3403L);
         when(repo.findByVerlaConversationId(3403L)).thenReturn(Optional.of(conv));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         service.applyExtras(3403L, "{\"label\":\"root\"}", "# blog\n\nbody",
                 "{\"questions\":[]}", "https://oss.test/note.png");
@@ -306,7 +306,7 @@ class DemoNoteServiceTest {
         assertEquals("# blog\n\nbody", conv.getBlogMd());
         assertEquals("{\"questions\":[]}", conv.getQuizJson());
         assertEquals("https://oss.test/note.png", conv.getInfographicUrl());
-        verify(repo).saveConversation(conv);
+        verify(repo).saveConversation(org.mockito.ArgumentMatchers.same(conv), any());
     }
 
     @Test
@@ -315,7 +315,7 @@ class DemoNoteServiceTest {
 
         service.applyExtras(9999L, "{}", "blog", null, null);
 
-        verify(repo, never()).saveConversation(any(NoteConversation.class));
+        verify(repo, never()).saveConversation(any(NoteConversation.class), any());
     }
 
     @Test
@@ -365,7 +365,7 @@ class DemoNoteServiceTest {
         NoteConversation conversation = draft();
         conversation.setStatus("completed");
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(conversation));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
         when(repo.listRecentMessages(NOTE_CONVERSATION_ID, 20))
                 .thenReturn(List.of(message("user", "第一轮问题"), message("assistant", "第一轮回答")));
 
@@ -428,7 +428,7 @@ class DemoNoteServiceTest {
         conversation.setNoteMd("旧正文");
         conversation.setNoteVersion(2L);
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(conversation));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         NoteConversation saved = service.saveUserNote("user_1", NOTE_CONVERSATION_ID, "手改后的正文", 2L);
         assertEquals("手改后的正文", saved.getNoteMd());
@@ -446,7 +446,7 @@ class DemoNoteServiceTest {
         conversation.setStatus("generating");
         conversation.setNoteVersion(1L);
         when(repo.findByVerlaConversationId(VERLA_CONVERSATION_ID)).thenReturn(Optional.of(conversation));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         // 用户手改过一版（库为 1），AI 回显自己的号（例如 2）：以库为准 → 2
         service.applyArtifactCommit(VERLA_CONVERSATION_ID, "# 新生成的笔记", 2L);
@@ -474,7 +474,7 @@ class DemoNoteServiceTest {
         NoteConversation conversation = draft();
         conversation.setStatus("generating");
         when(repo.findByVerlaConversationId(VERLA_CONVERSATION_ID)).thenReturn(Optional.of(conversation));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         service.completeTurn(VERLA_CONVERSATION_ID, "  这是回答  ");
 
@@ -492,7 +492,7 @@ class DemoNoteServiceTest {
         NoteConversation conversation = draft();
         conversation.setStatus("generating");
         when(repo.findByVerlaConversationId(VERLA_CONVERSATION_ID)).thenReturn(Optional.of(conversation));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         service.completeTurn(VERLA_CONVERSATION_ID, "   ");
 
@@ -583,7 +583,7 @@ class DemoNoteServiceTest {
         conversation.setNoteMd("# 主题\n\n## 要点\n- 旧\n\n## 小结");
         conversation.setNoteVersion(3L);
         when(repo.findByVerlaConversationId(VERLA_CONVERSATION_ID)).thenReturn(Optional.of(conversation));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         service.savePendingProposal(VERLA_CONVERSATION_ID,
                 oneHunkProposal("np_1", 3L, "# 主题\n\n## 要点\n- 新\n\n## 小结"));
@@ -608,7 +608,7 @@ class DemoNoteServiceTest {
                 oneHunkProposal("np_old", 2L, "# 主题\n\n## 要点\n- 新"));
 
         assertNull(conversation.getPendingProposalJson());
-        verify(repo, never()).saveConversation(any(NoteConversation.class));
+        verify(repo, never()).saveConversation(any(NoteConversation.class), any());
     }
 
     @Test
@@ -620,7 +620,7 @@ class DemoNoteServiceTest {
         conversation.setPendingProposalJson(
                 toJson(oneHunkProposal("np_1", 3L, "# 主题\n\n## 要点\n- 新\n\n## 小结")));
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(conversation));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         NoteConversation result = service.commitProposal("user_1", NOTE_CONVERSATION_ID, "np_1", 3L,
                 List.of(Map.of("hunkId", "h1", "status", "accepted")));
@@ -638,7 +638,7 @@ class DemoNoteServiceTest {
         conversation.setPendingProposalJson(
                 toJson(oneHunkProposal("np_1", 3L, "# 主题\n\n## 要点\n- 新\n\n## 小结")));
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(conversation));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         NoteConversation result = service.commitProposal("user_1", NOTE_CONVERSATION_ID, "np_1", 3L,
                 List.of(Map.of("hunkId", "h1", "status", "rejected")));
@@ -663,7 +663,7 @@ class DemoNoteServiceTest {
                 hunk("h2", "## B\n- 旧B", "## B\n- 新B", "## B\n- 旧B", "\n\n", "")));
         conversation.setPendingProposalJson(toJson(body));
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(conversation));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         NoteConversation result = service.commitProposal("user_1", NOTE_CONVERSATION_ID, "np_2", 1L, List.of(
                 Map.of("hunkId", "h1", "status", "accepted"),
@@ -690,7 +690,7 @@ class DemoNoteServiceTest {
                 sectionHunk("h2", "B", "## B\n- 旧B", "## B\n- 新B")));
         conversation.setPendingProposalJson(toJson(body));
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(conversation));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         NoteConversation result = service.commitProposal("user_1", NOTE_CONVERSATION_ID, "np_fmt", 1L, List.of(
                 Map.of("hunkId", "h1", "status", "accepted"),
@@ -770,7 +770,7 @@ class DemoNoteServiceTest {
         NoteConversation conversation = draft();
         conversation.setTitle("Biz Ethics SP 2025.pdf");
         when(repo.findByVerlaConversationId(VERLA_CONVERSATION_ID)).thenReturn(Optional.of(conversation));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         service.applyGeneratedTitle(VERLA_CONVERSATION_ID, "  Business Ethics Memo Guidelines  ");
 
@@ -789,7 +789,7 @@ class DemoNoteServiceTest {
 
         service.applyGeneratedTitle(VERLA_CONVERSATION_ID, "   ");
 
-        verify(repo, never()).saveConversation(any(NoteConversation.class));
+        verify(repo, never()).saveConversation(any(NoteConversation.class), any());
         verify(verlaConversationService, never()).rename(any(), any(), any());
         assertEquals("generating", conversation.getStatus());
         assertEquals(3L, conversation.getNoteVersion());
@@ -803,7 +803,7 @@ class DemoNoteServiceTest {
         // 用「好不好看」的失败把整条会话卡住）
         service.applyGeneratedTitle(VERLA_CONVERSATION_ID, "Some Title");
 
-        verify(repo, never()).saveConversation(any(NoteConversation.class));
+        verify(repo, never()).saveConversation(any(NoteConversation.class), any());
     }
 
     @Test
@@ -845,7 +845,7 @@ class DemoNoteServiceTest {
                 + "{\"id\":\"q3\",\"type\":\"short_answer\",\"score\":15,\"question\":\"Q3\",\"referenceAnswer\":\"Ref\"}"
                 + "]}");
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(conv));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         DemoNoteService.QuizSubmissionResult res = service.submitQuizAttempt(
                 "user_1", NOTE_CONVERSATION_ID,
@@ -869,7 +869,7 @@ class DemoNoteServiceTest {
                 + "{\"id\":\"q1\",\"type\":\"multiple_choice\",\"score\":9,\"question\":\"Q1\",\"options\":[\"A\",\"B\",\"C\",\"D\"],\"answerIndices\":[0,2]}"
                 + "]}");
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(conv));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         DemoNoteService.QuizSubmissionResult res = service.submitQuizAttempt(
                 "user_1", NOTE_CONVERSATION_ID, Map.of("q1", List.of(2, 0)), 15);
@@ -884,6 +884,22 @@ class DemoNoteServiceTest {
     }
 
     @Test
+    void anonymousFailureAndMismatchedResultCannotOverwriteCurrentAttempt() {
+        NoteConversation conv = draft();
+        String grading = "{\"attemptId\":\"new\",\"status\":\"GRADING\"}";
+        conv.setQuizAttemptJson(grading);
+        when(repo.findByVerlaConversationId(VERLA_CONVERSATION_ID)).thenReturn(Optional.of(conv));
+        service.markQuizAttemptFailed(VERLA_CONVERSATION_ID, null, "late cancel");
+        assertEquals(grading, conv.getQuizAttemptJson());
+        service.applyQuizAttemptResult(VERLA_CONVERSATION_ID, "{\"attemptId\":\"old\",\"status\":\"GRADED\"}", "new");
+        assertEquals(grading, conv.getQuizAttemptJson());
+        String graded = "{\"attemptId\":\"new\",\"status\":\"GRADED\"}";
+        service.applyQuizAttemptResult(VERLA_CONVERSATION_ID, graded, "new");
+        service.markQuizAttemptFailed(VERLA_CONVERSATION_ID, "new", "late failure");
+        assertEquals(graded, conv.getQuizAttemptJson());
+    }
+
+    @Test
     void apply_and_fail_quiz_attempt_guard_against_stale_or_cleared_attempts() throws Exception {
         NoteConversation conv = draft();
         conv.setStatus("completed");
@@ -891,16 +907,16 @@ class DemoNoteServiceTest {
                 + "\"results\":{\"q1\":{\"correct\":true,\"earnedScore\":10,\"maxScore\":10},"
                 + "\"q2\":{\"pending\":true,\"earnedScore\":0,\"maxScore\":15}}}");
         when(repo.findByVerlaConversationId(VERLA_CONVERSATION_ID)).thenReturn(Optional.of(conv));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         // 不匹配的旧 attemptId 被忽略
         service.applyQuizAttemptResult(VERLA_CONVERSATION_ID,
                 "{\"attemptId\":\"att_old\",\"status\":\"GRADED\"}", "att_old");
-        verify(repo, never()).saveConversation(any(NoteConversation.class));
+        verify(repo, never()).saveConversation(any(NoteConversation.class), any());
 
         // 匹配时落 FAILED 且保留客观题得分与主会话 completed 状态
         service.markQuizAttemptFailed(VERLA_CONVERSATION_ID, "att_current", "grader timeout");
-        verify(repo).saveConversation(conv);
+        verify(repo).saveConversation(org.mockito.ArgumentMatchers.same(conv), any());
         Map<?, ?> failed = new ObjectMapper().readValue(conv.getQuizAttemptJson(), Map.class);
         assertEquals("FAILED", failed.get("status"));
         assertEquals(10, failed.get("earnedScore"));
@@ -914,7 +930,7 @@ class DemoNoteServiceTest {
         DemoNoteService serviceWithAtt = new DemoNoteService(
                 repo, verlaConversationService, new ObjectMapper(), analyticsService, attRepo);
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(draft()));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
         when(attRepo.findByObjectId("att_main")).thenReturn(VerlaAttachment.builder().objectId("att_main").userId("user_1").build());
         when(attRepo.findByObjectId("att_rubric")).thenReturn(VerlaAttachment.builder().objectId("att_rubric").userId("user_1").build());
         when(attRepo.findByObjectId("att_foreign")).thenReturn(VerlaAttachment.builder().objectId("att_foreign").userId("other_user").build());
@@ -947,7 +963,7 @@ class DemoNoteServiceTest {
                 + "{\"id\":\"q2\",\"type\":\"fill_blank\",\"score\":10,\"question\":\"Q2\",\"answer\":\"ATP\"}"
                 + "]}");
         when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(conv));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         DemoNoteService.QuizSubmissionResult res = service.submitQuizAttempt(
                 "user_1", NOTE_CONVERSATION_ID, Map.of("q1", 0, "q2", "ATP"), 20);
@@ -965,7 +981,7 @@ class DemoNoteServiceTest {
         conv.setQuizJson("{\"questions\":[{\"id\":\"q1\",\"type\":\"single_choice\",\"question\":\"Old Q1\",\"options\":[\"A\",\"B\",\"C\",\"D\"],\"answerIndex\":0}]}");
         conv.setQuizAttemptJson("{\"attemptId\":\"att_1\",\"status\":\"GRADED\"}");
         when(repo.findByVerlaConversationId(VERLA_CONVERSATION_ID)).thenReturn(Optional.of(conv));
-        when(repo.saveConversation(any(NoteConversation.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(repo.saveConversation(any(NoteConversation.class), any())).thenAnswer(inv -> inv.getArgument(0));
 
         NoteConversation updated = service.appendQuizQuestions(
                 VERLA_CONVERSATION_ID,

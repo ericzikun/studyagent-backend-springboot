@@ -16,6 +16,7 @@ import com.studyagent.service.application.verla.VerlaConversationService;
 import com.studyagent.service.domain.demo.note.NoteConversation;
 import com.studyagent.service.domain.demo.note.NoteMessage;
 import com.studyagent.service.domain.demo.note.repo.DemoNoteRepository;
+import com.studyagent.service.domain.demo.note.repo.DemoNoteRepository.Change;
 import com.studyagent.service.domain.verla.VerlaAttachment;
 import com.studyagent.service.domain.verla.repo.VerlaAttachmentRepository;
 import lombok.extern.slf4j.Slf4j;
@@ -172,7 +173,7 @@ public class DemoNoteService {
         if (draft != null) {
             if (draft.getVerlaConversationId() == null) {
                 draft.setVerlaConversationId(linkVerlaConversation(clerkUserId, draft.getTitle()));
-                draft = repo.saveConversation(draft);
+                draft = repo.saveConversation(draft, Change.LINK);
             }
             return draft;
         }
@@ -237,7 +238,7 @@ public class DemoNoteService {
         LocalDateTime now = LocalDateTime.now();
         c.setCreatedAt(now);
         c.setUpdatedAt(now);
-        return repo.saveConversation(c);
+        return repo.saveConversation(c, Change.CREATE);
     }
 
     /**
@@ -383,7 +384,7 @@ public class DemoNoteService {
         // 新一轮生成重新计数：旧版本基线对本次结果不再有意义
         c.setNoteVersion(0L);
         c.setStatus(STATUS_GENERATING);
-        repo.saveConversation(c);
+        repo.saveConversation(c, Change.FIRST_TURN);
         syncMainlineTitle(clerkUserId, c);
 
         repo.deleteMessages(c.getId());
@@ -410,7 +411,7 @@ public class DemoNoteService {
         List<Map<String, Object>> history = buildHistory(c.getId());
         appendMessage(c, NoteMessage.ROLE_USER, NoteMessage.TYPE_TEXT, text);
         c.setStatus(STATUS_GENERATING);
-        repo.saveConversation(c);
+        repo.saveConversation(c, Change.STATUS);
         return NoteTurnPreparation.builder().conversation(c).history(history).build();
     }
 
@@ -760,7 +761,7 @@ public class DemoNoteService {
             log.info("[Notes] pending proposal replaced verlaConvId={}", verlaConversationId);
         }
         c.setPendingProposalJson(proposalJson);
-        repo.saveConversation(c);
+        repo.saveConversation(c, Change.PROPOSAL);
         log.info("[Notes] proposal staged verlaConvId={} baseVersion={}", verlaConversationId, baseVersion);
     }
 
@@ -804,7 +805,7 @@ public class DemoNoteService {
         if (accepted.isEmpty()) {
             // 全拒绝：什么都不改，只把待审清掉
             c.setPendingProposalJson(null);
-            repo.saveConversation(c);
+            repo.saveConversation(c, Change.PROPOSAL);
             log.info("[Notes] proposal rejected verlaConvId={} hunks={}",
                     c.getVerlaConversationId(), changes.size());
             return c;
@@ -829,7 +830,7 @@ public class DemoNoteService {
         c.setPendingProposalJson(null);
         c.setStatus(STATUS_COMPLETED);
         c.setUpdatedAt(LocalDateTime.now());
-        repo.saveConversation(c);
+        repo.saveConversation(c, Change.ACCEPT);
         log.info("[Notes] proposal committed verlaConvId={} accepted={}/{} version={}",
                 c.getVerlaConversationId(), accepted.size(), changes.size(), c.getNoteVersion());
         return c;
@@ -1065,7 +1066,7 @@ public class DemoNoteService {
         }
         String next = truncate(trimmed, TITLE_MAX_LENGTH);
         c.setTitle(next);
-        repo.saveConversation(c);
+        repo.saveConversation(c, Change.TITLE);
         syncMainlineTitle(c.getClerkUserId(), c);
         log.info("[Notes] generated title applied verlaConvId={} title={}", verlaConversationId, next);
     }
@@ -1084,7 +1085,7 @@ public class DemoNoteService {
         }
         c.setTitle(next);
         c.setUpdatedAt(LocalDateTime.now());
-        repo.saveConversation(c);
+        repo.saveConversation(c, Change.TITLE);
         syncMainlineTitle(clerkUserId, c);
         return c;
     }
@@ -1112,7 +1113,7 @@ public class DemoNoteService {
         }
         // 手改也是「上次编辑」：不刷新 updatedAt 的话顶栏会一直停在首轮生成时间。
         c.setUpdatedAt(LocalDateTime.now());
-        return repo.saveConversation(c);
+        return repo.saveConversation(c, Change.NOTE);
     }
 
     /**
@@ -1126,7 +1127,7 @@ public class DemoNoteService {
         }
         c.setStudyGuideMd(contentMd);
         c.setUpdatedAt(LocalDateTime.now());
-        return repo.saveConversation(c);
+        return repo.saveConversation(c, Change.GUIDE);
     }
 
     /**
@@ -1152,7 +1153,7 @@ public class DemoNoteService {
         // 正文就绪不等于回合完成：extras（导图/播客/测验/知识图）还在生成，
         // 此时置 completed 会让前端把“extras 未到”误判成失败。完成态由
         // NOTE_TURN_COMPLETED -> completeTurn 统一收口。
-        repo.saveConversation(c);
+        repo.saveConversation(c, Change.NOTE);
         if (reportedVersionNo != null && reportedVersionNo != next) {
             // 对账：不一致通常意味着用户在 AI 回合中途手改过（AI 与用户各自推进版本）
             log.warn("[Notes] artifact version reconciled verlaConvId={} pyVersion={} dbVersion={}",
@@ -1220,7 +1221,7 @@ public class DemoNoteService {
         }
         // 音频 reaper 用 updated_at 判断 PROCESSING 是否过旧；extras 是新活动，必须刷新。
         c.setUpdatedAt(LocalDateTime.now());
-        repo.saveConversation(c);
+        repo.saveConversation(c, Change.EXTRAS);
         log.info("[Notes] extras saved verlaConvId={} mindmap={} blogChars={} quizChars={} infographic={} audioStatus={}",
                 verlaConversationId, c.getMindmapJson() != null,
                 c.getBlogMd() == null ? 0 : c.getBlogMd().length(),
@@ -1283,7 +1284,7 @@ public class DemoNoteService {
         }
         c.setQuizJson(writeJson(Map.of("questions", existing), "quiz questions"));
         c.setUpdatedAt(LocalDateTime.now());
-        repo.saveConversation(c);
+        repo.saveConversation(c, Change.QUIZ);
         log.info("[Notes] quiz questions appended verlaConvId={} added={} total={}",
                 verlaConversationId, added, existing.size());
         return c;
@@ -1418,7 +1419,7 @@ public class DemoNoteService {
         String json = writeJson(attempt, "quiz attempt");
         c.setQuizAttemptJson(json);
         c.setUpdatedAt(LocalDateTime.now());
-        repo.saveConversation(c);
+        repo.saveConversation(c, Change.ATTEMPT);
         log.info("[Notes] quiz submitted demoId={} attemptId={} status={} objectiveEarned={}/{}",
                 c.getId(), attemptId, attempt.get("status"), earnedScore, totalScore);
         return new QuizSubmissionResult(c, needsAiGrading, attemptId);
@@ -1430,7 +1431,7 @@ public class DemoNoteService {
         NoteConversation c = getOwned(clerkUserId, conversationId);
         c.setQuizAttemptJson(null);
         c.setUpdatedAt(LocalDateTime.now());
-        repo.saveConversation(c);
+        repo.saveConversation(c, Change.ATTEMPT);
         log.info("[Notes] quiz attempt cleared demoId={}", c.getId());
         return c;
     }
@@ -1449,19 +1450,21 @@ public class DemoNoteService {
             log.warn("[Notes] quiz attempt dropped: no note conversation for verlaConvId={}", verlaConversationId);
             return;
         }
-        String currentAttemptId = extractAttemptId(c.getQuizAttemptJson());
-        String targetAttemptId = blankToNull(incomingAttemptId);
-        if (targetAttemptId == null) {
-            targetAttemptId = extractAttemptId(incomingAttemptJson);
+        Map<String, Object> current = safeReadJson(c.getQuizAttemptJson());
+        if (current == null || !QUIZ_ATTEMPT_STATUS_GRADING.equals(current.get("status"))) {
+            return;
         }
-        if (currentAttemptId == null || targetAttemptId == null || !currentAttemptId.equals(targetAttemptId)) {
+        String currentAttemptId = blankToNull(str(current.get("attemptId")));
+        String targetAttemptId = extractAttemptId(incomingAttemptJson);
+        if (currentAttemptId == null || !currentAttemptId.equals(targetAttemptId)
+                || (blankToNull(incomingAttemptId) != null && !currentAttemptId.equals(incomingAttemptId))) {
             log.info("[Notes] stale quiz attempt ignored verlaConvId={} currentAttemptId={} incomingAttemptId={}",
                     verlaConversationId, currentAttemptId, targetAttemptId);
             return;
         }
         c.setQuizAttemptJson(incomingAttemptJson);
         c.setUpdatedAt(LocalDateTime.now());
-        repo.saveConversation(c);
+        repo.saveConversation(c, Change.ATTEMPT);
         log.info("[Notes] quiz attempt graded verlaConvId={} attemptId={}", verlaConversationId, targetAttemptId);
     }
 
@@ -1481,7 +1484,8 @@ public class DemoNoteService {
         }
         String currentAttemptId = blankToNull(str(attempt.get("attemptId")));
         String targetAttemptId = blankToNull(incomingAttemptId);
-        if (currentAttemptId == null || (targetAttemptId != null && !currentAttemptId.equals(targetAttemptId))) {
+        if (!QUIZ_ATTEMPT_STATUS_GRADING.equals(attempt.get("status"))
+                || currentAttemptId == null || !currentAttemptId.equals(targetAttemptId)) {
             log.info("[Notes] stale quiz attempt failure ignored verlaConvId={} currentAttemptId={} incomingAttemptId={}",
                     verlaConversationId, currentAttemptId, targetAttemptId);
             return;
@@ -1515,7 +1519,7 @@ public class DemoNoteService {
         }
         c.setQuizAttemptJson(writeJson(attempt, "quiz attempt failure"));
         c.setUpdatedAt(LocalDateTime.now());
-        repo.saveConversation(c);
+        repo.saveConversation(c, Change.ATTEMPT);
         log.warn("[Notes] quiz attempt marked FAILED verlaConvId={} attemptId={} reason={}",
                 verlaConversationId, currentAttemptId, reason);
     }
@@ -1538,6 +1542,7 @@ public class DemoNoteService {
     }
 
     private Map<String, Object> safeReadJson(String raw) {
+        if (raw == null || raw.isBlank()) return null;
         try {
             return objectMapper.readValue(raw, new TypeReference<Map<String, Object>>() {});
         } catch (JsonProcessingException e) {
@@ -1730,7 +1735,7 @@ public class DemoNoteService {
             c.setInfographicStatus(normalizeInfographicStatus(status));
         }
         c.setUpdatedAt(LocalDateTime.now());
-        repo.saveConversation(c);
+        repo.saveConversation(c, Change.INFOGRAPHIC);
         log.info("[Notes] infographic status verlaConvId={} status={} url={}",
                 verlaConversationId, c.getInfographicStatus(), c.getInfographicUrl() != null);
         return c;
@@ -1754,7 +1759,7 @@ public class DemoNoteService {
         }
         c.setBlogAudioStatus(BLOG_AUDIO_READY);
         c.setBlogAudioJson(manifestJson);
-        repo.saveConversation(c);
+        repo.saveConversation(c, Change.AUDIO);
     }
 
     /**
@@ -1779,7 +1784,7 @@ public class DemoNoteService {
         }
         c.setBlogAudioStatus(BLOG_AUDIO_FAILED);
         c.setBlogAudioJson(null);
-        repo.saveConversation(c);
+        repo.saveConversation(c, Change.AUDIO);
         log.warn("[Notes] blog audio FAILED demoId={} reason={}", conversationId, reason);
     }
 
@@ -1815,7 +1820,7 @@ public class DemoNoteService {
             c.setInfographicStatus(INFOGRAPHIC_STATUS_FAILED);
         }
         c.setStatus(STATUS_COMPLETED);
-        repo.saveConversation(c);
+        repo.saveConversation(c, Change.FINISH);
         Map<String, Object> props = new HashMap<>();
         props.put("note_version", c.getNoteVersion());
         props.put("note_chars", c.getNoteMd() == null ? 0 : c.getNoteMd().length());
@@ -1843,7 +1848,7 @@ public class DemoNoteService {
                     && (c.getInfographicUrl() == null || c.getInfographicUrl().isBlank())) {
                 c.setInfographicStatus(INFOGRAPHIC_STATUS_FAILED);
             }
-            repo.saveConversation(c);
+            repo.saveConversation(c, Change.FINISH);
             if (firstFailure) {
                 Map<String, Object> props = new HashMap<>();
                 props.put("note_version", c.getNoteVersion());

@@ -13,7 +13,7 @@ import java.util.Map;
  * <p>
  * 字段对齐 docs/verla-Java侧MVP技术方案.md §13.4。\
  * <ul>
- *   <li>{@code id}：用 verla_event_inbox.id（conv 维度全局递增），即 SSE event id；</li>
+ *   <li>{@code id}：用 verla_event_inbox.delivery_seq（会话内递增），即 SSE event id；</li>
  *   <li>{@code type}：原始 envelope.eventType；</li>
  *   <li>{@code conversationId/turnId/sessionId}：路由到前端 UI 节点；</li>
  *   <li>{@code stepId/stepSeq}：流式增量定位；</li>

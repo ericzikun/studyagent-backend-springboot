@@ -26,6 +26,12 @@ public class VerlaEditorAssetRepositoryImpl
     }
 
     @Override
+    public VerlaEditorAsset findByAssetIdForUpdate(String assetId) {
+        VerlaEditorAssetEntity row = baseMapper.selectByAssetIdForUpdate(assetId);
+        return row == null ? null : toDomain(row);
+    }
+
+    @Override
     public VerlaEditorAsset findByAssetId(String assetId) {
         VerlaEditorAssetEntity entity = baseMapper.selectByAssetId(assetId);
         return entity == null ? null : toDomain(entity);

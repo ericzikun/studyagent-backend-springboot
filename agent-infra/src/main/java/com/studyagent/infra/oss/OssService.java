@@ -22,6 +22,7 @@ import org.springframework.stereotype.Service;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.InputStream;
+import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 
@@ -366,6 +367,36 @@ public class OssService implements OssStorageService, KnowledgeImageStorage {
             return false;
         } catch (Exception e) {
             log.error("[OSS] Verla putBytesAtKey failed key={}", ossKey, e);
+            return false;
+        }
+    }
+
+    // 整轨 WAV 可达几十 MB，使用 SDK 文件传输，避免全量加载到堆。
+    @Override
+    public boolean putFileAtKey(String key, Path file) {
+        if (!isEnabled()) {
+            return false;
+        }
+        try {
+            ossClient.putObject(ossConfig.getBucketName(), key, file.toFile());
+            return true;
+        } catch (OSSException | ClientException e) {
+            log.warn("OSS upload failed key={} error={}", key, e.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    @Override
+    public boolean downloadToFile(String key, Path target) {
+        if (!isEnabled()) {
+            return false;
+        }
+        try {
+            ossClient.getObject(new com.aliyun.oss.model.GetObjectRequest(ossConfig.getBucketName(), key),
+                    target.toFile());
+            return true;
+        } catch (OSSException | ClientException e) {
+            log.warn("OSS download failed key={} error={}", key, e.getClass().getSimpleName());
             return false;
         }
     }

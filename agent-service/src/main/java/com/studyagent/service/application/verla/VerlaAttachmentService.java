@@ -109,7 +109,8 @@ public class VerlaAttachmentService {
     private String allowedMimesRaw;
 
     private Set<String> allowedMimes;
-    private Cache<String, UploadTicket> uploadTickets;
+    private final VerlaUploadTickets tickets;
+    private final VerlaUploadTransaction uploads;
     /** 上传后短暂保留字节，供 artifact handler 直接读取，避免回读 OSS/文件的可靠性问题。TTL 10 min。 */
     private Cache<String, byte[]> uploadedContentCache;
 
@@ -117,7 +118,10 @@ public class VerlaAttachmentService {
                                   VerlaAttachmentRepository attachmentRepository,
                                   MqOutboxService mqOutboxService,
                                   OssStorageService ossStorageService,
-                                  EntitlementService entitlementService) {
+                                  EntitlementService entitlementService,
+                                  VerlaUploadTickets tickets, VerlaUploadTransaction uploads) {
+        this.uploads = uploads;
+        this.tickets = tickets;
         this.conversationService = conversationService;
         this.attachmentRepository = attachmentRepository;
         this.mqOutboxService = mqOutboxService;
@@ -136,10 +140,6 @@ public class VerlaAttachmentService {
         } else {
             allowedMimes = Set.of();
         }
-        uploadTickets = Caffeine.newBuilder()
-                .expireAfterWrite(Duration.ofSeconds(Math.max(60, signTtlSeconds)))
-                .maximumSize(20_000)
-                .build();
         uploadedContentCache = Caffeine.newBuilder()
                 .expireAfterWrite(Duration.ofMinutes(10))
                 .maximumSize(500)
@@ -269,8 +269,7 @@ public class VerlaAttachmentService {
                 .build();
         attachmentRepository.save(row);
 
-        Instant exp = Instant.now().plusSeconds(signTtlSeconds);
-        uploadTickets.put(objectId, new UploadTicket(clerkUserId, uploadToken, exp));
+        tickets.issue("attachment:" + objectId, clerkUserId, uploadToken, signTtlSeconds);
 
         log.info("[Verla/attachment/V2] sign objectId={} conv={} sessionId={} ossKey={} origin={}", objectId, conversationId, sessionId, ossKey, normalizedOrigin);
 
@@ -291,19 +290,17 @@ public class VerlaAttachmentService {
             throws IOException {
         requireOssConfigured();
         ensureUser(clerkUserId);
-        UploadTicket ticket = requireTicket(objectId, clerkUserId, uploadToken);
-        uploadContentForUser(clerkUserId, objectId, rawIn, ticket);
+        requireTicket(objectId, clerkUserId, uploadToken);
+        uploadContentForUser(clerkUserId, objectId, rawIn);
     }
 
     public void uploadContentForInternal(String objectId, String uploadToken, InputStream rawIn)
             throws IOException {
         requireOssConfigured();
-        VerlaAttachment att = getForInternal(objectId);
-        UploadTicket ticket = requireTicket(objectId, att.getUserId(), uploadToken);
-        uploadContentForUser(att.getUserId(), objectId, rawIn, ticket);
+        uploadContentForUser(tickets.requireOwner("attachment:" + objectId, uploadToken), objectId, rawIn);
     }
 
-    private void uploadContentForUser(String clerkUserId, String objectId, InputStream rawIn, UploadTicket ticket)
+    private void uploadContentForUser(String clerkUserId, String objectId, InputStream rawIn)
             throws IOException {
         VerlaAttachment att = attachmentRepository.findByObjectId(objectId);
         if (att == null) {
@@ -311,6 +308,17 @@ public class VerlaAttachmentService {
         }
         if (!att.getUserId().equals(clerkUserId)) {
             throw new BusinessException(ApiCode.NO_PERMISSION);
+        }
+        byte[] body = readFullyLimited(rawIn, att.getSizeBytes());
+        String checksum = sha256Hex(body);
+        uploads.execute(() -> storePendingUpload(clerkUserId, objectId, body, checksum));
+        uploadedContentCache.put(objectId, body);
+    }
+
+    private void storePendingUpload(String clerkUserId, String objectId, byte[] body, String checksum) throws IOException {
+        VerlaAttachment att = attachmentRepository.findByObjectIdForUpdate(objectId);
+        if (att == null || !clerkUserId.equals(att.getUserId())) {
+            throw new BusinessException(ApiCode.TASK_NOT_FOUND, "attachment");
         }
         if (!VerlaAttachmentStatus.UPLOADED.name().equals(att.getStatus())) {
             throw new BusinessException(ApiCode.PARAM_ERROR, "attachment not in UPLOADED state");
@@ -322,11 +330,7 @@ public class VerlaAttachmentService {
             throw new BusinessException(ApiCode.INTERNAL_ERROR, "ossKey missing on attachment row");
         }
 
-        byte[] body = readFullyLimited(rawIn, att.getSizeBytes());
-        String checksum = sha256Hex(body);
-
         storeUploadContent(att, body, checksum);
-        uploadTickets.put(objectId, ticket);
     }
 
     private void storeUploadContent(VerlaAttachment att, byte[] body, String checksum) throws IOException {
@@ -353,7 +357,6 @@ public class VerlaAttachmentService {
                 .checksumSha256(checksum)
                 .build());
 
-        uploadedContentCache.put(objectId, body);
         log.info("[Verla/attachment/V2] content stored objectId={} bytes={} uri={}", objectId, body.length, storageUri);
     }
 
@@ -361,7 +364,6 @@ public class VerlaAttachmentService {
      * Resumes the browser upload using the authenticated owner and persisted sign record.
      * Read the body before taking the row lock so a slow transfer does not hold the lock.
      */
-    @Transactional(rollbackFor = IOException.class)
     public void uploadAssignmentContent(String userId, String objectId, InputStream body) throws IOException {
         requireOssConfigured();
         VerlaAttachment attachment = getOwned(userId, objectId);
@@ -369,7 +371,12 @@ public class VerlaAttachmentService {
         conversationService.loadWritable(userId, attachment.getConversationId());
         byte[] bytes = readFullyLimited(body, attachment.getSizeBytes());
 
-        attachment = getAssignmentUploadForUpdate(userId, objectId);
+        String checksum = sha256Hex(bytes);
+        uploads.execute(() -> storeAssignmentUpload(userId, objectId, bytes, checksum));
+    }
+
+    private void storeAssignmentUpload(String userId, String objectId, byte[] bytes, String checksum) throws IOException {
+        VerlaAttachment attachment = getAssignmentUploadForUpdate(userId, objectId);
         if (hasStoredContent(attachment)) {
             return;
         }
@@ -381,7 +388,8 @@ public class VerlaAttachmentService {
         if (attachment.getCreatedAt().isBefore(LocalDateTime.now().minusSeconds(Math.max(60L, signTtlSeconds)))) {
             entitlementService.assertCanReserveUserUpload(userId, attachment.getConversationId());
         }
-        storeUploadContent(attachment, bytes, sha256Hex(bytes));
+        storeUploadContent(attachment, bytes, checksum);
+        uploadedContentCache.put(objectId, bytes);
     }
 
     /** Returns false when the browser still needs to supply the file bytes. */
@@ -389,7 +397,8 @@ public class VerlaAttachmentService {
     public boolean recoverAssignmentUpload(String userId, String objectId) {
         VerlaAttachment attachment = getAssignmentUploadForUpdate(userId, objectId);
         conversationService.getOwned(userId, attachment.getConversationId());
-        if (!VerlaAttachmentStatus.UPLOADED.name().equals(attachment.getStatus())) {
+        if (attachment.getUploadParseSkipped() != null
+                || !VerlaAttachmentStatus.UPLOADED.name().equals(attachment.getStatus())) {
             return hasStoredContent(attachment);
         }
         requireAssignmentUpload(attachment);
@@ -438,9 +447,8 @@ public class VerlaAttachmentService {
     public VerlaAttachment finalizeUploadForInternal(String objectId, String uploadToken,
                                                      Long turnId, String clientChecksumSha256,
                                                      boolean skipAttachmentParse) {
-        VerlaAttachment att = getForInternal(objectId);
-        requireTicket(objectId, att.getUserId(), uploadToken);
-        return finalizeUploadForUser(att.getUserId(), objectId, turnId, clientChecksumSha256,
+        String owner = tickets.requireOwner("attachment:" + objectId, uploadToken);
+        return finalizeUploadForUser(owner, objectId, turnId, clientChecksumSha256,
                 skipAttachmentParse);
     }
 
@@ -448,7 +456,7 @@ public class VerlaAttachmentService {
                                                   Long turnId, String clientChecksumSha256,
                                                   boolean skipAttachmentParse) {
         return finalizeUploadForUser(clerkUserId, objectId, turnId, clientChecksumSha256, skipAttachmentParse,
-                attachmentRepository.findByObjectId(objectId));
+                attachmentRepository.findByObjectIdForUpdate(objectId));
     }
 
     private VerlaAttachment finalizeUploadForUser(String clerkUserId, String objectId,
@@ -460,6 +468,15 @@ public class VerlaAttachmentService {
         conversationService.getOwned(clerkUserId, att.getConversationId());
         if (!att.getUserId().equals(clerkUserId)) {
             throw new BusinessException(ApiCode.NO_PERMISSION);
+        }
+        if (att.getUploadParseSkipped() != null) {
+            if (att.getUploadParseSkipped() != skipAttachmentParse
+                    || (turnId != null && !turnId.equals(att.getTurnId()))
+                    || (StringUtils.hasText(clientChecksumSha256)
+                        && !clientChecksumSha256.trim().equalsIgnoreCase(att.getChecksumSha256()))) {
+                throw new BusinessException(ApiCode.PARAM_ERROR, "conflicting finalize");
+            }
+            return att;
         }
         if (!VerlaAttachmentStatus.UPLOADED.name().equals(att.getStatus())) {
             throw new BusinessException(ApiCode.PARAM_ERROR, "finalize requires UPLOADED status");
@@ -490,18 +507,16 @@ public class VerlaAttachmentService {
             throw new BusinessException(ApiCode.PARAM_ERROR, "checksum mismatch");
         }
 
-        if (turnId != null) {
-            attachmentRepository.updateByObjectIdSelective(VerlaAttachment.builder()
-                    .objectId(objectId)
-                    .turnId(turnId)
-                    .build());
-            att = attachmentRepository.findByObjectId(objectId);
-        }
+        att = attachmentRepository.updateByObjectIdSelective(VerlaAttachment.builder()
+                .objectId(objectId)
+                .turnId(turnId)
+                .uploadParseSkipped(skipAttachmentParse)
+                .build());
 
         VerlaConversation conv = conversationService.getOwned(clerkUserId, att.getConversationId());
 
         if (skipAttachmentParse) {
-            uploadTickets.invalidate(objectId);
+            tickets.deleteAfterCommit("attachment:" + objectId);
             log.info("[Verla/attachment/V2] finalize objectId={} → skip cmd.attachment.parse", objectId);
             return attachmentRepository.findByObjectId(objectId);
         }
@@ -549,7 +564,7 @@ public class VerlaAttachmentService {
         mqOutboxService.createVerlaCommand(env, commandExchange,
                 VerlaCommandAction.CMD_ATTACHMENT_PARSE.getCode());
 
-        uploadTickets.invalidate(objectId);
+        tickets.deleteAfterCommit("attachment:" + objectId);
         log.info("[Verla/attachment/V2] finalize objectId={} → PARSING + outbox cmd.attachment.parse", objectId);
         return attachmentRepository.findByObjectId(objectId);
     }
@@ -642,7 +657,7 @@ public class VerlaAttachmentService {
             }
         }
         String uri = att.getStorageUri();
-        if (uri != null && uri.startsWith("file:")) {
+        if (localFallbackEnabled && uri != null && uri.startsWith("file:")) {
             return java.nio.file.Files.readAllBytes(java.nio.file.Path.of(java.net.URI.create(uri)));
         }
         log.warn("[Verla/attachment/V2] no readable path objectId={} ossKey={} storageUri={}",
@@ -720,33 +735,16 @@ public class VerlaAttachmentService {
         return target.toUri().toString();
     }
 
-    private UploadTicket requireTicket(String objectId, String clerkUserId, String uploadToken) {
-        UploadTicket t = uploadTickets.getIfPresent(objectId);
-        if (t == null || Instant.now().isAfter(t.expiresAt())) {
-            throw new BusinessException(ApiCode.PARAM_ERROR, "upload token expired or missing");
-        }
-        if (!t.userId().equals(clerkUserId) || !tokenEquals(t.secretToken(), uploadToken)) {
+    private void requireTicket(String objectId, String userId, String token) {
+        if (!tickets.requireOwner("attachment:" + objectId, token).equals(userId)) {
             throw new BusinessException(ApiCode.NO_PERMISSION, "bad upload token");
         }
-        return t;
     }
 
     private static void ensureUser(String clerkUserId) {
         if (!StringUtils.hasText(clerkUserId)) {
             throw new BusinessException(ApiCode.USER_NOT_LOGGED_IN);
         }
-    }
-
-    private static boolean tokenEquals(String a, String b) {
-        if (a == null || b == null) {
-            return false;
-        }
-        byte[] ba = a.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        byte[] bb = b.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        if (ba.length != bb.length) {
-            return false;
-        }
-        return MessageDigest.isEqual(ba, bb);
     }
 
     private static byte[] readFullyLimited(InputStream in, long declaredSize) throws IOException {
@@ -793,5 +791,4 @@ public class VerlaAttachmentService {
         }
     }
 
-    private record UploadTicket(String userId, String secretToken, Instant expiresAt) {}
 }

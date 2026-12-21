@@ -31,18 +31,24 @@ class VerlaEditorAssetServiceTest {
     FakeArtifactRepository artifactRepository;
     VerlaEditorAssetService service;
 
+    private final TestUploadRedis store = new TestUploadRedis();
+
     @BeforeEach
     void setup() {
         assetRepository = new FakeEditorAssetRepository();
         artifactRepository = new FakeArtifactRepository();
+        service = newInstance();
+    }
+
+    private VerlaEditorAssetService newInstance() {
         VerlaConversationService conversationService =
                 new VerlaConversationService(new FakeConversationRepository(), null, null, new com.fasterxml.jackson.databind.ObjectMapper());
         OssStorageService ossStorageService = new DisabledOssStorageService();
-        service = new VerlaEditorAssetService(
+        VerlaEditorAssetService service = new VerlaEditorAssetService(
                 conversationService,
                 assetRepository,
                 artifactRepository,
-                ossStorageService);
+                ossStorageService, store.tickets(), new VerlaUploadTransaction());
         ReflectionTestUtils.setField(service, "maxBytes", 1024L);
         ReflectionTestUtils.setField(service, "signTtlSeconds", 3600L);
         ReflectionTestUtils.setField(service, "editorAssetKeyPrefix", "studyagent/document_editor_images");
@@ -50,6 +56,22 @@ class VerlaEditorAssetServiceTest {
         ReflectionTestUtils.setField(service, "localFallbackEnabled", true);
         ReflectionTestUtils.setField(service, "localRoot", tempDir.toString());
         service.init();
+        return service;
+    }
+
+    @Test
+    void editorTicketWorksAcrossInstancesAndIsDeletedOnConfirmation() throws Exception {
+        var sign = service.requestSign(USER_ID, 74L, null, "image.png", "image/png", 5L, "document", "inline_image");
+        var other = newInstance();
+        String id = sign.getAssetId();
+        String token = sign.getUploadToken();
+        assertThrows(BusinessException.class, () -> other.uploadContent(USER_ID, id, "invalid",
+                new java.io.ByteArrayInputStream("image".getBytes())));
+        other.uploadContent(USER_ID, id, token, new java.io.ByteArrayInputStream("image".getBytes()));
+        assertThrows(BusinessException.class, () -> service.finalizeUpload(USER_ID, id, token, "bad"));
+        assertEquals(VerlaEditorAsset.STATUS_FINALIZED, service.finalizeUpload(USER_ID, id, token, null).getStatus());
+        assertEquals(0, store.values.size());
+        assertThrows(BusinessException.class, () -> other.finalizeUpload(USER_ID, id, token, null));
     }
 
     @Test
@@ -141,13 +163,21 @@ class VerlaEditorAssetServiceTest {
         }
 
         @Override
+        public VerlaEditorAsset findByAssetIdForUpdate(String assetId) {
+            return findByAssetId(assetId);
+        }
+
+        @Override
         public VerlaEditorAsset findByAssetId(String assetId) {
             return saved;
         }
 
         @Override
         public VerlaEditorAsset updateByAssetIdSelective(VerlaEditorAsset patch) {
-            return patch;
+            if (patch.getStatus() != null) saved.setStatus(patch.getStatus());
+            if (patch.getStorageUri() != null) saved.setStorageUri(patch.getStorageUri());
+            if (patch.getChecksumSha256() != null) saved.setChecksumSha256(patch.getChecksumSha256());
+            return saved;
         }
     }
 

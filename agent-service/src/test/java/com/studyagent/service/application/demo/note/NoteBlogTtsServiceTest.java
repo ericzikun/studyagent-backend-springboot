@@ -16,6 +16,8 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 import com.studyagent.common.analytics.AnalyticsService;
+import com.studyagent.service.domain.file.OssStorageService;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studyagent.service.application.verla.tts.VideoTutorTtsService;
 
 import static org.mockito.ArgumentMatchers.*;
@@ -39,7 +41,15 @@ class NoteBlogTtsServiceTest {
         properties.setDir(folder.toString());
         properties.setSecret("test");
         properties.setSegmentMaxAttempts(1);
-        var service = new NoteBlogTtsService(tts, properties, new SimpleMeterRegistry());
+        var oss = mock(OssStorageService.class, CALLS_REAL_METHODS);
+        when(oss.isEnabled()).thenReturn(true);
+        var objects = new java.util.HashMap<String, byte[]>();
+        when(oss.putBytesAtKey(anyString(), any())).thenAnswer(inv -> {
+            objects.put(inv.getArgument(0), inv.getArgument(1));
+            return true;
+        });
+        when(oss.getObjectBytes(anyString())).thenAnswer(inv -> objects.get(inv.getArgument(0)));
+        var service = new NoteBlogTtsService(tts, properties, new SimpleMeterRegistry(), oss, new ObjectMapper());
         service.setAnalytics(analytics);
         try {
             assertThatThrownBy(() -> service.cache(3L, "Test paragraph.", "user_test"))
@@ -55,7 +65,17 @@ class NoteBlogTtsServiceTest {
                     .putShort((short) 2).putShort((short) 16)
                     .put("data".getBytes(StandardCharsets.US_ASCII)).putInt(1600);
             Files.write(cacheDir.resolve(name), wav.array());
-            service.synthesize(3L, "Test paragraph.", "user_test");
+            var payload = service.synthesize(3L, "Test paragraph.", "user_test");
+            var receiver = new NoteBlogAudioProperties();
+            receiver.setSecret("test");
+            receiver.setDir(folder.resolve("other").toString());
+            var other = new NoteBlogTtsService(tts, receiver, new SimpleMeterRegistry(), oss, new ObjectMapper());
+            try {
+                String full = payload.fullUrl().split("[?]")[0];
+                assertThat(other.resolveAudio(3L, full.substring(full.lastIndexOf('/') + 1))).isNotNull();
+            } finally {
+                other.shutdown();
+            }
             verify(analytics).capture(eq("user_test"), eq("note:podcast:synthesis_started"),
                     argThat(props -> "podcast".equals(props.get("subfeature")) &&
                             Long.valueOf(3L).equals(props.get("note_conversation_id"))));
@@ -63,6 +83,47 @@ class NoteBlogTtsServiceTest {
             verifyNoMoreInteractions(analytics);
         } finally {
             service.shutdown();
+        }
+    }
+
+    @Test
+    void refreshesStoredAndLegacyUrlsAndRejectsExpiredOrForeignSignatures(@TempDir Path dir) throws Exception {
+        var props = new NoteBlogAudioProperties();
+        props.setDir(dir.toString());
+        props.setSecret("test");
+        var json = new ObjectMapper();
+        var oss = mock(OssStorageService.class);
+        var audio = new NoteBlogTtsService(mock(VideoTutorTtsService.class), props, new SimpleMeterRegistry(), oss, json);
+        try {
+            String file = "a".repeat(64) + ".wav";
+            String oldUrl = "/v1/demo/note/blog-audio/3/" + file + "?exp=1&sig=expired";
+            String stored = json.writeValueAsString(java.util.Map.of("fullFileName", file,
+                    "segments", List.of(java.util.Map.of("url", oldUrl))));
+            var view = json.readTree(audio.playbackManifest(3, stored));
+            assertThat(view.has("fullFileName")).isFalse();
+            for (String url : List.of(view.path("fullUrl").asText(), view.at("/segments/0/url").asText())) {
+                String[] parts = url.split("[?]exp=|&sig=");
+                long exp = Long.parseLong(parts[1]);
+                assertThat(audio.verify(3, file, exp, parts[2])).isTrue();
+                assertThat(audio.verify(4, file, exp, parts[2])).isFalse();
+                assertThat(audio.verify(3, file, 1L, parts[2])).isFalse();
+            }
+            assertThat(audio.resolveAudio(3, "../bad.wav")).isNull();
+            verifyNoInteractions(oss);
+        } finally {
+            audio.shutdown();
+        }
+    }
+
+    @Test
+    void missingSecretDisablesSigning() {
+        var audio = new NoteBlogTtsService(mock(VideoTutorTtsService.class), new NoteBlogAudioProperties(),
+                new SimpleMeterRegistry(), mock(OssStorageService.class), new ObjectMapper());
+        try {
+            assertThatThrownBy(() -> audio.signedUrl(3, "a".repeat(64) + ".wav"))
+                    .isInstanceOf(NoteBlogTtsService.TtsUnavailable.class);
+        } finally {
+            audio.shutdown();
         }
     }
 

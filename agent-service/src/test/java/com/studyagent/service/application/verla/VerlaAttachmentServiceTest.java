@@ -43,6 +43,8 @@ class VerlaAttachmentServiceTest {
 
     VerlaAttachmentService service;
 
+    private final TestUploadRedis store = new TestUploadRedis();
+
     @BeforeEach
     void setup() {
         attachmentRepository = new FakeAttachmentRepository();
@@ -50,9 +52,13 @@ class VerlaAttachmentServiceTest {
         ossStorageService = new DisabledOssStorageService();
         entitlementService = org.mockito.Mockito.mock(EntitlementService.class);
         mqOutboxService = org.mockito.Mockito.mock(MqOutboxService.class);
-        service = new VerlaAttachmentService(
+        service = newInstance();
+    }
+
+    private VerlaAttachmentService newInstance() {
+        VerlaAttachmentService service = new VerlaAttachmentService(
                 conversationService, attachmentRepository, mqOutboxService, ossStorageService,
-                entitlementService);
+                entitlementService, store.tickets(), new VerlaUploadTransaction());
         ReflectionTestUtils.setField(service, "maxBytes", 1024L);
         ReflectionTestUtils.setField(service, "signTtlSeconds", 3600L);
         ReflectionTestUtils.setField(service, "ossKeyPrefix", "verla/v2/attachments");
@@ -60,6 +66,61 @@ class VerlaAttachmentServiceTest {
         ReflectionTestUtils.setField(service, "localFallbackEnabled", true);
         ReflectionTestUtils.setField(service, "localRoot", tempDir.toString());
         service.init();
+        return service;
+    }
+
+    @Test
+    void otherInstanceCanUploadAfterSignerExits() throws Exception {
+        var sign = service.requestSign(USER_ID, 74L, "brief.txt", "text/plain", 5L, null, null, null, null);
+        var other = newInstance();
+        other.uploadContent(USER_ID, sign.getObjectId(), sign.getUploadToken(),
+                new ByteArrayInputStream("hello".getBytes()));
+        assertNotNull(attachmentRepository.lastPatch.getChecksumSha256());
+    }
+
+    @Test
+    void redisWriteFailureDoesNotIssueSignature() {
+        var operations = store.redis.opsForValue();
+        org.mockito.Mockito.doThrow(new IllegalStateException("offline"))
+                .when(operations).set(org.mockito.ArgumentMatchers.anyString(),
+                        org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any(java.time.Duration.class));
+        assertThrows(IllegalStateException.class, () ->
+                service.requestSign(USER_ID, 74L, "brief.txt", "text/plain", 5L, null, null, null, null));
+        assertTrue(store.values.isEmpty());
+    }
+
+    @Test
+    void missingInvalidAndForeignTicketsFailClosed() {
+        var sign = service.requestSign(USER_ID, 74L, "brief.txt", "text/plain", 5L, null, null, null, null);
+        String id = sign.getObjectId();
+        String token = sign.getUploadToken();
+        assertFalse(store.values.values().iterator().next().contains(token));
+        assertThrows(BusinessException.class, () -> service.uploadContent(
+                "other", id, token, new ByteArrayInputStream("hello".getBytes())));
+        assertThrows(BusinessException.class, () -> service.uploadContentForInternal(
+                id, "wrong", new ByteArrayInputStream("hello".getBytes())));
+        store.values.clear();
+        assertThrows(BusinessException.class, () -> service.finalizeUploadForInternal(id, token, null, "abc", true));
+        org.mockito.Mockito.verifyNoInteractions(mqOutboxService);
+    }
+
+    @Test
+    void skipParseCannotBeReversedWhenTicketCleanupFails() throws Exception {
+        var sign = service.requestSignForInternal(USER_ID, 74L, "brief.txt", "text/plain", 5L,
+                null, null, null, null);
+        String id = sign.getObjectId();
+        String token = sign.getUploadToken();
+        service.uploadContentForInternal(id, token, new ByteArrayInputStream("hello".getBytes()));
+        org.mockito.Mockito.doThrow(new IllegalStateException("offline"))
+                .when(store.redis).delete(org.mockito.ArgumentMatchers.anyString());
+        var other = newInstance();
+        assertTrue(other.finalizeUploadForInternal(id, token, 3L, null, true).getUploadParseSkipped());
+        assertTrue(service.finalizeUploadForInternal(id, token, 3L, null, true).getUploadParseSkipped());
+        assertThrows(BusinessException.class, () -> service.finalizeUploadForInternal(id, token, 3L, null, false));
+        assertThrows(BusinessException.class, () -> service.finalizeUploadForInternal(id, token, 4L, null, true));
+        assertThrows(BusinessException.class, () -> service.uploadContentForInternal(
+                id, token, new ByteArrayInputStream("other".getBytes())));
+        org.mockito.Mockito.verifyNoInteractions(mqOutboxService);
     }
 
     @Test
@@ -357,6 +418,11 @@ class VerlaAttachmentServiceTest {
         }
 
         @Override
+        public VerlaAttachment findByObjectIdForUpdate(String objectId) {
+            return findByObjectId(objectId);
+        }
+
+        @Override
         public VerlaAttachment findByObjectId(String objectId) {
             if (byObjectId != null && objectId.equals(byObjectId.getObjectId())) {
                 return byObjectId;
@@ -409,11 +475,15 @@ class VerlaAttachmentServiceTest {
         public VerlaAttachment updateByObjectIdSelective(VerlaAttachment patch) {
             lastPatch = patch;
             VerlaAttachment row = findByObjectId(patch.getObjectId());
+            if (patch.getUploadParseSkipped() != null) {
+                row.setUploadParseSkipped(patch.getUploadParseSkipped());
+            }
             if (row != null && patch.getStorageUri() != null) {
                 row.setStorageUri(patch.getStorageUri());
                 row.setChecksumSha256(patch.getChecksumSha256());
             }
-            return patch;
+            if (patch.getTurnId() != null) row.setTurnId(patch.getTurnId());
+            return row;
         }
 
         @Override

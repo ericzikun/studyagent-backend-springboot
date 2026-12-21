@@ -25,20 +25,28 @@ class VerlaSsePublicIdTest {
     @Test
     void liveAndReplayUseRestIdentityWithoutChangingCursorOrInternalPayload() throws Exception {
         var repository = mock(VerlaEventInboxRepository.class);
+        when(repository.latestDelivery(42L)).thenReturn(100L);
         when(repository.findReplayByConversation(42L, 99L, 200)).thenReturn(List.of(
-                VerlaEventInbox.builder().id(100L).conversationId(42L).turnId(7L)
+                VerlaEventInbox.builder().id(101L).deliverySeq(100L).conversationId(42L).turnId(7L)
                         .sessionId(12345L).eventType("ASSIGNMENT_INIT_COMPLETED")
                         .payloadJson("{\"payload\":{\"content\":\"Previous analysis\"}}")
                         .build()));
         var mapper = new ObjectMapper();
-        var gateway = new VerlaSseGateway(repository, mapper, new SimpleMeterRegistry(), new VerlaSseProperties());
+        var leases = org.mockito.Mockito.mock(com.studyagent.api.sse.VerlaSseLeases.class);
+        org.mockito.Mockito.when(leases.open(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                .thenReturn("lease");
+        var gateway = new VerlaSseGateway(repository, mapper, new SimpleMeterRegistry(), new VerlaSseProperties(), leases, mock(VerlaSseRedis.class));
+        when(repository.findReplayByConversation(42L, 100L, 200)).thenReturn(List.of(
+                VerlaEventInbox.builder().id(100L).deliverySeq(101L).conversationId(42L).turnId(7L)
+                        .sessionId(12345L).eventType("ASSIGNMENT_INIT_COMPLETED")
+                        .payloadJson("{\"payload\":{\"content\":\"Previous analysis\"}}").build()));
         var emitter = gateway.register(42L, 99L, "test-user");
         var live = VerlaSseEventPayload.builder().id(101L).conversationId(42L).turnId(7L)
                 .sessionId(12345L).type("ASSIGNMENT_INIT_COMPLETED")
                 .payload(Map.of("content", "Previous analysis")).build();
-        gateway.publish(42L, live);
+        gateway.onProgress(42L, live.getId());
         // Duplicate delivery must still be rejected by the unchanged numeric cursor.
-        gateway.publish(42L, live);
+        gateway.onProgress(42L, live.getId());
         var frames = frames(emitter);
         assertEquals(List.of(100L, 101L), frames.stream().map(VerlaSseEventVO::id).toList());
         var message = VerlaMessageVO.from(VerlaMessage.builder()
@@ -53,6 +61,17 @@ class VerlaSsePublicIdTest {
         }
         assertEquals(12345L, live.getSessionId());
         gateway.closeAll();
+    }
+
+    @Test
+    void preTurnAttachmentKeepsCursorAndSessionWithoutInventingATurn() {
+        var event = VerlaSseEventPayload.builder().id(1L).conversationId(42L).turnId(0L)
+                .sessionId(4173584294800724505L).type("ATTACHMENT_PARSED").build();
+        var json = new ObjectMapper().valueToTree(VerlaSseEventVO.from(event));
+        assertFalse(json.has("turnId"));
+        assertEquals(1L, json.get("id").asLong());
+        assertEquals(VerlaPublicIdMapper.session(event.getSessionId()), json.get("sessionId").asText());
+        assertEquals(0L, event.getTurnId());
     }
 
     @Test

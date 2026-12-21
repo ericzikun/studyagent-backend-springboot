@@ -23,6 +23,7 @@ import com.studyagent.service.application.verla.quota.VerlaQuotaContext;
 import com.studyagent.service.application.verla.quota.VerlaQuotaService;
 import com.studyagent.service.domain.demo.note.NoteConversation;
 import com.studyagent.service.domain.demo.note.repo.DemoNoteRepository;
+import com.studyagent.service.domain.demo.note.repo.DemoNoteRepository.Change;
 import com.studyagent.service.domain.verla.VerlaConversation;
 import com.studyagent.service.domain.verla.VerlaSession;
 import com.studyagent.service.domain.verla.VerlaTurn;
@@ -165,7 +166,7 @@ public class NoteVerlaCommandDispatcher {
             noteConv.setInfographicStatus(reservation.allowed()
                     ? DemoNoteService.INFOGRAPHIC_STATUS_GENERATING
                     : DemoNoteService.INFOGRAPHIC_STATUS_QUOTA_EXHAUSTED);
-            noteRepository.saveConversation(noteConv);
+            noteRepository.saveConversation(noteConv, Change.INFOGRAPHIC_STATUS);
         }
 
         VerlaCommandEnvelope envelope = VerlaCommandEnvelope.builder()
@@ -326,7 +327,7 @@ public class NoteVerlaCommandDispatcher {
         noteConv.setInfographicStatus(DemoNoteService.INFOGRAPHIC_STATUS_GENERATING);
         noteConv.setInfographicUrl(null);
         noteConv.setUpdatedAt(LocalDateTime.now());
-        noteRepository.saveConversation(noteConv);
+        noteRepository.saveConversation(noteConv, Change.INFOGRAPHIC);
 
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("mode", "infographic_only");

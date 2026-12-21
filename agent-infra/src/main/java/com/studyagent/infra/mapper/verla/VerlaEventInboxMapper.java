@@ -11,6 +11,22 @@ import java.util.List;
 
 public interface VerlaEventInboxMapper extends BaseMapper<VerlaEventInboxEntity> {
 
+    @Update("INSERT INTO verla_sse_cursor(conversation_id, last_seq) VALUES(#{cid}, #{count}) "
+            + "ON DUPLICATE KEY UPDATE last_seq = last_seq + #{count}")
+    void reserve(@Param("cid") Long cid, @Param("count") int count);
+
+    @Select("SELECT last_seq FROM verla_sse_cursor WHERE conversation_id = #{cid} FOR UPDATE")
+    long reservedThrough(@Param("cid") Long cid);
+
+    @Update("UPDATE verla_event_inbox SET delivery_seq=#{seq}, delivery_progress=#{progress} "
+            + "WHERE id=#{id} AND conversation_id=#{cid} AND status='PROCESSED' AND delivery_seq IS NULL")
+    int assign(@Param("cid") Long cid, @Param("id") Long id, @Param("seq") long seq,
+               @Param("progress") String progress);
+
+    @Select("SELECT COALESCE((SELECT MAX(delivery_seq) FROM verla_event_inbox WHERE conversation_id=#{cid}), 0) "
+            + "FROM verla_conversations WHERE id=#{cid} AND status <> 'deleted'")
+    Long latestDelivery(@Param("cid") Long cid);
+
     @Select("SELECT * FROM verla_event_inbox WHERE message_id = #{messageId}")
     VerlaEventInboxEntity selectByMessageId(@Param("messageId") String messageId);
 
@@ -42,15 +58,15 @@ public interface VerlaEventInboxMapper extends BaseMapper<VerlaEventInboxEntity>
             + "ORDER BY session_id ASC LIMIT #{limit}")
     List<Long> selectStuckSessions(@Param("limit") int limit);
 
-    /**
-     * SSE 补发：拉某 conversation 自 afterId 之后所有已 PROCESSED 的事件，按 id 升序。
-     *
-     * FORCE INDEX：否则优化器会选 idx_conv(conversation_id, received_at) 再 filesort，
-     * 排序记录里带 payload_json（单条可达 ~10MB），直接 MySQL 1038 Out of sort memory。
-     */
-    @Select("SELECT * FROM verla_event_inbox FORCE INDEX (idx_conv_status_id) "
-            + "WHERE conversation_id = #{cid} AND id > #{afterId} AND status = 'PROCESSED' "
-            + "ORDER BY id ASC LIMIT #{limit}")
+    @Select("SELECT * FROM verla_event_inbox FORCE INDEX (uk_conv_delivery) "
+            + "WHERE conversation_id = #{cid} AND delivery_seq IS NOT NULL AND status = 'PROCESSED' "
+            + "ORDER BY delivery_seq DESC LIMIT #{limit}")
+    List<VerlaEventInboxEntity> recentDeliveries(@Param("cid") Long conversationId, @Param("limit") int limit);
+
+    // Cover the ordered range with the cursor index to avoid sorting large JSON payloads.
+    @Select("SELECT * FROM verla_event_inbox FORCE INDEX (uk_conv_delivery) "
+            + "WHERE conversation_id = #{cid} AND delivery_seq > #{afterId} AND status = 'PROCESSED' "
+            + "ORDER BY delivery_seq ASC LIMIT #{limit}")
     List<VerlaEventInboxEntity> selectReplay(@Param("cid") Long conversationId,
                                              @Param("afterId") Long afterId,
                                              @Param("limit") int limit);
@@ -108,15 +124,15 @@ public interface VerlaEventInboxMapper extends BaseMapper<VerlaEventInboxEntity>
     /**
      * 某 conversation 最近一条指定类型集合的 PROCESSED 事件。
      * <p>
-     * 用 idx_conv_status_id 倒序回扫并按 event_type 过滤，避免 filesort 含大 payload 的行。
+     * 用 uk_conv_delivery 倒序回扫并按 event_type 过滤，避免 filesort 含大 payload 的行。
      */
     @Select("<script>"
-            + "SELECT id, message_id, correlation_id, conversation_id, turn_id, session_id, event_seq, "
+            + "SELECT id, delivery_seq, message_id, correlation_id, conversation_id, turn_id, session_id, event_seq, "
             + "event_type, step_id, step_seq, payload_json, status, error_message, received_at, processed_at "
-            + "FROM verla_event_inbox FORCE INDEX (idx_conv_status_id) "
-            + "WHERE conversation_id = #{cid} AND status = 'PROCESSED' AND event_type IN "
+            + "FROM verla_event_inbox FORCE INDEX (uk_conv_delivery) "
+            + "WHERE conversation_id = #{cid} AND delivery_seq IS NOT NULL AND status = 'PROCESSED' AND event_type IN "
             + "<foreach item='type' collection='eventTypes' open='(' separator=',' close=')'>#{type}</foreach> "
-            + "ORDER BY id DESC LIMIT 1"
+            + "ORDER BY delivery_seq DESC LIMIT 1"
             + "</script>")
     VerlaEventInboxEntity selectLatestProcessedByEventTypes(
             @Param("cid") Long conversationId,

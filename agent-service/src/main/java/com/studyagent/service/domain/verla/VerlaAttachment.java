@@ -41,6 +41,9 @@ public class VerlaAttachment {
     private String checksumSha256;
     /** {@link com.studyagent.common.verla.enums.VerlaAttachmentStatus} 字符串 */
     private String status;
+    /** NULL before confirmation or for legacy rows. Both TRUE and FALSE indicate a committed finalize. */
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private Boolean uploadParseSkipped;
     /** 0~100，仅 PARSING 阶段 */
     private Integer parseProgress;
     private String parseError;

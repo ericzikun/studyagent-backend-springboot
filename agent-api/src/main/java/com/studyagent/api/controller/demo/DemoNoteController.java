@@ -106,11 +106,11 @@ public class DemoNoteController {
         if (!blogTtsService.verify(conversationId, fileName, exp, sig)) {
             return ResponseEntity.status(403).build();
         }
-        Path file = blogTtsService.resolveAudio(conversationId, fileName);
-        if (file == null) {
-            return ResponseEntity.notFound().build();
-        }
         try {
+            Path file = blogTtsService.resolveAudio(conversationId, fileName);
+            if (file == null) {
+                return ResponseEntity.notFound().build();
+            }
             long total = Files.size(file);
             if (total <= 0) {
                 return ResponseEntity.notFound().build();
@@ -119,15 +119,19 @@ public class DemoNoteController {
             long start = 0;
             long end = total - 1;
             if (isRange) {
-                String[] parts = range.substring("bytes=".length()).split("-", 2);
-                if (parts.length > 0 && !parts[0].isBlank()) {
-                    start = Long.parseLong(parts[0].trim());
+                try {
+                    var ranges = org.springframework.http.HttpRange.parseRanges(range);
+                    if (ranges.size() != 1) {
+                        throw new IllegalArgumentException("Expected one audio range");
+                    }
+                    start = ranges.get(0).getRangeStart(total);
+                    end = ranges.get(0).getRangeEnd(total);
+                    if (start >= total || start > end) {
+                        throw new IllegalArgumentException("Unsatisfiable audio range");
+                    }
+                } catch (IllegalArgumentException invalid) {
+                    return ResponseEntity.status(416).header(HttpHeaders.CONTENT_RANGE, "bytes */" + total).build();
                 }
-                if (parts.length > 1 && !parts[1].isBlank()) {
-                    end = Long.parseLong(parts[1].trim());
-                }
-                start = Math.max(0, Math.min(start, total - 1));
-                end = Math.max(start, Math.min(end, total - 1));
             }
             long length = end - start + 1;
             java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(
@@ -193,7 +197,7 @@ public class DemoNoteController {
     public Result<NoteConversationVO> draft(
             @RequestAttribute("clerkUserId") String clerkUserId,
             @RequestBody(required = false) NoteDraftRequest req) {
-        return Result.success(NoteConversationVO.from(
+        return Result.success(NoteConversationVO.from(blogTtsService,
                 service.getOrCreateDraft(clerkUserId, req == null ? null : req.getOutputLanguage())));
     }
 
@@ -221,7 +225,7 @@ public class DemoNoteController {
         NoteConversation conv = service.getOwned(clerkUserId, service.resolveConversationId(clerkUserId, id));
         // 对话栏靠 messages 重建；正文靠 noteMd，版本靠 noteVersion（编辑器乐观锁基线）；
         // 待审提案也一并带出，刷新页面仍能继续审阅
-        return Result.success(NoteConversationVO.from(
+        return Result.success(NoteConversationVO.from(blogTtsService,
                 conv, service.listMessages(conv.getId()), service.parsePendingProposal(conv)));
     }
 
@@ -272,7 +276,7 @@ public class DemoNoteController {
                     com.studyagent.common.api.ApiCode.PARAM_ERROR.getCode(), "request body is required");
         }
         NoteConversation conv = service.saveUserNote(clerkUserId, id, req.getContentMd(), req.getBaseVersion());
-        return Result.success(NoteConversationVO.from(conv));
+        return Result.success(NoteConversationVO.from(blogTtsService, conv));
     }
 
     /**
@@ -288,7 +292,7 @@ public class DemoNoteController {
                     com.studyagent.common.api.ApiCode.PARAM_ERROR.getCode(), "request body is required");
         }
         NoteConversation conv = service.saveUserStudyGuide(clerkUserId, id, req.getContentMd());
-        return Result.success(NoteConversationVO.from(conv));
+        return Result.success(NoteConversationVO.from(blogTtsService, conv));
     }
 
     /**
@@ -302,7 +306,7 @@ public class DemoNoteController {
             @RequestBody(required = false) Map<String, Object> body) {
         String title = body == null || body.get("title") == null
                 ? null : String.valueOf(body.get("title"));
-        return Result.success(NoteConversationVO.from(
+        return Result.success(NoteConversationVO.from(blogTtsService,
                 service.renameTitle(clerkUserId, id, title)));
     }
 
@@ -322,7 +326,7 @@ public class DemoNoteController {
         }
         NoteConversation conv = service.commitProposal(
                 clerkUserId, id, req.getProposalId(), req.getBaseVersion(), toDecisions(req));
-        return Result.success(NoteConversationVO.from(conv));
+        return Result.success(NoteConversationVO.from(blogTtsService, conv));
     }
 
     private static List<Map<String, Object>> toDecisions(NoteProposalCommitRequest req) {
@@ -430,7 +434,7 @@ public class DemoNoteController {
             commandDispatcher.dispatchQuizGrading(submitted.conversation(), submitted.attemptId());
         }
         NoteConversation conv = submitted.conversation();
-        return Result.success(NoteConversationVO.from(
+        return Result.success(NoteConversationVO.from(blogTtsService,
                 conv, service.listMessages(conv.getId()), service.parsePendingProposal(conv)));
     }
 
@@ -443,7 +447,7 @@ public class DemoNoteController {
             @PathVariable String id) {
         Long resolvedId = service.resolveConversationId(clerkUserId, id);
         NoteConversation conv = service.clearQuizAttempt(clerkUserId, resolvedId);
-        return Result.success(NoteConversationVO.from(
+        return Result.success(NoteConversationVO.from(blogTtsService,
                 conv, service.listMessages(conv.getId()), service.parsePendingProposal(conv)));
     }
 

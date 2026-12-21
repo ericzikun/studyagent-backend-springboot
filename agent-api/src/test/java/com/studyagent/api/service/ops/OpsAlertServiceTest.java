@@ -53,7 +53,7 @@ class OpsAlertServiceTest {
                 properties,
                 new OpsAlertClassifier(),
                 new OpsAlertFormatter("https://verla.io", new ObjectMapper()),
-                new OpsAlertRateLimiter(properties));
+                new OpsAlertRateLimiter(properties, org.mockito.Mockito.mock(com.studyagent.service.application.VerlaSharedState.class)));
     }
 
     @Test

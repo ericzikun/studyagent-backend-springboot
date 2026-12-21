@@ -32,6 +32,9 @@ public class DownloadController {
     
     @Value("${file.storage.output-path:./storage/outputs}")
     private String outputPath;
+
+    @Value("${verla.attachment.local-fallback-enabled:false}")
+    private boolean localFallbackEnabled;
     
     @GetMapping("/output/{taskId}/{filename}")
     public ResponseEntity<Resource> downloadOutput(
@@ -60,7 +63,10 @@ public class DownloadController {
                 }
             }
             
-            // 3. 如果数据库字段为空，从文件路径读取
+            // 旧任务正文须先迁入数据库，本地输出目录仅用于单机开发。
+            if (content == null && !localFallbackEnabled) {
+                return ResponseEntity.notFound().build();
+            }
             if (content == null) {
                 Path filePath = Paths.get(outputPath, "task_" + taskId, filename);
                 if (filePath.toFile().exists()) {

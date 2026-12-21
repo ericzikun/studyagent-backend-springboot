@@ -175,7 +175,7 @@ class VerlaFileChatHttpBindingTest {
         private List<VerlaAttachment> attachments = List.of();
 
         StubAttachmentService() {
-            super(null, null, null, null, mock(EntitlementService.class));
+            super(null, null, null, null, mock(EntitlementService.class), null, null);
         }
 
         @Override

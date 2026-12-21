@@ -3,10 +3,8 @@ package com.studyagent.api.sse;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studyagent.api.config.VerlaSseProperties;
 import com.studyagent.common.exception.RateLimitExceededException;
-import com.studyagent.common.verla.envelope.VerlaEventEnvelope;
 import com.studyagent.service.application.verla.VerlaFrontendPayloadSanitizer;
 import com.studyagent.service.application.verla.sse.VerlaSseEventPayload;
-import com.studyagent.service.application.verla.sse.VerlaSsePublisher;
 import com.studyagent.service.domain.verla.VerlaEventInbox;
 import com.studyagent.service.domain.verla.repo.VerlaEventInboxRepository;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -21,10 +19,10 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
-import java.util.Iterator;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
@@ -37,7 +35,7 @@ import java.util.concurrent.atomic.AtomicLong;
 @Slf4j
 @Component
 @RequiredArgsConstructor
-public class VerlaSseGateway implements VerlaSsePublisher {
+public class VerlaSseGateway {
 
     private static final int REPLAY_BATCH = 200;
 
@@ -45,8 +43,11 @@ public class VerlaSseGateway implements VerlaSsePublisher {
     private final ObjectMapper objectMapper;
     private final MeterRegistry meterRegistry;
     private final VerlaSseProperties sseProperties;
+    private final VerlaSseLeases leases;
+    private final VerlaSseRedis redis;
 
     private final Map<Long, CopyOnWriteArrayList<EmitterRegistration>> emitters = new ConcurrentHashMap<>();
+    private final Map<Long, CompletableFuture<Long>> restoring = new ConcurrentHashMap<>();
     private final AtomicLong registrationsTotal = new AtomicLong();
     private final AtomicLong idleClosedTotal = new AtomicLong();
     private final AtomicLong userLimitRejectedTotal = new AtomicLong();
@@ -70,25 +71,30 @@ public class VerlaSseGateway implements VerlaSsePublisher {
         emitters.forEach((cid, list) -> {
             for (EmitterRegistration reg : list) {
                 completeQuietly(reg.emitter);
+                remove(cid, reg);
             }
         });
-        emitters.clear();
     }
 
     /**
-     * 注册一个新的 SseEmitter；补发该 conv 中 inbox.id &gt; lastEventId（或 lastEventId 缺失时从 0）的已 PROCESSED 事件。
+     * 注册一个新的 SseEmitter；补发该 conv 中 delivery_seq &gt; lastEventId（或 lastEventId 缺失时从 0）的已 PROCESSED 事件。
      */
     public SseEmitter register(Long conversationId, Long lastEventId, String clerkUserId) {
-        enforceUserConnectionLimit(clerkUserId);
+        String lease = leases.open(clerkUserId, conversationId);
+        if (lease == null) {
+            userLimitRejectedTotal.incrementAndGet();
+            throw new RateLimitExceededException("verla-sse-subscribe");
+        }
 
         long now = System.currentTimeMillis();
         SseEmitter em = new SseEmitter(sseProperties.getEmitterTimeoutMs());
         long replayAfter = (lastEventId != null && lastEventId > 0) ? lastEventId : 0L;
-        EmitterRegistration reg = new EmitterRegistration(em, clerkUserId, now, replayAfter);
-        CopyOnWriteArrayList<EmitterRegistration> list = emitters.computeIfAbsent(
-                conversationId, k -> new CopyOnWriteArrayList<>());
-        evictOldestIfNeeded(conversationId, list);
-        list.add(reg);
+        EmitterRegistration reg = new EmitterRegistration(em, clerkUserId, now, replayAfter, lease);
+        emitters.compute(conversationId, (id, current) -> {
+            var list = current == null ? new CopyOnWriteArrayList<EmitterRegistration>() : current;
+            list.add(reg);
+            return list;
+        });
         registrationsTotal.incrementAndGet();
 
         em.onCompletion(() -> remove(conversationId, reg));
@@ -106,40 +112,69 @@ public class VerlaSseGateway implements VerlaSsePublisher {
             return em;
         }
 
-        boolean replaySucceeded = false;
         try {
-            replaySucceeded = replay(conversationId, replayAfter, reg);
+            Long latest = restoreProgress(conversationId);
+            if (latest == null) {
+                // A new conversation has no inbox event yet. Keep the emitter
+                // open so the first command event can be delivered live.
+                // There is nothing to replay, so it can leave replay mode now.
+                synchronized (reg.deliveryLock) {
+                    reg.replaying = false;
+                }
+                return em;
+            }
+            deliver(conversationId, List.of(reg), latest, replayAfter == 0L);
+            // While replay was in progress, only the largest live hint was needed.
+            synchronized (reg.deliveryLock) {
+                reg.replaying = false;
+            }
+            onProgress(conversationId, reg.pendingThrough);
         } catch (Exception e) {
-            log.warn("[Verla/sse] replay failed cid={} after={}: {}",
-                    conversationId, replayAfter, e.getMessage());
-        }
-        if (!replaySucceeded || !finishReplay(reg, conversationId)) {
+            log.warn("[Verla/sse] replay failed cid={} after={}", conversationId, replayAfter, e);
             completeQuietly(em);
             remove(conversationId, reg);
         }
         return em;
     }
 
-    @Override
-    public void publish(Long conversationId, VerlaSseEventPayload payload) {
-        if (conversationId == null || payload == null) {
-            return;
+    private Long restoreProgress(Long cid) {
+        var mine = new CompletableFuture<Long>();
+        var active = restoring.putIfAbsent(cid, mine);
+        if (active != null) return active.join();
+        try {
+            Long latest = inboxRepository.latestDelivery(cid);
+            if (latest != null) redis.advance(cid, latest, false);
+            mine.complete(latest);
+            return latest;
+        } catch (RuntimeException e) {
+            mine.completeExceptionally(e);
+            throw e;
+        } finally {
+            restoring.remove(cid, mine);
         }
-        CopyOnWriteArrayList<EmitterRegistration> list = emitters.get(conversationId);
-        if (list == null || list.isEmpty()) {
-            log.warn(
-                    "[Verla/sse] publish skipped — no SSE subscribers (event already in inbox): cid={} type={} inboxRowId={}",
-                    conversationId,
-                    payload.getType(),
-                    payload.getId());
-            return;
-        }
-        Iterator<EmitterRegistration> it = list.iterator();
-        while (it.hasNext()) {
-            EmitterRegistration reg = it.next();
-            if (sendLive(reg, payload, conversationId)) {
-                reg.touchBusinessWrite();
+    }
+
+    void onProgress(Long cid, long through) {
+        var list = emitters.get(cid);
+        log.debug("[Verla/sse/diag] progress received cid={} through={} emitters={}",
+                cid, through, list == null ? 0 : list.size());
+        if (list == null || through <= 0) return;
+        // Serialize reads per conversation. Later hints recheck cursors after entering.
+        synchronized (list) {
+            var behind = new ArrayList<EmitterRegistration>();
+            for (var reg : list) {
+                synchronized (reg.deliveryLock) {
+                    log.debug("[Verla/sse/diag] emitter state cid={} through={} lastSent={} closed={} replaying={}",
+                            cid, through, reg.lastSentEventId, reg.closed.get(), reg.replaying);
+                    if (reg.closed.get() || reg.lastSentEventId >= through) continue;
+                    if (reg.replaying) {
+                        reg.pendingThrough = Math.max(reg.pendingThrough, through);
+                    } else {
+                        behind.add(reg);
+                    }
+                }
             }
+            if (!behind.isEmpty()) deliver(cid, behind, through, false);
         }
     }
 
@@ -151,12 +186,41 @@ public class VerlaSseGateway implements VerlaSsePublisher {
         emitters.forEach((cid, list) -> {
             for (EmitterRegistration reg : list) {
                 try {
+                    if (!leases.renew(reg.clerkUserId, cid, reg.lease)) {
+                        completeQuietly(reg.emitter);
+                        remove(cid, reg);
+                        continue;
+                    }
                     sendHeartbeat(reg);
                 } catch (Exception e) {
+                    completeQuietly(reg.emitter);
                     remove(cid, reg);
                 }
             }
         });
+        var ids = List.copyOf(emitters.keySet());
+        if (ids.isEmpty()) return;
+        List<String> values;
+        try {
+            values = redis.latest(ids);
+        } catch (RuntimeException e) {
+            meterRegistry.counter("verla.sse.heartbeat.errors").increment();
+            log.warn("[Verla/sse] progress check failed", e);
+            return;
+        }
+        if (values == null || values.size() != ids.size()) return;
+        for (int i = 0; i < ids.size(); i++) {
+            Long cid = ids.get(i);
+            if (!emitters.containsKey(cid)) continue;
+            try {
+                String value = values.get(i);
+                Long latest = value == null ? restoreProgress(cid) : Long.valueOf(value);
+                if (latest != null) onProgress(cid, latest);
+            } catch (RuntimeException e) {
+                meterRegistry.counter("verla.sse.heartbeat.errors").increment();
+                log.warn("[Verla/sse] catch-up failed cid={}", cid, e);
+            }
+        }
     }
 
     /** 关闭长时间无业务事件的 SSE 连接，释放 Tomcat 连接与内存。 */
@@ -180,73 +244,33 @@ public class VerlaSseGateway implements VerlaSsePublisher {
         });
     }
 
-    private void enforceUserConnectionLimit(String clerkUserId) {
-        int maxPerUser = sseProperties.getMaxEmittersPerUser();
-        if (maxPerUser <= 0 || clerkUserId == null || clerkUserId.isBlank()) {
-            return;
-        }
-        int active = countUserConnections(clerkUserId);
-        if (active >= maxPerUser) {
-            userLimitRejectedTotal.incrementAndGet();
-            log.warn("[Verla/sse] user connection limit reached user={} active={} max={}",
-                    clerkUserId, active, maxPerUser);
-            throw new RateLimitExceededException("verla-sse-subscribe");
-        }
-    }
-
-    private int countUserConnections(String clerkUserId) {
-        int count = 0;
-        for (CopyOnWriteArrayList<EmitterRegistration> list : emitters.values()) {
-            for (EmitterRegistration reg : list) {
-                if (clerkUserId.equals(reg.clerkUserId)) {
-                    count++;
+    private void deliver(Long cid, List<EmitterRegistration> targets, long through, boolean fullCatchUp) {
+        long cursor = targets.stream().mapToLong(reg -> reg.lastSentEventId).min().orElseThrow();
+        while (cursor < through) {
+            var page = inboxRepository.findReplayByConversation(cid, cursor, REPLAY_BATCH);
+            log.debug("[Verla/sse/diag] replay query cid={} after={} through={} rows={}",
+                    cid, cursor, through, page.size());
+            if (page.isEmpty()) return;
+            for (var row : page) {
+                // Live readers can consume the rest of a committed page in one query.
+                if (fullCatchUp && row.getDeliverySeq() > through) return;
+                cursor = row.getDeliverySeq();
+                var frame = fullCatchUp && shouldOmitPlanIntentReplay(row.getEventType()) ? null : toReplayPayload(row);
+                log.debug("[Verla/sse/diag] replay row cid={} deliverySeq={} status={} type={} frame={}",
+                        cid, row.getDeliverySeq(), row.getStatus(), row.getEventType(), frame == null ? "omitted" : "ready");
+                for (var reg : targets) {
+                    synchronized (reg.deliveryLock) {
+                        if (reg.closed.get() || reg.lastSentEventId >= cursor) continue;
+                        if (frame == null) {
+                            reg.lastSentEventId = cursor;
+                        } else if (sendOrdered(reg, frame, cid)) {
+                            reg.touchBusinessWrite();
+                        }
+                    }
                 }
             }
+            if (page.size() < REPLAY_BATCH || targets.stream().allMatch(reg -> reg.closed.get())) return;
         }
-        return count;
-    }
-
-    private void evictOldestIfNeeded(Long conversationId, CopyOnWriteArrayList<EmitterRegistration> list) {
-        int maxPerConv = Math.max(1, sseProperties.getMaxEmittersPerConversation());
-        if (list.size() < maxPerConv) {
-            return;
-        }
-        try {
-            EmitterRegistration old = list.remove(0);
-            completeQuietly(old.emitter);
-            log.debug("[Verla/sse] evicted oldest emitter cid={} user={}", conversationId, old.clerkUserId);
-        } catch (Exception ignored) {
-            // ignored
-        }
-    }
-
-    private boolean replay(Long conversationId, long afterId, EmitterRegistration reg) {
-        long cursor = afterId;
-        boolean fullCatchUp = afterId == 0L;
-        while (true) {
-            List<VerlaEventInbox> page = inboxRepository.findReplayByConversation(
-                    conversationId, cursor, REPLAY_BATCH);
-            if (page == null || page.isEmpty()) {
-                break;
-            }
-            for (VerlaEventInbox row : page) {
-                if (fullCatchUp && shouldOmitPlanIntentReplay(row.getEventType())) {
-                    cursor = row.getId();
-                    continue;
-                }
-                VerlaSseEventPayload p = toReplayPayload(row);
-                if (sendReplay(reg, p, conversationId)) {
-                    reg.touchBusinessWrite();
-                } else {
-                    return false;
-                }
-                cursor = row.getId();
-            }
-            if (page.size() < REPLAY_BATCH) {
-                break;
-            }
-        }
-        return true;
     }
 
     private static boolean shouldOmitPlanIntentReplay(String eventType) {
@@ -255,51 +279,6 @@ public class VerlaSseGateway implements VerlaSsePublisher {
         }
         return "PLAN_INTENT_STREAM_CHUNK".equals(eventType)
                 || "PLAN_INTENT_RESOLVED".equals(eventType);
-    }
-
-    /**
-     * Live events published while inbox replay is running are buffered by id.
-     * This prevents a newly published id=101 from reaching the browser before
-     * the reconnect replay writes id=100 on the same emitter.
-     */
-    private boolean sendLive(EmitterRegistration reg, VerlaSseEventPayload payload, Long conversationId) {
-        Long eventId = payload.getId();
-        if (eventId == null || eventId <= 0L) {
-            log.warn("[Verla/sse] skip live payload without positive id cid={} type={}",
-                    conversationId, payload.getType());
-            return false;
-        }
-        synchronized (reg.deliveryLock) {
-            if (eventId <= reg.lastSentEventId) {
-                return true;
-            }
-            if (reg.replaying) {
-                reg.pendingLiveById.putIfAbsent(eventId, payload);
-                return true;
-            }
-            return sendOrdered(reg, payload, conversationId);
-        }
-    }
-
-    private boolean sendReplay(EmitterRegistration reg, VerlaSseEventPayload payload, Long conversationId) {
-        synchronized (reg.deliveryLock) {
-            return sendOrdered(reg, payload, conversationId);
-        }
-    }
-
-    /** Switches one registration atomically from replay to ordered live delivery. */
-    private boolean finishReplay(EmitterRegistration reg, Long conversationId) {
-        synchronized (reg.deliveryLock) {
-            for (VerlaSseEventPayload pending : reg.pendingLiveById.values()) {
-                if (!sendOrdered(reg, pending, conversationId)) {
-                    reg.pendingLiveById.clear();
-                    return false;
-                }
-            }
-            reg.pendingLiveById.clear();
-            reg.replaying = false;
-            return true;
-        }
     }
 
     /** Caller must hold {@link EmitterRegistration#deliveryLock}. */
@@ -314,6 +293,8 @@ public class VerlaSseGateway implements VerlaSsePublisher {
                     .name("verla")
                     .data(VerlaSseEventVO.from(payload), MediaType.APPLICATION_JSON));
             reg.lastSentEventId = eventId;
+            log.debug("[Verla/sse/diag] send success cid={} id={} type={}",
+                    conversationId, eventId, payload.getType());
             return true;
         } catch (IOException ioe) {
             log.debug("[Verla/sse] send io fail (likely disconnected) cid={} id={}: {}",
@@ -338,15 +319,26 @@ public class VerlaSseGateway implements VerlaSsePublisher {
         Map<String, Object> payloadMap = null;
         try {
             if (row.getPayloadJson() != null && !row.getPayloadJson().isBlank()) {
-                VerlaEventEnvelope env = objectMapper.readValue(
-                        row.getPayloadJson(), VerlaEventEnvelope.class);
-                payloadMap = env.getPayload();
+                var root = objectMapper.readTree(row.getPayloadJson());
+                var data = root.path("payload");
+                if (row.getEventType().endsWith("ARTIFACT_UPDATED")
+                        && ("assignment_code_file".equals(data.path("kind").asText())
+                        || "assignment_code_file".equals(root.path("kind").asText()))) return null;
+                if (data.isObject()) {
+                    payloadMap = objectMapper.convertValue(data, new com.fasterxml.jackson.core.type.TypeReference<>() {});
+                    if (row.getDeliveryProgress() != null) {
+                        payloadMap.put("progress", objectMapper.readTree(row.getDeliveryProgress()));
+                    }
+                    if ("ASSIGNMENT_CLARIFY_FORM_READY".equals(row.getEventType())) {
+                        payloadMap.putIfAbsent("formId", "form-" + row.getSessionId());
+                    }
+                }
             }
-        } catch (Exception e) {
-            log.debug("[Verla/sse] replay parse skip id={}: {}", row.getId(), e.getMessage());
+        } catch (IOException e) {
+            throw new IllegalStateException("Cannot decode delivery " + row.getId(), e);
         }
         return VerlaSseEventPayload.builder()
-                .id(row.getId())
+                .id(row.getDeliverySeq())
                 .type(row.getEventType())
                 .conversationId(row.getConversationId())
                 .turnId(row.getTurnId())
@@ -358,13 +350,17 @@ public class VerlaSseGateway implements VerlaSsePublisher {
     }
 
     private void remove(Long conversationId, EmitterRegistration reg) {
-        CopyOnWriteArrayList<EmitterRegistration> list = emitters.get(conversationId);
-        if (list == null) {
+        if (!reg.closed.compareAndSet(false, true)) {
             return;
         }
-        list.remove(reg);
-        if (list.isEmpty()) {
-            emitters.remove(conversationId, list);
+        emitters.computeIfPresent(conversationId, (id, list) -> {
+            list.remove(reg);
+            return list.isEmpty() ? null : list;
+        });
+        try {
+            leases.close(reg.clerkUserId, conversationId, reg.lease);
+        } catch (RuntimeException ex) {
+            log.warn("SSE lease cleanup deferred to expiry cid={}", conversationId);
         }
     }
 
@@ -377,10 +373,12 @@ public class VerlaSseGateway implements VerlaSsePublisher {
     }
 
     private static final class EmitterRegistration {
+        private final String lease;
+        private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
         private final SseEmitter emitter;
         private final String clerkUserId;
         private final Object deliveryLock = new Object();
-        private final TreeMap<Long, VerlaSseEventPayload> pendingLiveById = new TreeMap<>();
+        private long pendingThrough;
         private boolean replaying = true;
         private long lastSentEventId;
         private volatile long lastBusinessWriteAtMs;
@@ -389,7 +387,8 @@ public class VerlaSseGateway implements VerlaSsePublisher {
                 SseEmitter emitter,
                 String clerkUserId,
                 long registeredAtMs,
-                long replayAfterEventId) {
+                long replayAfterEventId, String lease) {
+            this.lease = lease;
             this.emitter = emitter;
             this.clerkUserId = clerkUserId;
             this.lastSentEventId = replayAfterEventId;

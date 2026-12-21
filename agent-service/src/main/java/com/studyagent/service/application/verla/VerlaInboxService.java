@@ -180,6 +180,7 @@ public class VerlaInboxService {
         long lastProcessed = cursor.getLastProcessedSeq();
         int batched = 0;
         // 收集本次 drain 中所有"已 markProcessed 成功"的 (row, env) 对，事务 commit 后批量推 SSE
+        List<VerlaEventInbox> visible = new ArrayList<>();
         List<VerlaSseEventPayload> ssePending = new ArrayList<>();
         while (true) {
             VerlaEventInbox ready = inboxRepository.findReady(sessionId, seq);
@@ -195,6 +196,7 @@ public class VerlaInboxService {
                 // assignment_code_file 是后端内部索引行（支撑单文件懒加载 / 整包 zip），
                 // 已落库但不应推成前端卡片；正文走 /files、整包走 /archive（见技术方案 §4.2）。
                 if (!isInternalCodeFileArtifactEvent(ready, env)) {
+                    visible.add(ready);
                     ssePending.add(toSsePayload(ready, env));
                 }
                 lastProcessed = seq;
@@ -213,7 +215,13 @@ public class VerlaInboxService {
             cursorRepository.advance(sessionId, seq, lastProcessed);
             log.info("[Verla/inbox] drained sessionId={} count={} nextExpected={}",
                     sessionId, batched, seq);
-            scheduleAfterCommitPublish(cursor.getConversationId(), ssePending);
+            if (!visible.isEmpty()) {
+                long next = inboxRepository.assignDelivery(cursor.getConversationId(), visible);
+                for (VerlaSseEventPayload frame : ssePending) {
+                    frame.setId(next++);
+                }
+                scheduleAfterCommitPublish(cursor.getConversationId(), ssePending);
+            }
         }
     }
 
@@ -295,8 +303,17 @@ public class VerlaInboxService {
     private VerlaSseEventPayload toSsePayload(VerlaEventInbox row, VerlaEventEnvelope env) {
         Map<String, Object> payload = env == null ? null
                 : VerlaFrontendPayloadSanitizer.sanitize(row.getEventType(), env.getPayload());
+        Map<String, Object> original = payload;
         payload = progressEstimator.enrichAssignmentRunPayload(
                 row.getEventType(), payload, row.getConversationId(), row);
+        // Keep the original envelope unchanged. Replaying progress must not recompute ETA from later events.
+        if (payload != original && payload != null && payload.get("progress") != null) {
+            try {
+                row.setDeliveryProgress(objectMapper.writeValueAsString(payload.get("progress")));
+            } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+                throw new IllegalStateException("Unable to encode SSE progress", e);
+            }
+        }
         // 与落库消息保持同一个 formId，避免前端实时/历史两条路径回退出不同 id。
         if ("ASSIGNMENT_CLARIFY_FORM_READY".equals(row.getEventType()) && payload != null) {
             Map<String, Object> enriched = new LinkedHashMap<>(payload);
@@ -304,7 +321,6 @@ public class VerlaInboxService {
             payload = enriched;
         }
         return VerlaSseEventPayload.builder()
-                .id(row.getId())
                 .type(row.getEventType())
                 .conversationId(row.getConversationId())
                 .turnId(row.getTurnId())

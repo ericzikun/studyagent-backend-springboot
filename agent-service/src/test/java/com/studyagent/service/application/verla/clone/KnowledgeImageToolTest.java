@@ -12,7 +12,10 @@ class KnowledgeImageToolTest {
     private final KnowledgeImageStore store = mock(KnowledgeImageStore.class);
     private final KnowledgeImageProvider provider = mock(KnowledgeImageProvider.class);
     private final AtomicReference<KnowledgeImageTool.State> state = new AtomicReference<>(KnowledgeImageTool.State.empty());
-    private final KnowledgeImageTool tool = new KnowledgeImageTool(provider, store, "test", 2);
+    private final VideoTutorCloneAgentService planner = mock(VideoTutorCloneAgentService.class);
+    private final KnowledgeDiagram diagram = new KnowledgeDiagram("hierarchy","树结构",List.of("根","叶"),
+            List.of(new KnowledgeDiagram.Relation(1,2,"包含")),"从根到叶");
+    private final KnowledgeImageTool tool = new KnowledgeImageTool(provider, store, planner, "test", 2);
     private final List<Map<String,Object>> messages = List.of(Map.of("role","assistant","text","facts"),
             Map.of("role","user","text","private"));
     private final KnowledgeImageTool.Proposal plan = new KnowledgeImageTool.Proposal("tree",
@@ -24,7 +27,7 @@ class KnowledgeImageToolTest {
         assertThat(KnowledgeImageProvider.enabled("auto", "https://test.verla.io.example.com")).isFalse();
         assertThat(KnowledgeImageProvider.enabled("false", "https://test.verla.io")).isFalse();
         when(provider.defaultUsers()).thenReturn("*");
-        var defaults = new KnowledgeImageTool(provider, store, "default", 2);
+        var defaults = new KnowledgeImageTool(provider, store, planner, "default", 2);
         try {
             assertThat(defaults.read(1L, "other").available()).isTrue();
             assertThat(defaults.read(1L, "other").automatic()).isTrue();
@@ -32,7 +35,8 @@ class KnowledgeImageToolTest {
         } finally { defaults.destroy(); }
     }
 
-    @BeforeEach void setup() {
+    @BeforeEach void setup() throws Exception {
+        when(planner.planKnowledge(any(),any(),any())).thenReturn(diagram);
         when(provider.available()).thenReturn(true);
         when(provider.sign("url")).thenReturn("signed");
         when(store.read(1L)).thenAnswer(i -> state.get());
@@ -67,7 +71,7 @@ class KnowledgeImageToolTest {
         callback.accept(plan);
         assertThat(state.get().items()).isEmpty();
         assertThat(tool.listener(1L,"test","zh")).isNull();
-        when(provider.generate(any(),eq("tree"),eq("facts\n"),eq("zh"))).thenReturn("url");
+        when(provider.generate(any(),eq(diagram),eq("facts\n"),eq("zh"))).thenReturn("url");
         tool.manual(1L,"test","zh","tree",messages);
         awaitStatus("ready");
         assertThat(tool.manual(1L,"test","zh","tree",messages).remaining()).isEqualTo(2);
@@ -102,12 +106,13 @@ class KnowledgeImageToolTest {
         tool.ensureFirst(1L,"zh","lesson",history);
         assertThat(state.get().items()).isEmpty();
         history.add(Map.of("role","assistant","text","second"));
-        when(provider.generate(any(),eq("lesson"),eq("facts\nsecond"),eq("zh"))).thenReturn("url");
+        when(provider.generate(any(),eq(diagram),eq("facts\nsecond"),eq("zh"))).thenReturn("url");
         tool.ensureFirst(1L,"zh","lesson",history);
         tool.ensureFirst(1L,"zh","lesson",history);
         awaitStatus("ready");
         tool.ensureFirst(1L,"zh","lesson",history);
         assertThat(state.get().count(true)).isOne();
+        assertThat(tool.listener(1L,"test","zh").diagrams()).containsExactly(diagram);
         assertThat(tool.read(1L,"test").remaining()).isEqualTo(3);
         verify(provider,times(1)).generate(any(),any(),any(),any());
     }
@@ -137,6 +142,7 @@ class KnowledgeImageToolTest {
         listener.accept(plan);
         assertThat(tool.manual(1L,"test","zh","tree",messages).remaining()).isEqualTo(3);
         awaitStatus("pending");
+        assertThat(tool.listener(1L,"test","zh")).isNull();
         release.countDown();
         awaitStatus("ready");
         listener.accept(plan);
@@ -209,6 +215,54 @@ class KnowledgeImageToolTest {
         }
         assertThat(prompts.get(0)).contains("首个完整模块");
         assertThat(prompts.get(1)).contains("已有知识图").doesNotContain("首个完整模块");
+    }
+
+    @Test void agentRetriesInvalidRelationAndReturnsTypedPlan() throws Exception {
+        var llm = mock(CloneLlmClient.class);
+        var model = new CloneLlmClient.Provider("test","","","");
+        when(llm.providers()).thenReturn(List.of(model));
+        var valid = new com.google.gson.Gson().toJsonTree(diagram).getAsJsonObject();
+        var invalid = valid.deepCopy();
+        invalid.getAsJsonArray("relations").get(0).getAsJsonObject().addProperty("to", 3);
+        when(llm.chatJson(eq(model),any(),anyDouble(),anyInt(),anyInt())).thenReturn(invalid,valid);
+        var agent = new VideoTutorCloneAgentService(new VideoTutorCloneProperties(),llm,mock(CloneAssetStore.class));
+        assertThat(agent.planKnowledge("tree","facts","zh")).isEqualTo(diagram);
+        verify(llm,times(2)).chatJson(eq(model),any(),anyDouble(),anyInt(),anyInt());
+    }
+
+    @Test void readyPlanSurvivesStorageAndOptOutAndGuidesNextTurnWithoutImageUrl() throws Exception {
+        when(provider.generate(any(),eq(diagram),any(),any())).thenReturn("url");
+        tool.listener(1L,"test","zh").accept(plan);
+        awaitStatus("ready");
+        verify(planner).planKnowledge("tree",String.join("\n",plan.points()),"zh");
+        var gson = new com.google.gson.Gson();
+        state.set(gson.fromJson(gson.toJson(state.get()),KnowledgeImageTool.State.class));
+        assertThat(tool.read(1L,"test").items().get(0).diagram()).isEqualTo(diagram);
+        tool.toggle(1L,"test",false);
+        var listener = tool.listener(1L,"test","zh");
+        assertThat(listener.canGenerate()).isFalse();
+        var llm = mock(CloneLlmClient.class);
+        var model = new CloneLlmClient.Provider("test","","","");
+        when(llm.providers()).thenReturn(List.of(model));
+        when(llm.streamChat(eq(model),any(),any())).thenAnswer(i -> {
+            List<Map<String,String>> request = i.getArgument(1);
+            assertThat(request.get(0).get("content")).doesNotContain("generate_knowledge_image");
+            assertThat(request.get(1).get("content")).contains(gson.toJson(diagram)).doesNotContain("signed","url");
+            Consumer<String> stream = i.getArgument(2);
+            stream.accept("{\"commandName\":\"speak\",\"text\":\"根包含叶\"}\n");
+            return model;
+        });
+        var agent = new VideoTutorCloneAgentService(new VideoTutorCloneProperties(),llm,mock(CloneAssetStore.class));
+        var input = new VideoTutorCloneAgentService.TurnInput(1L,"tree","图里讲了什么","zh","guided","","FOLLOW_UP",listener);
+        assertThat(agent.run(input,e -> {}).assistantText()).contains("根包含叶");
+    }
+
+    @Test void failedRenderNeverEntersContext() throws Exception {
+        when(provider.generate(any(),any(),any(),any())).thenThrow(new TimeoutException());
+        tool.listener(1L,"test","zh").accept(plan);
+        awaitStatus("failed");
+        assertThat(tool.read(1L,"test").items().get(0).diagram()).isNull();
+        assertThat(tool.listener(1L,"test","zh").diagrams()).isEmpty();
     }
 
     @Test void internalToolDoesNotEnterReplayOrStopSpeech() throws Exception {

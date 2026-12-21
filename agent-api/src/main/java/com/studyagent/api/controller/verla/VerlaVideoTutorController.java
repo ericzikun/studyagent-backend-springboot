@@ -344,7 +344,7 @@ public class VerlaVideoTutorController {
                 req.getLanguage() == null || req.getLanguage().isBlank() ? "zh-CN" : req.getLanguage(),
                 req.getTeachingStyle(),
                 transcript, intent, "video_tutor".equalsIgnoreCase(conversation.getPrimaryIntent())
-                        ? knowledgeImages.listener(cid, clerkUserId, req.getLanguage(), "START".equals(intent)) : null
+                        ? knowledgeImages.listener(cid, clerkUserId, req.getLanguage()) : null
         );
         StreamingResponseBody body = out -> {
             BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(out, StandardCharsets.UTF_8));

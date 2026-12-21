@@ -61,12 +61,12 @@ class KnowledgeImageToolTest {
     @AfterEach void stop() { tool.destroy(); }
 
     @Test void optOutRechecksAlreadyIssuedListenerAndManualStillWorks() throws Exception {
-        assertThat(tool.listener(1L,"other","zh",false)).isNull();
-        var callback = tool.listener(1L,"test","zh",false);
+        assertThat(tool.listener(1L,"other","zh")).isNull();
+        var callback = tool.listener(1L,"test","zh");
         tool.toggle(1L,"test",false);
         callback.accept(plan);
         assertThat(state.get().items()).isEmpty();
-        assertThat(tool.listener(1L,"test","zh",false)).isNull();
+        assertThat(tool.listener(1L,"test","zh")).isNull();
         when(provider.generate(any(),eq("tree"),eq("facts\n"),eq("zh"))).thenReturn("url");
         tool.manual(1L,"test","zh","tree",messages);
         awaitStatus("ready");
@@ -76,13 +76,32 @@ class KnowledgeImageToolTest {
         verify(provider,times(1)).generate(any(),any(),any(),any());
     }
 
+    @Test void firstComplexModuleBypassesScoreEvenWithSvgButNextOneNeedsScore() throws Exception {
+        when(provider.generate(any(),any(),any(),any())).thenReturn("url");
+        var listener = tool.listener(1L,"test","zh");
+        assertThat(listener.first()).isTrue();
+        listener.accept(new KnowledgeImageTool.Proposal("intro",List.of("A","a","b"),true,true,false,false,true));
+        assertThat(state.get().items()).isEmpty();
+        listener.accept(new KnowledgeImageTool.Proposal("QKV",List.of("query","key","value"),true,true,false,false,true));
+        awaitStatus("ready");
+        assertThat(tool.listener(1L,"test","zh").first()).isFalse();
+        var old = new KnowledgeImageTool.Image("old","QKV","ready","url",1,true);
+        state.set(new KnowledgeImageTool.State(true,List.of(new KnowledgeImageTool.Entry(old,List.of(),null)),null));
+        listener.accept(new KnowledgeImageTool.Proposal("heads",List.of("split","compute","merge"),true,true,false,false,false));
+        assertThat(tool.read(1L,"test").suggestion()).isEqualTo("heads");
+        assertThat(state.get().items()).hasSize(1);
+        listener.accept(plan);
+        awaitStatus("ready");
+        assertThat(state.get().count(true)).isEqualTo(2);
+    }
+
     @Test void slowImageIsIndependentAndNoOverlap() throws Exception {
         var release = new CountDownLatch(1);
         when(provider.generate(any(),any(),any(),any())).thenAnswer(i -> {
             if (!release.await(3, TimeUnit.SECONDS)) throw new TimeoutException();
             return "url";
         });
-        var listener = tool.listener(1L,"test","zh",false);
+        var listener = tool.listener(1L,"test","zh");
         listener.accept(plan);
         assertThat(tool.manual(1L,"test","zh","tree",messages).remaining()).isEqualTo(3);
         awaitStatus("pending");
@@ -95,7 +114,7 @@ class KnowledgeImageToolTest {
     }
 
     @Test void suggestionAndFailedManualDoNotSpendQuota() throws Exception {
-        tool.listener(1L,"test","zh",false).accept(new KnowledgeImageTool.Proposal("tree",plan.points(),
+        tool.listener(1L,"test","zh").accept(new KnowledgeImageTool.Proposal("tree",plan.points(),
                 false,true,false,false,false));
         assertThat(tool.read(1L,"test").suggestion()).isEqualTo("tree");
         when(provider.generate(any(),any(),any(),any())).thenThrow(new TimeoutException());
@@ -118,7 +137,7 @@ class KnowledgeImageToolTest {
             entries.add(new KnowledgeImageTool.Entry(image,List.of(),null));
         }
         state.set(new KnowledgeImageTool.State(true,entries,null));
-        tool.listener(1L,"test","zh",false).accept(plan);
+        tool.listener(1L,"test","zh").accept(plan);
         assertThat(tool.manual(1L,"test","zh","tree",messages).remaining()).isZero();
         assertThat(state.get().items()).hasSize(5);
         verify(provider,never()).generate(any(),any(),any(),any());
@@ -132,6 +151,32 @@ class KnowledgeImageToolTest {
         assertThatThrownBy(() -> KnowledgeImageProvider.decode("""
                 {"choices":[{"message":{"content":"https://example.com/image"}}]}
                 """)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test void continuationRequestsFirstModuleOnlyUntilImageExists() throws Exception {
+        var llm = mock(CloneLlmClient.class);
+        var model = new CloneLlmClient.Provider("test","","","");
+        when(llm.providers()).thenReturn(List.of(model));
+        var prompts = new ArrayList<String>();
+        when(llm.streamChat(eq(model),any(),any())).thenAnswer(i -> {
+            List<Map<String,String>> messages = i.getArgument(1);
+            prompts.add(messages.get(0).get("content"));
+            Consumer<String> stream = i.getArgument(2);
+            stream.accept("{\"commandName\":\"speak\",\"text\":\"next\"}\n");
+            return model;
+        });
+        var agent = new VideoTutorCloneAgentService(new VideoTutorCloneProperties(),llm,mock(CloneAssetStore.class));
+        when(provider.generate(any(),any(),any(),any())).thenReturn("url");
+        for (int i = 0; i < 2; i++) {
+            var listener = tool.listener(1L,"test","zh");
+            agent.run(new VideoTutorCloneAgentService.TurnInput(1L,"tree","继续","zh","guided","root","CONTINUE",listener), e -> {});
+            if (i == 0) {
+                listener.accept(plan);
+                awaitStatus("ready");
+            }
+        }
+        assertThat(prompts.get(0)).contains("首个完整模块");
+        assertThat(prompts.get(1)).contains("已有知识图").doesNotContain("首个完整模块");
     }
 
     @Test void internalToolDoesNotEnterReplayOrStopSpeech() throws Exception {
@@ -150,7 +195,7 @@ class KnowledgeImageToolTest {
         });
         var agent = new VideoTutorCloneAgentService(new VideoTutorCloneProperties(),llm,mock(CloneAssetStore.class));
         var plans = new ArrayList<KnowledgeImageTool.Proposal>();
-        var input = new VideoTutorCloneAgentService.TurnInput(1L,"tree","why","en","guided","","QUESTION",plans::add);
+        var input = new VideoTutorCloneAgentService.TurnInput(1L,"tree","why","en","guided","","QUESTION",new KnowledgeImageTool.Listener(true, plans::add));
         var result = agent.run(input, e -> {});
         assertThat(result.commands()).hasSize(2);
         assertThat(plans).extracting(KnowledgeImageTool.Proposal::topic).containsExactly("tree");

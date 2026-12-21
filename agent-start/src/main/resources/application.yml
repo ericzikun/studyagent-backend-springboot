@@ -397,6 +397,10 @@ verla:
   # Video Tutor 语音：Java 直连百炼 CosyVoice，PCM 流直出浏览器（不走 Python/MQ/OSS）。
   # api-key 留空时读 models.yaml 的 api_keys.<api-key-ref>；也可直接用环境变量覆盖。
   video-tutor:
+    knowledge:
+      enabled: ${VERLA_VIDEO_TUTOR_KNOWLEDGE_ENABLED:auto}
+      users: ${VERLA_VIDEO_TUTOR_KNOWLEDGE_USERS:default}
+      api-key: ${VERLA_VIDEO_TUTOR_KNOWLEDGE_API_KEY:}
     tts:
       enabled: ${VERLA_VIDEO_TUTOR_TTS_ENABLED:true}
       api-key: ${VERLA_VIDEO_TUTOR_TTS_API_KEY:}
@@ -410,6 +414,7 @@ verla:
       max-concurrency: ${VERLA_VIDEO_TUTOR_TTS_MAX_CONCURRENCY:4}
     # clone 实时语音输入（DashScope fun-asr-realtime）；key 默认复用 TTS 的百炼 key。
     stt:
+      sentence-silence-ms: ${VERLA_VIDEO_TUTOR_STT_SENTENCE_SILENCE_MS:360}
       enabled: ${VERLA_VIDEO_TUTOR_STT_ENABLED:true}
       api-key: ${VERLA_VIDEO_TUTOR_STT_API_KEY:${VERLA_VIDEO_TUTOR_TTS_API_KEY:}}
       models-yaml: ${MODELS_YAML:}

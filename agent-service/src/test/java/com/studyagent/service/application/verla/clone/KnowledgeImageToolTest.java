@@ -18,6 +18,20 @@ class KnowledgeImageToolTest {
     private final KnowledgeImageTool.Proposal plan = new KnowledgeImageTool.Proposal("tree",
             List.of("root","left","right","leaf"),true,true,false,false,false);
 
+    @Test void testSiteOnlyDefaultsAndExplicitOverrides() {
+        assertThat(KnowledgeImageProvider.enabled("auto", "https://test.verla.io/")).isTrue();
+        assertThat(KnowledgeImageProvider.enabled("auto", "https://verla.io")).isFalse();
+        assertThat(KnowledgeImageProvider.enabled("auto", "https://test.verla.io.example.com")).isFalse();
+        assertThat(KnowledgeImageProvider.enabled("false", "https://test.verla.io")).isFalse();
+        when(provider.defaultUsers()).thenReturn("*");
+        var defaults = new KnowledgeImageTool(provider, store, "default", 2);
+        try {
+            assertThat(defaults.read(1L, "other").available()).isTrue();
+            assertThat(defaults.read(1L, "other").automatic()).isTrue();
+            assertThat(defaults.read(1L, "").available()).isFalse();
+        } finally { defaults.destroy(); }
+    }
+
     @BeforeEach void setup() {
         when(provider.available()).thenReturn(true);
         when(provider.sign("url")).thenReturn("signed");

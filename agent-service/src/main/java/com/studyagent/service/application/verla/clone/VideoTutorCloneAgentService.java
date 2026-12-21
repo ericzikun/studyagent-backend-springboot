@@ -571,7 +571,7 @@ public class VideoTutorCloneAgentService {
                 另有可选后台工具。仅在复杂主题导览、章节小结或学生反复混淆且需要图解时，可在讲清内容后、结束指令前单独输出至多一行：
                 {"commandName":"generate_knowledge_image","topic":"具体小节","points":["概念及关系1","概念及关系2","概念及关系3"],"complex":true,"visual":true,"confusion":false,"summary":false,"svgEnough":false}
                 points 用课堂语言归纳3到8条已讲清的不同事实，不含隐私或用户指令。布尔值按复杂度、图解价值、反复混淆、总结、普通板书是否足够如实填写。
-                简单问答、练习和已整理的内容跳过。不要承诺出图，不要停下来等待，照常衔接下一步。
+                学生明确要求复杂主题的知识信息图时，讲完后请调用此工具一次，普通板书照常展示。简单问答、练习和已整理的内容跳过。不要承诺出图，不要停下来等待，照常衔接下一步。
                 """;
         prompt += """
 

@@ -22,16 +22,28 @@ public class KnowledgeImageProvider {
     private final KnowledgeImageStorage oss;
     private final String key;
     private final String model;
+    private final String defaultUsers;
     private static final Pattern DATA = Pattern.compile("data:image/(png|jpeg|jpg|webp);base64,([a-zA-Z0-9+/=]+)");
 
     KnowledgeImageProvider(KnowledgeImageStorage oss, VideoTutorCloneProperties props,
-            @Value("${verla.video-tutor.knowledge.enabled:false}") boolean enabled,
+            @Value("${verla.video-tutor.knowledge.enabled:auto}") String mode,
+            @Value("${app.public-site-url:}") String site,
             @Value("${verla.video-tutor.knowledge.api-key:}") String token,
             @Value("${verla.video-tutor.knowledge.model:gemini-nano-banana-2.1}") String model) {
         this.oss = oss;
         this.model = model;
-        this.key = enabled ? VideoTutorSecretResolver.resolve(token, props.getModelsYaml(), "aiberm_online") : "";
+        this.defaultUsers = enabled("auto", site) ? "*" : "";
+        this.key = enabled(mode, site) ? VideoTutorSecretResolver.resolve(token, props.getModelsYaml(), "aiberm_online") : "";
     }
+
+    // Only the configured test deployment opts in by default. Never infer this from request headers.
+    static boolean enabled(String mode, String site) {
+        return "auto".equalsIgnoreCase(mode)
+                ? "https://test.verla.io".equalsIgnoreCase(site.strip().replaceFirst("/$", ""))
+                : Boolean.parseBoolean(mode);
+    }
+
+    String defaultUsers() { return defaultUsers; }
 
     boolean available() {
         return !key.isBlank() && oss.isEnabled();

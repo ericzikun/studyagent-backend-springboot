@@ -53,10 +53,11 @@ public class KnowledgeImageTool implements DisposableBean {
             });
 
     public KnowledgeImageTool(KnowledgeImageProvider provider, KnowledgeImageStore store,
-            @Value("${verla.video-tutor.knowledge.users:}") String users,
+            @Value("${verla.video-tutor.knowledge.users:default}") String users,
             @Value("${verla.video-tutor.knowledge.auto-limit:2}") int limit) {
         this.provider = provider;
         this.store = store;
+        if ("default".equals(users)) users = provider.defaultUsers();
         this.users = new HashSet<>(Arrays.asList(users.strip().split("\\s*,\\s*")));
         this.limit = Math.max(0, Math.min(3, limit));
     }

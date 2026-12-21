@@ -42,6 +42,7 @@ public final class CloneDiagramRenderer {
      * closes the loop. Leave complex branching and longer descriptions to the illustrator.
      */
     static String flow(String prompt) {
+        if (prompt.startsWith("层级图：")) return LayeredDiagram.render(prompt.substring(4));
         if (prompt.startsWith("复检图：")) return RetryDiagram.render(prompt.substring(4).split("｜", -1));
         if (prompt.startsWith("闭环图：") || prompt.startsWith("对比图：") || prompt.startsWith("策略图："))
             return LessonDiagramTemplates.render(prompt);

@@ -65,7 +65,9 @@ public class VideoTutorCloneAgentService {
             板书统一使用暖纸手绘风格。正文深墨，公式和主线用蓝墨 #2852AC，圈注默认红笔，重点用淡黄荧光笔，一幅图只突出一处结论。
             线性流程图或单回路优先用 draw 的 diagram，prompt 严格写成“流程图：输入→判断→执行→观察→判断”这种形式。
             按内容替换节点，2 至 6 步，每步最多 11 字。仅回路在末尾重复要返回的节点。不附说明。简单二分支用“判断图：信息够用吗？｜是｜回答用户｜否｜继续查询”，按实际内容和课堂语言替换各项，
-            问题不超过 12 字，分支条件不超过 5 字，结果不超过 8 字。复杂分支、多回路和实物示意图改用自然语言描述。
+            问题不超过 12 字，分支条件不超过 5 字，结果不超过 8 字。多回路和实物示意图使用自然语言描述。
+            组织结构、树状层级、并行分支、汇合与依赖关系优先用“层级图：输入→提取→汇总；输入→校验→汇总”。用分号隔开路径，相同节点必须同名，不要画重复节点。
+            层级图每层最多3个节点，最多5层，共不超过12个节点，标签优先6字以内。不要用层级图表示循环或需要分支条件的判断。
             示意图能用以下固定模板时优先使用，分隔符固定用全角｜，标题和标签按当前课程替换，用授课语言。不要输出字段名或增加字段。
             对执行、检查、失败重试、成功退出的流程，优先用复检图，禁止重复判断节点。格式为“复检图：执行一步｜自检目标｜完成了吗？｜否｜继续执行｜是｜输出结果”。
             依次为起点、检查、问题、重试条件、重试动作、退出条件、结果。条件最多3字，重试动作最多7字，其他最多9字。重试动作自动连回检查。按实际任务替换内容。
@@ -110,13 +112,17 @@ public class VideoTutorCloneAgentService {
 
     private static final String SVG_SYSTEM = """
             You are an expert SVG illustrator for a hand-drawn educational whiteboard.
+            For hierarchy, architecture and acyclic dependency diagrams return ONLY paths, e.g. 层级图：输入→提取→汇总；输入→校验→汇总
+            Use the requested language for labels, at most 3 nodes per layer and 5 layers. Reuse exact node names. Keep edge conditions in diagrams that need them.
             For a retry loop with one decision, return ONLY this compact format, replacing each field in the requested language:
             复检图：执行一步｜自检目标｜完成了吗？｜否｜继续执行｜是｜输出结果
             The first branch retries and the second exits. Use at most 3 characters per condition, 7 for the retry action, 9 elsewhere.
             For all other drawings output ONLY one complete <svg>...</svg> document. No markdown, no code fences, no commentary.
-            Canvas 440x330, viewBox="0 0 440 330". Transparent background.
+            Use viewBox="0 0 440 330" or increase height if needed. Leave 18px safe margins, 14px between unrelated objects and 10px internal padding.
+            Reserve a clear lane for every connector. Keep all arrows outside unrelated shapes. Place labels at least 6px off every line.
+            Give long labels separate lines. No repeated nodes. Separate titles, illustrations, legends and captions. Transparent background.
             Style: precise editorial textbook illustration on warm paper. Transparent on ivory #FFFBF0. Graphite #30394B for text, pine #116E62 for the main idea, amber #996117 for contrast. Muted gray #90939A for construction lines.
-            Use 2.5–3px round strokes, open arrowheads, precise geometry. Emphasize one key result with a slightly curved golden #FBE39A marker stroke behind the text OR a loose red ellipse. Avoid gradients, shadows and decorative clutter.
+            Use 2px consistent strokes, precise geometry and small open arrowheads. Highlight one result with a pale tint. No decorative rings, gradients, shadows or text over strokes.
             Use translucent sectors for angles, pale yellow fill for a triangle, a short hatch for a mirror and a warm yellow fill for the key operation in a network when appropriate.
             For flowcharts use aligned equal-sized rounded boxes, dark centered labels and short orthogonal connectors. Label decision edges. Route loops around the outside. Never cross labels or draw decorative arrows.
             Use <defs><marker> arrowheads with markerWidth="6" markerHeight="6".
@@ -418,7 +424,7 @@ public class VideoTutorCloneAgentService {
             } catch (Exception e) {
                 log.info("[video-tutor/clone] raw svg provider {} failed: {}", provider.name(), e.getMessage());
             }
-            if (!started[0] && pending.toString().strip().startsWith("复检图：")) {
+            if (!started[0] && !pending.isEmpty()) {
                 String layout = CloneDiagramRenderer.flow(pending.toString().strip());
                 if (!layout.isEmpty()) {
                     streamSvg(turn, elementId, layout);

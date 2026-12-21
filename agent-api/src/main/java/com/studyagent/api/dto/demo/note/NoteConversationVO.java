@@ -1,5 +1,6 @@
 package com.studyagent.api.dto.demo.note;
 
+import com.studyagent.service.application.demo.note.NoteBlogTtsService;
 import com.fasterxml.jackson.databind.annotation.JsonSerialize;
 import com.studyagent.api.dto.verla.support.VerlaPublicIdVoSupport;
 import com.studyagent.common.datetime.UtcLocalDateTimeSerializer;
@@ -97,16 +98,13 @@ public class NoteConversationVO {
     @JsonSerialize(using = UtcLocalDateTimeSerializer.class)
     private LocalDateTime updatedAt;
 
-    public static NoteConversationVO from(NoteConversation c) {
-        return from(c, null, null);
+    public static NoteConversationVO from(NoteBlogTtsService audio, NoteConversation c) {
+        return from(audio, c, null, null);
     }
 
-    public static NoteConversationVO from(NoteConversation c, List<NoteMessage> messages) {
-        return from(c, messages, null);
-    }
-
-    public static NoteConversationVO from(NoteConversation c, List<NoteMessage> messages,
-                                         Map<String, Object> pendingProposal) {        if (c == null) {
+    public static NoteConversationVO from(NoteBlogTtsService audio, NoteConversation c, List<NoteMessage> messages,
+                                          Map<String, Object> pendingProposal) {
+        if (c == null) {
             return null;
         }
         return NoteConversationVO.builder()
@@ -139,7 +137,7 @@ public class NoteConversationVO {
                         ? "classic" : c.getInfographicStyle())
                 .features(splitFeatures(c.getFeatures()))
                 .blogAudioStatus(c.getBlogAudioStatus())
-                .blogAudioJson(c.getBlogAudioJson())
+                .blogAudioJson(c.getBlogAudioJson() == null ? null : audio.playbackManifest(c.getId(), c.getBlogAudioJson()))
                 .createdAt(c.getCreatedAt())
                 .updatedAt(c.getUpdatedAt())
                 .build();

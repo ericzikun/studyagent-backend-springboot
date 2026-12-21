@@ -8,7 +8,6 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -32,6 +31,9 @@ public class FileApplicationService {
     
     @Value("${file.storage.upload-path:./storage/uploads}")
     private String uploadPath;
+
+    @Value("${verla.attachment.local-fallback-enabled:false}")
+    private boolean localFallbackEnabled;
     
     /**
      * 上传文件
@@ -39,7 +41,6 @@ public class FileApplicationService {
      * @param filename 文件名
      * @return objectId
      */
-    @Transactional
     public String uploadFile(String base64Content, String filename) {
         // 1. 解码 base64
         byte[] fileContent = fileDomainService.decodeBase64(base64Content);
@@ -51,7 +52,22 @@ public class FileApplicationService {
         String objectId = fileDomainService.generateObjectId();
         
         // 4. 保存文件到存储
-        String storagePath = saveFileToStorage(fileContent, objectId, filename);
+        String ossKey = null;
+        String storagePath;
+        if (ossStorageService.isEnabled()) {
+            ossKey = ossStorageService.uploadFile(fileContent, objectId, filename);
+            if (ossKey == null || ossKey.isBlank()) {
+                throw new IllegalStateException("OSS upload failed");
+            }
+            storagePath = ossStorageService.formatVerlaStorageUri(ossKey);
+            if (storagePath == null || storagePath.isBlank()) {
+                throw new IllegalStateException("Missing OSS storage URI");
+            }
+        } else if (localFallbackEnabled) {
+            storagePath = saveFileToStorage(fileContent, objectId, filename);
+        } else {
+            throw new IllegalStateException("OSS storage not configured");
+        }
         
         // 5. 创建文件领域模型
         File file = File.builder()
@@ -61,7 +77,8 @@ public class FileApplicationService {
             .contentType(detectContentType(filename))
             .fileSize((long) fileContent.length)
             .storagePath(storagePath)
-            .storageType(1) // 1-本地存储
+            .ossKey(ossKey)
+            .storageType(ossKey == null ? 1 : 2)
             .markdownStatus(0) // 0-未转换
             .build();
         
@@ -69,12 +86,6 @@ public class FileApplicationService {
         File savedFile = fileRepository.save(file);
         
         log.info("文件上传成功: objectId={}, filename={}", savedFile.getObjectId(), filename);
-        
-        // 7. 异步上传到阿里云 OSS 作为备份
-        if (ossStorageService.isEnabled()) {
-            log.info("开始异步上传文件到 OSS: objectId={}", savedFile.getObjectId());
-            ossStorageService.uploadFileAsync(fileContent, savedFile.getObjectId(), filename);
-        }
         
         return savedFile.getObjectId();
     }
@@ -90,7 +101,7 @@ public class FileApplicationService {
     }
 
     /**
-     * 读取文件字节：优先本地 storagePath，不存在则按 ossKey 从 OSS 回源
+     * 读取文件字节：优先通过 ossKey 读取，本地路径仅用于显式启用的开发环境
      */
     public Optional<byte[]> loadFileContent(String objectId) {
         return loadFileContent(getFileByObjectId(objectId));
@@ -109,13 +120,6 @@ public class FileApplicationService {
     }
 
     private byte[] readFileBytes(File file) throws IOException {
-        String pathStr = file.getStoragePath();
-        if (pathStr != null && !pathStr.isBlank()) {
-            Path p = Paths.get(pathStr);
-            if (Files.isRegularFile(p)) {
-                return Files.readAllBytes(p);
-            }
-        }
         String ossKey = file.getOssKey();
         if (ossKey != null && !ossKey.isBlank() && ossStorageService.isEnabled()) {
             byte[] fromOss = ossStorageService.getObjectBytes(ossKey.trim());
@@ -124,6 +128,13 @@ public class FileApplicationService {
                 return fromOss;
             }
             log.warn("OSS 中未找到或内容为空: objectId={}, ossKey={}", file.getObjectId(), ossKey);
+        }
+        String pathStr = file.getStoragePath();
+        if (localFallbackEnabled && pathStr != null && !pathStr.isBlank() && !pathStr.startsWith("oss://")) {
+            Path p = Paths.get(pathStr);
+            if (Files.isRegularFile(p)) {
+                return Files.readAllBytes(p);
+            }
         }
         throw new IOException("File not found locally or in OSS: objectId=" + file.getObjectId());
     }

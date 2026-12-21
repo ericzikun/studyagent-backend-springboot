@@ -23,8 +23,8 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import com.studyagent.common.datetime.DateTimeFormats;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
+import com.studyagent.service.application.VerlaSharedState;
+import java.time.Duration;
 
 /**
  * Agent 事件应用服务
@@ -55,39 +55,10 @@ public class AgentEventApplicationService {
     @Autowired
     private org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
     
-    /**
-     * 简单的内存去重缓存（生产环境建议使用 Redis）
-     * Key: eventId, Value: 过期时间戳
-     */
-    private final ConcurrentHashMap<String, Long> processedEvents = new ConcurrentHashMap<>();
-    
-    /**
-     * 事件过期时间（24小时）
-     */
-    private static final long EVENT_EXPIRE_MS = TimeUnit.HOURS.toMillis(24);
-    
-    /**
-     * 检查事件是否已处理（幂等性检查）
-     */
+    private final VerlaSharedState shared;
+
     public boolean isDuplicateEvent(String eventId) {
-        if (eventId == null) {
-            return false;
-        }
-        
-        // 清理过期的事件ID
-        long now = System.currentTimeMillis();
-        processedEvents.entrySet().removeIf(entry -> entry.getValue() < now);
-        
-        return processedEvents.containsKey(eventId);
-    }
-    
-    /**
-     * 标记事件已处理
-     */
-    private void markEventProcessed(String eventId) {
-        if (eventId != null) {
-            processedEvents.put(eventId, System.currentTimeMillis() + EVENT_EXPIRE_MS);
-        }
+        return eventId != null && shared.read("legacy-event:" + eventId) != null;
     }
 
     /**
@@ -95,13 +66,9 @@ public class AgentEventApplicationService {
      */
     @Async("agentEventExecutor")
     public void processEventAsync(AgentEventRequest request) {
+        String key = "legacy-event:" + request.getEventId();
+        String owner = null;
         try {
-            // 再次检查幂等性（防止并发）
-            if (isDuplicateEvent(request.getEventId())) {
-                log.debug("跳过重复事件: eventId={}", request.getEventId());
-                return;
-            }
-            
             // 解析事件类型
             AgentEventType eventType = AgentEventType.fromString(request.getEventType());
             if (eventType == null) {
@@ -109,6 +76,10 @@ public class AgentEventApplicationService {
                 return;
             }
             
+            if (request.getEventId() != null) {
+                owner = shared.claim(key, Duration.ofHours(24));
+                if (owner == null) return;
+            }
             // 根据事件类型分发处理
             switch (eventType) {
                 case TASK_STARTED:
@@ -158,12 +129,17 @@ public class AgentEventApplicationService {
             }
             
             // 标记事件已处理
-            markEventProcessed(request.getEventId());
+            if (owner != null) {
+                String token = owner;
+                owner = null;
+                shared.finish(key, token, "done");
+            }
             
             log.info("事件处理完成: eventId={}, eventType={}", 
                     request.getEventId(), request.getEventType());
                     
         } catch (Exception e) {
+            if (owner != null) shared.release(key, owner);
             log.error("事件处理异常: eventId={}, error={}", 
                     request.getEventId(), e.getMessage(), e);
         }

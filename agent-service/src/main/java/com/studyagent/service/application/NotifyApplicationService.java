@@ -21,8 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.time.Duration;
 
 @Slf4j
 @Service
@@ -42,8 +41,7 @@ public class NotifyApplicationService {
     private final NotifyConfig notifyConfig;
     private final NotifySender notifySender;
 
-    private final ConcurrentHashMap<String, Long> idempotencyCache = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, Integer> rateLimitCounters = new ConcurrentHashMap<>();
+    private final VerlaSharedState shared;
 
     @PostConstruct
     public void validateBootConfig() {
@@ -102,11 +100,6 @@ public class NotifyApplicationService {
                         true);
             }
 
-            if (isDuplicateEvent(eventId, sourceService)) {
-                return buildError(4003, "duplicate event", eventId, sourceService, scene, level, contentType, env,
-                        "deduplicated", "DUPLICATE_EVENT", "eventId within idempotency window", false);
-            }
-
             Map<String, Object> validatedMetadata = validateMetadata(request.getMetadata());
             Map<String, Object> sanitizedMetadata = sanitizeMetadata(validatedMetadata, scene, env);
 
@@ -124,14 +117,33 @@ public class NotifyApplicationService {
                     .metadata(sanitizedMetadata)
                     .build();
 
+            String key = "notify:" + env + ":" + sourceService + ":" + target + ":" + eventId;
+            boolean deduplicate = notifyConfig.getIdempotency().isEnabled() && StringUtils.isNotBlank(eventId);
+            String owner = deduplicate ? shared.claim(key, Duration.ofSeconds(
+                    Math.max(1, notifyConfig.getIdempotency().getTtlSeconds()))) : null;
+            if (deduplicate && owner == null) {
+                return buildError(4003, "duplicate event", eventId, sourceService, scene, level, contentType, env,
+                        "deduplicated", "DUPLICATE_EVENT", "eventId within idempotency window", false);
+            }
+
             NotifySendResult sendResult = notifySender.send(message);
             if (sendResult == null || !sendResult.isSuccess()) {
                 String detail = sendResult == null ? "robot sender returned null" : StringUtils.defaultIfBlank(sendResult.getErrorMessage(), "robot send failed");
                 boolean retryable = sendResult != null && sendResult.isRetryable();
+                if (owner != null && retryable) {
+                    shared.release(key, owner);
+                }
                 return buildError(5000, "robot send failed", eventId, sourceService, scene, level, contentType, env,
                         "failed", "DOWNSTREAM_ERROR", detail, retryable);
             }
 
+            if (owner != null) {
+                try {
+                    shared.finish(key, owner, "sent");
+                } catch (RuntimeException ex) {
+                    log.warn("notify sent but unable to mark completion eventId={}", eventId);
+                }
+            }
             NotifyDispatchResult.NotifyDispatchData data = NotifyDispatchResult.NotifyDispatchData.builder()
                     .eventId(eventId)
                     .sourceService(sourceService)
@@ -291,49 +303,13 @@ public class NotifyApplicationService {
                 || value.contains("accesskey");
     }
 
-    private boolean isDuplicateEvent(String eventId, String sourceService) {
-        if (!notifyConfig.getIdempotency().isEnabled() || StringUtils.isBlank(eventId)) {
-            return false;
-        }
-
-        long now = System.currentTimeMillis();
-        long ttlMs = Math.max(1, notifyConfig.getIdempotency().getTtlSeconds()) * 1000L;
-        idempotencyCache.entrySet().removeIf(entry -> entry.getValue() <= now);
-
-        String key = sourceService + "#" + eventId;
-        AtomicBoolean duplicated = new AtomicBoolean(false);
-        idempotencyCache.compute(key, (k, expireAt) -> {
-            if (expireAt != null && expireAt > now) {
-                duplicated.set(true);
-                return expireAt;
-            }
-            return now + ttlMs;
-        });
-        if (duplicated.get()) {
-            log.warn("notify deduplicated: eventId={}, sourceService={}, deduplicated=true", eventId, sourceService);
-        }
-        return duplicated.get();
-    }
-
     private RateLimitDecision checkRateLimit(String sourceService) {
         if (!notifyConfig.getRateLimit().isEnabled()) {
             return new RateLimitDecision(false, 0, Math.max(1, notifyConfig.getRateLimit().getPerServicePerMinute()));
         }
 
-        long currentMinute = System.currentTimeMillis() / 60_000;
         int limit = Math.max(1, notifyConfig.getRateLimit().getPerServicePerMinute());
-
-        rateLimitCounters.entrySet().removeIf(entry -> {
-            int idx = entry.getKey().lastIndexOf(':');
-            if (idx <= 0) {
-                return true;
-            }
-            long minute = Long.parseLong(entry.getKey().substring(idx + 1));
-            return minute < currentMinute;
-        });
-
-        String counterKey = sourceService + ":" + currentMinute;
-        int currentCount = rateLimitCounters.merge(counterKey, 1, Integer::sum);
+        int currentCount = shared.countThisMinute("notify:" + sourceService);
         boolean exceeded = currentCount > limit;
         if (exceeded) {
             log.warn("notify rate limit triggered: sourceService={}, currentCount={}, limit={}", sourceService, currentCount, limit);

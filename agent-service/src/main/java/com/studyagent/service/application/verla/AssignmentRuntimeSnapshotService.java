@@ -109,10 +109,10 @@ public class AssignmentRuntimeSnapshotService {
      */
     public AssignmentRuntimeSnapshotView getSnapshot(Long conversationId) {
         List<VerlaEventInbox> recentEvents =
-                eventInboxRepository.findRecentProcessedByConversation(conversationId, EVENT_SCAN_LIMIT);
+                eventInboxRepository.findRecentDeliveries(conversationId, EVENT_SCAN_LIMIT);
         Long resumeAfterEventId = recentEvents == null || recentEvents.isEmpty()
                 ? 0L
-                : recentEvents.get(0).getId();
+                : recentEvents.get(0).getDeliverySeq();
 
         List<VerlaMessage> messages = chronologicalMessages(
                 messageRepository.findByCursor(conversationId, null, MESSAGE_LIMIT));

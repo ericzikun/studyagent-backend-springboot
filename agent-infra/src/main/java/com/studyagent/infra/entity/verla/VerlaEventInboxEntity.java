@@ -20,6 +20,8 @@ public class VerlaEventInboxEntity {
 
     @TableId(type = IdType.AUTO)
     private Long id;
+    private Long deliverySeq;
+    private String deliveryProgress;
 
     private String messageId;
     private String correlationId;

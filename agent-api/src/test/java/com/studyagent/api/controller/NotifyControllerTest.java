@@ -29,7 +29,10 @@ class NotifyControllerTest {
                 .deliveryId("dt_1")
                 .build();
 
-        notifyApplicationService = new NotifyApplicationService(config, sender);
+        var shared = org.mockito.Mockito.mock(com.studyagent.service.application.VerlaSharedState.class);
+        org.mockito.Mockito.when(shared.claim(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any()))
+                .thenReturn("owner");
+        notifyApplicationService = new NotifyApplicationService(config, sender, shared);
         notifyController = new NotifyController(notifyApplicationService);
     }
 

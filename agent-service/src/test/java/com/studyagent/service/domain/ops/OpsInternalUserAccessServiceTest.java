@@ -34,12 +34,12 @@ class OpsInternalUserAccessServiceTest {
     }
 
     @Test
-    void isInternal_cachesMembership() {
-        when(repository.existsActiveInternal("user_internal")).thenReturn(true);
+    void isInternal_observesRevocation() {
+        when(repository.existsActiveInternal("user_internal")).thenReturn(true, false);
 
         assertTrue(service.isInternal("user_internal"));
-        assertTrue(service.isInternal("user_internal"));
-        verify(repository, times(1)).existsActiveInternal("user_internal");
+        assertFalse(service.isInternal("user_internal"));
+        verify(repository, times(2)).existsActiveInternal("user_internal");
     }
 
     @Test

@@ -10,7 +10,13 @@ import java.nio.charset.StandardCharsets;
 
 @Slf4j
 @RequiredArgsConstructor
-public class VerlaRedisCacheInvalidationSubscriber implements MessageListener {
+public class VerlaRedisCacheInvalidationSubscriber implements MessageListener, org.springframework.data.redis.connection.SubscriptionListener {
+
+    @Override
+    public void onChannelSubscribed(byte[] channel, long count) {
+        // Pub/Sub cannot replay invalidations missed while disconnected.
+        queryService.clearLocalContext();
+    }
 
     private final ObjectMapper objectMapper;
     private final VerlaContextQueryService queryService;

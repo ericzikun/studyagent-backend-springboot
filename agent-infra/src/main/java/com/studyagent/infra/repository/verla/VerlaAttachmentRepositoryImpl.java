@@ -45,6 +45,12 @@ public class VerlaAttachmentRepositoryImpl
     }
 
     @Override
+    public VerlaAttachment findByObjectIdForUpdate(String objectId) {
+        VerlaAttachmentEntity row = baseMapper.selectByObjectIdForUpdate(objectId);
+        return row == null ? null : toDomain(row);
+    }
+
+    @Override
     public VerlaAttachment findByObjectId(String objectId) {
         if (objectId == null || objectId.isBlank()) {
             return null;
@@ -175,9 +181,12 @@ public class VerlaAttachmentRepositoryImpl
         if (patch == null || patch.getObjectId() == null || patch.getObjectId().isBlank()) {
             throw new IllegalArgumentException("object_id is required");
         }
-        VerlaAttachmentEntity existing = this.baseMapper.selectByObjectId(patch.getObjectId());
+        VerlaAttachmentEntity existing = this.baseMapper.selectByObjectIdForUpdate(patch.getObjectId());
         if (existing == null) {
             throw new IllegalStateException("attachment not found: " + patch.getObjectId());
+        }
+        if (patch.getUploadParseSkipped() != null) {
+            existing.setUploadParseSkipped(patch.getUploadParseSkipped());
         }
         if (patch.getStorageUri() != null) {
             existing.setStorageUri(patch.getStorageUri());
@@ -241,6 +250,7 @@ public class VerlaAttachmentRepositoryImpl
                 .ossKey(e.getOssKey())
                 .checksumSha256(e.getChecksumSha256())
                 .status(e.getStatus())
+                .uploadParseSkipped(e.getUploadParseSkipped())
                 .parseProgress(e.getParseProgress())
                 .parseError(e.getParseError())
                 .summary(e.getSummary())
@@ -270,6 +280,7 @@ public class VerlaAttachmentRepositoryImpl
                 .setOssKey(d.getOssKey())
                 .setChecksumSha256(d.getChecksumSha256())
                 .setStatus(d.getStatus())
+                .setUploadParseSkipped(d.getUploadParseSkipped())
                 .setParseProgress(d.getParseProgress())
                 .setParseError(d.getParseError())
                 .setSummary(d.getSummary())

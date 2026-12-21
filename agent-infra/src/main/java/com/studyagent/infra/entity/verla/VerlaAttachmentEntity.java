@@ -32,6 +32,7 @@ public class VerlaAttachmentEntity {
     private String ossKey;
     private String checksumSha256;
     private String status;
+    private Boolean uploadParseSkipped;
     private Integer parseProgress;
     private String parseError;
     private String summary;

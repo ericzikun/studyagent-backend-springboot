@@ -20,6 +20,17 @@ class NotifyApplicationServiceTest {
 
     private NotifyApplicationService service;
 
+    private VerlaSharedState sharedState() {
+        var shared = org.mockito.Mockito.mock(VerlaSharedState.class);
+        var keys = new java.util.HashSet<String>();
+        var counts = new java.util.HashMap<String, Integer>();
+        org.mockito.Mockito.when(shared.claim(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any()))
+                .thenAnswer(i -> keys.add(i.getArgument(0)) ? "owner" : null);
+        org.mockito.Mockito.when(shared.countThisMinute(org.mockito.ArgumentMatchers.anyString()))
+                .thenAnswer(i -> counts.merge(i.getArgument(0), 1, Integer::sum));
+        return shared;
+    }
+
     @BeforeEach
     void setUp() {
         NotifyConfig config = new NotifyConfig();
@@ -40,7 +51,7 @@ class NotifyApplicationServiceTest {
             }
         };
 
-        service = new NotifyApplicationService(config, sender);
+        service = new NotifyApplicationService(config, sender, sharedState());
     }
 
     @Test
@@ -99,7 +110,7 @@ class NotifyApplicationServiceTest {
         config.getRateLimit().setPerServicePerMinute(1);
 
         NotifySender sender = message -> NotifySendResult.builder().success(true).deliveryId("dt_test_rl").build();
-        NotifyApplicationService rateLimitService = new NotifyApplicationService(config, sender);
+        NotifyApplicationService rateLimitService = new NotifyApplicationService(config, sender, sharedState());
 
         NotifyDispatchResult first = rateLimitService.dispatch(baseRequest().toBuilder().eventId("evt_rl_1").build(), "notify-token");
         NotifyDispatchResult second = rateLimitService.dispatch(baseRequest().toBuilder().eventId("evt_rl_2").build(), "notify-token");
@@ -164,7 +175,7 @@ class NotifyApplicationServiceTest {
             }
         };
 
-        NotifyApplicationService routeService = new NotifyApplicationService(config, sender);
+        NotifyApplicationService routeService = new NotifyApplicationService(config, sender, sharedState());
         NotifyDispatchResult result = routeService.dispatch(baseRequest().toBuilder().target("payment").build(), "notify-token");
 
         assertThat(result.getCode()).isEqualTo(4004);
@@ -184,7 +195,7 @@ class NotifyApplicationServiceTest {
             captured.set(message);
             return NotifySendResult.builder().success(true).deliveryId("dt_test_metadata").build();
         };
-        NotifyApplicationService metadataService = new NotifyApplicationService(config, sender);
+        NotifyApplicationService metadataService = new NotifyApplicationService(config, sender, sharedState());
 
         Map<String, Object> metadata = new LinkedHashMap<>();
         metadata.put("taskId", "task_9527");
@@ -219,7 +230,7 @@ class NotifyApplicationServiceTest {
             captured.set(message);
             return NotifySendResult.builder().success(true).deliveryId("dt_test_mask").build();
         };
-        NotifyApplicationService metadataService = new NotifyApplicationService(config, sender);
+        NotifyApplicationService metadataService = new NotifyApplicationService(config, sender, sharedState());
 
         Map<String, Object> metadata = new LinkedHashMap<>();
         metadata.put("apiToken", "secret-token-value");
@@ -267,7 +278,7 @@ class NotifyApplicationServiceTest {
             captured.set(message);
             return NotifySendResult.builder().success(true).deliveryId("dt_test_truncate").build();
         };
-        NotifyApplicationService truncateService = new NotifyApplicationService(config, sender);
+        NotifyApplicationService truncateService = new NotifyApplicationService(config, sender, sharedState());
 
         String longContent = "x".repeat(1200);
         NotifyDispatchRequest request = baseRequest().toBuilder()
@@ -294,7 +305,7 @@ class NotifyApplicationServiceTest {
             captured.set(message);
             return NotifySendResult.builder().success(true).deliveryId("dt_test_ts").build();
         };
-        NotifyApplicationService timestampService = new NotifyApplicationService(config, sender);
+        NotifyApplicationService timestampService = new NotifyApplicationService(config, sender, sharedState());
 
         NotifyDispatchRequest request = baseRequest().toBuilder()
                 .timestamp(null)

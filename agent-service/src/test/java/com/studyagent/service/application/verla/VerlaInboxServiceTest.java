@@ -75,12 +75,28 @@ class VerlaInboxServiceTest {
 
     @BeforeEach
     void setup() {
+        when(inboxRepo.assignDelivery(any(), any())).thenReturn(102L);
         when(progressEstimator.enrichAssignmentRunPayload(any(), any(), any(), any()))
                 .thenAnswer(invocation -> invocation.getArgument(1));
         service = new VerlaInboxService(
                 inboxRepo, cursorRepo, dispatcher, meterRegistry, objectMapper,
                 ssePublisherProvider, progressEstimator, eventPublisher);
         service.init();
+    }
+
+    @Test
+    void earlySecondRowMustNotMoveTheBrowserCursorBackwards() {
+        when(ssePublisherProvider.getIfAvailable()).thenReturn(ssePublisher);
+        when(inboxRepo.tryInsert(any())).thenReturn(true);
+        when(cursorRepo.lockOrInit(eq(9001L), any(), any())).thenReturn(cursor(9001L, 1L, 0L));
+        when(inboxRepo.findReady(9001L, 1L)).thenReturn(sampleInboxRow(101L, 9001L, 1L, "AGENT_STARTED"));
+        when(inboxRepo.findReady(9001L, 2L)).thenReturn(sampleInboxRow(100L, 9001L, 2L, "AGENT_PROGRESS"));
+        service.ingest(envelope(9001L, 1L, "AGENT_STARTED"));
+        var frames = org.mockito.ArgumentCaptor.forClass(com.studyagent.service.application.verla.sse.VerlaSseEventPayload.class);
+        verify(ssePublisher, times(2)).publish(eq(1L), frames.capture());
+        var sent = frames.getAllValues();
+        org.junit.jupiter.api.Assertions.assertTrue(sent.get(1).getId() > sent.get(0).getId(),
+                "browser discards a decreasing event ID");
     }
 
     @Test

@@ -26,6 +26,15 @@ public interface VerlaEventInboxRepository {
 
     int markProcessed(Long id);
 
+    /** Assign visible events in processing order at the end of the caller's transaction. */
+    long assignDelivery(Long conversationId, List<VerlaEventInbox> rows);
+
+    /** Zero for an empty conversation, null for a deleted or missing conversation. */
+    Long latestDelivery(Long conversationId);
+
+    /** Snapshot state and its resume cursor must come from the same delivery-ordered result. */
+    List<VerlaEventInbox> findRecentDeliveries(Long conversationId, int limit);
+
     int markSkipped(Long id, String reason);
 
     int markFailed(Long id, String reason);
@@ -36,7 +45,7 @@ public interface VerlaEventInboxRepository {
     List<Long> findStuckSessions(int limit);
 
     /**
-     * SSE 断线补发：取该 conversation 中 status=PROCESSED 且 id > afterId 的事件，按 id 升序。
+     * SSE 断线补发：取该 conversation 中 status=PROCESSED 且 delivery_seq > afterId 的事件，按 delivery_seq 升序。
      * <p>
      * 详见 docs/verla-Java侧MVP技术方案.md §13.3。
      */

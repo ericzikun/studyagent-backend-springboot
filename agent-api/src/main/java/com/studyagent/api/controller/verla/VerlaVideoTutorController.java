@@ -208,6 +208,21 @@ public class VerlaVideoTutorController {
         return Result.success(knowledgeImages.read(cid, user));
     }
 
+    @GetMapping("/{cid}/video-tutor/clone/knowledge-images/{imageId}/content")
+    public ResponseEntity<byte[]> knowledgeOriginal(
+            @RequestAttribute("clerkUserId") String user,
+            @VerlaPublicId(VerlaPublicIdType.CONVERSATION) @PathVariable Long cid,
+            @PathVariable("imageId") String imageId) {
+        ownedLesson(user, cid);
+        return knowledgeImages.original(cid, imageId)
+                .map(image -> ResponseEntity.ok()
+                        .header("Cache-Control", "private, no-store")
+                        .header("X-Content-Type-Options", "nosniff")
+                        .contentType(MediaType.parseMediaType(image.mime()))
+                        .body(image.bytes()))
+                .orElseGet(() -> ResponseEntity.notFound().build());
+    }
+
     @PostMapping("/{cid}/video-tutor/clone/knowledge-images")
     public Result<KnowledgeImageTool.View> knowledgeAction(
             @RequestAttribute("clerkUserId") String user,

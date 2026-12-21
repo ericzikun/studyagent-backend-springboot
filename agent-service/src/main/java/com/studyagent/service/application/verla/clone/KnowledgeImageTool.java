@@ -99,6 +99,28 @@ public class KnowledgeImageTool implements DisposableBean {
                 state.suggestion == null ? null : state.suggestion.topic(), 3 - state.count(false));
     }
 
+    public record Original(byte[] bytes, String mime) {}
+
+    /** Only resolve stored object keys for completed images of this lesson. */
+    public Optional<Original> original(Long cid, String id) {
+        for (Entry entry : store.read(cid).items()) {
+            Image item = entry.image();
+            if (!item.id().equals(id) || !"ready".equals(item.status()) || item.url() == null) continue;
+            String prefix = "studyagent/video_tutor/knowledge/" + id + ".";
+            if (!item.url().startsWith(prefix)) continue;
+            String mime = switch (item.url().substring(prefix.length())) {
+                case "png" -> "image/png";
+                case "jpg", "jpeg" -> "image/jpeg";
+                case "webp" -> "image/webp";
+                default -> null;
+            };
+            if (mime == null) continue;
+            byte[] bytes = provider.original(item.url());
+            if (bytes != null && bytes.length > 0) return Optional.of(new Original(bytes, mime));
+        }
+        return Optional.empty();
+    }
+
     public View toggle(Long cid, String user, boolean on) {
         if (!enabled(user)) return read(cid, user);
         return view(store.change(cid, s -> new State(on, s.items, on ? s.suggestion : null)), user);

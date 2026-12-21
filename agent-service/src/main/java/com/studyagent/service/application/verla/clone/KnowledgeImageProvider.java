@@ -70,6 +70,10 @@ public class KnowledgeImageProvider {
         return path;
     }
 
+    byte[] original(String key) {
+        return oss.getObjectBytes(key);
+    }
+
     String sign(String key) {
         return oss.signImage(key);
     }

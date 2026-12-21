@@ -205,7 +205,7 @@ public class VideoTutorSttHandler extends AbstractWebSocketHandler {
         executor.shutdownNow();
     }
 
-    private static final class AsrSession implements WebSocket.Listener {
+    static final class AsrSession implements WebSocket.Listener {
         private final WebSocketSession client;
         private final VideoTutorSttProperties props;
         private final String key;
@@ -214,6 +214,7 @@ public class VideoTutorSttHandler extends AbstractWebSocketHandler {
         private final CountDownLatch started = new CountDownLatch(1);
         private final java.util.concurrent.atomic.AtomicReference<String> failure =
                 new java.util.concurrent.atomic.AtomicReference<>("");
+        private final StringBuilder incoming = new StringBuilder();
         private volatile WebSocket vendor;
         private volatile boolean ready;
         private volatile boolean closed;
@@ -248,11 +249,7 @@ public class VideoTutorSttHandler extends AbstractWebSocketHandler {
                         || !failure.get().isEmpty()) {
                     throw new IllegalStateException(failure.get().isEmpty() ? "task-started timeout" : failure.get());
                 }
-                ready = true;
-                send(client, Map.of("type", "ready"));
-                for (byte[] frame = pending.poll(); frame != null; frame = pending.poll()) {
-                    forward(frame);
-                }
+                activate();
                 log.info("[video-tutor/stt] ready hints={} model={}", hints, props.getModel());
             } catch (Exception e) {
                 closed = true;
@@ -262,7 +259,18 @@ public class VideoTutorSttHandler extends AbstractWebSocketHandler {
             }
         }
 
-        void feed(byte[] pcm) {
+        synchronized void activate() {
+            if (closed) return;
+            // Drain in order before allowing a newly captured frame to overtake buffered audio.
+            for (byte[] frame = pending.poll(); frame != null && !closed; frame = pending.poll()) {
+                forward(frame);
+            }
+            if (closed) return;
+            ready = true;
+            send(client, Map.of("type", "ready"));
+        }
+
+        synchronized void feed(byte[] pcm) {
             if (closed || pcm == null || pcm.length == 0) return;
             if (!ready) {
                 if (pending.size() >= MAX_PENDING_FRAMES) pending.poll();
@@ -276,11 +284,16 @@ public class VideoTutorSttHandler extends AbstractWebSocketHandler {
             WebSocket ws = vendor;
             if (ws == null || closed) return;
             try {
-                ws.sendBinary(ByteBuffer.wrap(pcm), true);
+                // The JDK allows only one outstanding data write. Completion means the
+                // bytes were written locally, not that recognition has completed.
+                ws.sendBinary(ByteBuffer.wrap(pcm), true).get(2, TimeUnit.SECONDS);
                 frames += 1;
             } catch (Exception e) {
-                closed = true;
-                logStats("send-failed");
+                if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+                if (!closed) {
+                    close();
+                    send(client, Map.of("type", "closed", "reason", "send-failed"));
+                }
             }
         }
 
@@ -294,7 +307,7 @@ public class VideoTutorSttHandler extends AbstractWebSocketHandler {
             pending.clear();
         }
 
-        void finish() {
+        synchronized void finish() {
             WebSocket ws = vendor;
             if (ws == null || closed) return;
             try {
@@ -361,7 +374,22 @@ public class VideoTutorSttHandler extends AbstractWebSocketHandler {
 
         @Override
         public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
-            String text = data == null ? "" : data.toString();
+            if (closed) return null;
+            // A single ASR result (especially one containing word timestamps) can span
+            // multiple listener callbacks. Never parse an incomplete JSON document.
+            if (data != null) incoming.append(data);
+            if (incoming.length() > 1_048_576) {
+                incoming.setLength(0);
+                close();
+                send(client, Map.of("type", "closed", "reason", "oversized-result"));
+                return null;
+            }
+            if (!last) {
+                webSocket.request(1);
+                return null;
+            }
+            String text = incoming.toString();
+            incoming.setLength(0);
             try {
                 JsonObject event = JsonParser.parseString(text).getAsJsonObject();
                 JsonObject header = event.has("header") ? event.getAsJsonObject("header") : null;

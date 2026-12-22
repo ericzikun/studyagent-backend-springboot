@@ -28,6 +28,10 @@ public class KnowledgeImageTool implements DisposableBean {
     record Entry(Image image, List<String> points, String source) {
         boolean pending() { return "pending".equals(image.status()); }
         boolean failed() { return "failed".equals(image.status()); }
+        Entry preview(KnowledgeDiagram diagram) {
+            return new Entry(new Image(image.id(), image.topic(), "pending", null,
+                    image.createdAt(), image.automatic(), diagram), points, source);
+        }
         Entry finish(String url, KnowledgeDiagram diagram) {
             return new Entry(new Image(image.id(), image.topic(), url == null ? "failed" : "ready",
                     url, image.createdAt(), image.automatic(), url == null ? null : diagram), points, source);
@@ -237,8 +241,13 @@ public class KnowledgeImageTool implements DisposableBean {
                         long age = System.currentTimeMillis() - job.image.createdAt();
                         if (age < 45_000) diagram = agent.planKnowledge(job.image.topic(), content, lang);
                         // Leave 180s for rendering plus a margin for upload before the reservation expires.
-                        if (diagram != null && System.currentTimeMillis() - job.image.createdAt() < 45_000)
+                        if (diagram != null && System.currentTimeMillis() - job.image.createdAt() < 45_000
+                                && publishPreview(cid, id, diagram)) {
+                            long renderStart = System.currentTimeMillis();
                             key = provider.generate(id, diagram, content, lang);
+                            log.info("knowledge timing cid={} queueMs={} planMs={} renderAndUploadMs={}",
+                                    cid, age, renderStart - job.image.createdAt() - age, System.currentTimeMillis() - renderStart);
+                        }
                     } catch (Exception e) {
                         log.warn("knowledge image failed cid={} type={}", cid, e.getClass().getSimpleName());
                     }
@@ -249,6 +258,17 @@ public class KnowledgeImageTool implements DisposableBean {
             }
         });
         return reserved;
+    }
+
+    // Publish only to the matching reservation. Never hold the lesson lock across network calls.
+    private boolean publishPreview(Long cid, String id, KnowledgeDiagram diagram) {
+        State result = store.change(cid, old -> {
+            State s = old.expire(System.currentTimeMillis());
+            if (s.items.stream().noneMatch(i -> i.pending() && id.equals(i.image.id()))) return s;
+            return new State(s.automatic, s.items.stream().map(i ->
+                    id.equals(i.image.id()) ? i.preview(diagram) : i).toList(), s.suggestion);
+        });
+        return result.items.stream().anyMatch(i -> i.pending() && id.equals(i.image.id()));
     }
 
     private void complete(Long cid, String id, String key, KnowledgeDiagram diagram) {

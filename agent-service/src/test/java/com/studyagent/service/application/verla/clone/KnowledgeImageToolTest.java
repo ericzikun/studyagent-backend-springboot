@@ -142,6 +142,8 @@ class KnowledgeImageToolTest {
         listener.accept(plan);
         assertThat(tool.manual(1L,"test","zh","tree",messages).remaining()).isEqualTo(3);
         awaitStatus("pending");
+        verify(provider,timeout(1200)).generate(any(),eq(diagram),any(),any());
+        assertThat(tool.read(1L,"test").items().get(0).diagram()).isEqualTo(diagram);
         assertThat(tool.listener(1L,"test","zh")).isNull();
         release.countDown();
         awaitStatus("ready");
@@ -213,8 +215,8 @@ class KnowledgeImageToolTest {
                 awaitStatus("ready");
             }
         }
-        assertThat(prompts.get(0)).contains("首个完整模块");
-        assertThat(prompts.get(1)).contains("已有知识图").doesNotContain("首个完整模块");
+        assertThat(prompts.get(0)).contains("首个模块有三条明确事实");
+        assertThat(prompts.get(1)).contains("已有知识图").doesNotContain("首个模块有三条明确事实");
     }
 
     @Test void agentRetriesInvalidRelationAndReturnsTypedPlan() throws Exception {
@@ -263,6 +265,39 @@ class KnowledgeImageToolTest {
         awaitStatus("failed");
         assertThat(tool.read(1L,"test").items().get(0).diagram()).isNull();
         assertThat(tool.listener(1L,"test","zh").diagrams()).isEmpty();
+    }
+
+    @Test void opensDuringStreamOnceWithFactsButNotTitleOrRoute() throws Exception {
+        var llm = mock(CloneLlmClient.class);
+        var model = new CloneLlmClient.Provider("test","","","");
+        when(llm.providers()).thenReturn(List.of(model));
+        var plans = new ArrayList<KnowledgeImageTool.Proposal>();
+        when(llm.streamChat(eq(model),any(),any())).thenAnswer(i -> {
+            Consumer<String> stream = i.getArgument(2);
+            stream.accept("""
+                    {"commandName":"speak","text":"Query describes the question."}
+                    {"commandName":"write_text","text":"<h1>Attention</h1>"}
+                    {"commandName":"write_text","text":"今日路线：Q K V"}
+                    {"commandName":"speak","text":"Key describes the label."}
+                    """);
+            assertThat(plans).isEmpty();
+            stream.accept("""
+                    {"commandName":"write_text","text":"Match query and key"}
+                    {"commandName":"write_text","text":"Weight the values"}
+                    """);
+            assertThat(plans).hasSize(1);
+            stream.accept("""
+                    {"commandName":"generate_knowledge_image","topic":"duplicate","points":["a","b","c"]}
+                    {"commandName":"speak","text":"Now try it."}
+                    """);
+            return model;
+        });
+        var agent = new VideoTutorCloneAgentService(new VideoTutorCloneProperties(),llm,mock(CloneAssetStore.class));
+        var input = new VideoTutorCloneAgentService.TurnInput(1L,"Attention","teach","en","guided","","START",
+                new KnowledgeImageTool.Listener(true, plans::add));
+        assertThat(agent.run(input,e -> {}).assistantText()).contains("Now try");
+        assertThat(plans).hasSize(1);
+        assertThat(plans.get(0).points()).hasSize(4);
     }
 
     @Test void internalToolDoesNotEnterReplayOrStopSpeech() throws Exception {

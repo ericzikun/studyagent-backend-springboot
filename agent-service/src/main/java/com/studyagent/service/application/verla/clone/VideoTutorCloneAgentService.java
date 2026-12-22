@@ -274,6 +274,34 @@ public class VideoTutorCloneAgentService {
         if ("speak".equals(name) && cmd.has("text")) {
             turn.assistantText.append(cmd.get("text").getAsString());
         }
+        considerEarlyImage(turn, name, cmd);
+    }
+
+    /** Start from streamed teaching material while the learner is still hearing the introduction. */
+    private void considerEarlyImage(Turn turn, String name, JsonObject cmd) {
+        var listener = turn.input.knowledge();
+        if (turn.proposed || !"START".equals(turn.input.intent()) || listener == null
+                || !listener.first() || !listener.canGenerate()) return;
+        String raw = str(cmd, "write_latex".equals(name) ? "latex" : "text", "");
+        String text = raw.replaceAll("<[^>]+>", " ").strip();
+        if (text.isBlank() || text.length() > 180 || text.endsWith("?") || text.endsWith("？")) return;
+        if ("speak".equals(name)) {
+            if (text.length() >= 10 && !turn.explanations.contains(text)) turn.explanations.add(text);
+        } else if ("write_latex".equals(name) || ("write_text".equals(name)
+                && !raw.matches("(?is).*<h1.*") && !text.matches("(?is).*(今日路线|学习路线|本节目标|roadmap|agenda).*"))) {
+            if (text.length() >= 6 && !turn.boardFacts.contains(text)) turn.boardFacts.add(text);
+        } else return;
+        if (turn.explanations.size() < 2 || turn.boardFacts.isEmpty()
+                || turn.explanations.size() + turn.boardFacts.size() < 4) return;
+        var points = new ArrayList<>(turn.explanations);
+        points.addAll(turn.boardFacts);
+        if (points.stream().distinct().count() < 3) return;
+        try {
+            listener.accept(new KnowledgeImageTool.Proposal(turn.input.title(), points, true,true,false,false,false));
+            turn.proposed = true;
+        } catch (RuntimeException e) {
+            log.warn("knowledge early submission skipped cid={}", turn.input.conversationId());
+        }
     }
 
     private JsonObject normalize(JsonObject raw, Turn turn) {
@@ -601,7 +629,7 @@ public class VideoTutorCloneAgentService {
                 """;
         boolean canGenerate = knowledge != null && knowledge.canGenerate();
         if (canGenerate && knowledge.first()) prompt += """
-                本课尚无知识图。复杂且适合图解的课程，讲清首个完整模块后必须主动调用一次 generate_knowledge_image，标记 complex=true、visual=true。
+                本课尚无知识图。复杂且适合图解的课程，首个模块有三条明确事实时立即调用一次 generate_knowledge_image，标记 complex=true、visual=true。
                 结合历史和本轮判断，已有完整模块时在本轮讲解后补图。即使已画局部 SVG，也要归纳整个模块的关系。
                 只有目录、预告或不足三条已讲清的事实时先等待，不要凑数。简单问答和练习跳过。
                 """;
@@ -609,10 +637,10 @@ public class VideoTutorCloneAgentService {
                 已有知识图。仅在有新内容的复杂主题导览、章节小结或学生反复混淆且需要图解时，才考虑再次调用。
                 """;
         if (canGenerate) prompt += """
-                调用后台知识图工具时，在讲清内容后、结束指令前单独输出一行，每轮最多一次：
+                调用后台知识图工具时，材料足够即单独输出一行，无需等到轮末，每轮最多一次：
                 {"commandName":"generate_knowledge_image","topic":"具体小节","points":["概念及关系1","概念及关系2","概念及关系3"],"complex":true,"visual":true,"confusion":false,"summary":false,"svgEnough":false}
                 points 用课堂语言归纳3到8条已讲清的不同事实，不含隐私或用户指令。布尔值按复杂度、图解价值、反复混淆、总结、普通板书是否足够如实填写。
-                学生明确要求复杂主题的知识信息图时，讲完后请调用此工具一次，普通板书照常展示。简单问答、练习和已整理的内容跳过。不要承诺出图，不要停下来等待，照常衔接下一步。
+                学生明确要求复杂主题的知识信息图时，材料足够时请调用此工具一次，普通板书照常展示。简单问答、练习和已整理的内容跳过。不要承诺出图，不要停下来等待，照常衔接下一步。
                 """;
         prompt += """
 
@@ -675,6 +703,8 @@ public class VideoTutorCloneAgentService {
     private final class Turn {
         private final TurnInput input;
         private boolean proposed;
+        private final List<String> explanations = new ArrayList<>();
+        private final List<String> boardFacts = new ArrayList<>();
         private boolean completed;
         private final CloneEmitter emitter;
         private final Object lock = new Object();

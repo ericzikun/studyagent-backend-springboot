@@ -300,6 +300,36 @@ class KnowledgeImageToolTest {
         assertThat(plans.get(0).points()).hasSize(4);
     }
 
+    @Test void oneSpokenExplanationAndThreeBoardFactsAlsoStartDuringOpening() throws Exception {
+        var llm = mock(CloneLlmClient.class);
+        var model = new CloneLlmClient.Provider("test","","","");
+        when(llm.providers()).thenReturn(List.of(model));
+        var plans = new ArrayList<KnowledgeImageTool.Proposal>();
+        when(llm.streamChat(eq(model),any(),any())).thenAnswer(i -> {
+            Consumer<String> stream = i.getArgument(2);
+            stream.accept("""
+                    {"commandName":"speak","text":"Q 和 K 打分后，用权重汇总 V。"}
+                    {"commandName":"write_text","text":"<h1>Attention</h1>"}
+                    {"commandName":"write_text","text":"<b>今日路线</b><br>打分与求和"}
+                    {"commandName":"write_text","text":"Q 是问题，K 是标签，V 是内容"}
+                    {"commandName":"write_latex","latex":"s_i = q K_i"}
+                    """);
+            assertThat(plans).isEmpty();
+            stream.accept("""
+                    {"commandName":"write_latex","latex":"a_i = softmax(s_i)"}
+                    """);
+            assertThat(plans).hasSize(1);
+            stream.accept("""
+                    {"commandName":"write_latex","latex":"y = a V"}
+                    """);
+            return model;
+        });
+        var agent = new VideoTutorCloneAgentService(new VideoTutorCloneProperties(),llm,mock(CloneAssetStore.class));
+        agent.run(new VideoTutorCloneAgentService.TurnInput(1L,"Attention","teach","zh","guided","","START",
+                new KnowledgeImageTool.Listener(true, plans::add)),e -> {});
+        assertThat(plans).hasSize(1);
+    }
+
     @Test void internalToolDoesNotEnterReplayOrStopSpeech() throws Exception {
         var llm = mock(CloneLlmClient.class);
         var model = new CloneLlmClient.Provider("test","","","");

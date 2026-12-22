@@ -2730,6 +2730,79 @@ class SubscriptionPaymentRecoveryServiceTest {
                 ApiResource.GSON.fromJson(rawSchedule,SubscriptionSchedule.class),snapshot.lines(),snapshot.paymentIntent(),snapshot.charge(),snapshot.businessNow());
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"cancel_first","paid_first","overlap","shift_in_flight",
+            "changed_terms","wrong_date","untracked","wrong_target","failed_cancel"})
+    void paidShiftHonorsOnlyVerifiedPeriodEndCancellation(String order) {
+        var f=postAdmissionContractFixture(false);
+        var sub=f.remote().get().subscription();
+        long end=SubscriptionRecoveryPolicy.paidPeriodEnd(now,"month",1).getEpochSecond();
+        sub.setCurrentPeriodEnd(end-6*86400);
+        sub.setCurrency("usd");
+        sub.getItems().getData().get(0).getPrice().setUnitAmount(2900L);
+        var saved=com.google.gson.JsonParser.parseString(f.root().getContractSnapshot()).getAsJsonObject();
+        saved.getAsJsonObject("recovery_admission").addProperty("scheduleClass","NO_SCHEDULE");
+        saved.getAsJsonObject("recovery_admission").addProperty("contractHash",
+                RecoveryContractClassifier.classify(sub,null,true,"price_old",1L).contractHash());
+        f.root().setContractSnapshot(saved.toString());
+        when(stripe.execute(any())).thenAnswer(call->{
+            SubscriptionRecoveryActionEntity action=call.getArgument(0);
+            if("SET_CANCEL_PREFERENCE".equals(action.getActionType())){
+                sub.setCancelAtPeriodEnd(true);
+                sub.setCancelAt(sub.getCurrentPeriodEnd());
+                if("overlap".equals(order)){
+                    var pending=f.ledger().stream().filter(a->"SHIFT_RENEWAL".equals(a.getActionType())).findFirst().orElseThrow();
+                    service.runDueAction(pending.getId());
+                    assertEquals("READY",pending.getStatus());
+                }
+            }else{
+                assertEquals("SHIFT_RENEWAL",action.getActionType());
+                if("shift_in_flight".equals(order))service.setCancellationPreference("user",1L,true);
+                assertEquals(end,((Number)SubscriptionRecoveryStripeGateway.thaw(action.getPayloadJson()).get("trial_end")).longValue());
+                assertTrue(sub.getCancelAtPeriodEnd());
+                sub.setTrialEnd(end);sub.setCurrentPeriodEnd(end);sub.setCancelAt(end);sub.setPauseCollection(null);
+            }
+            return new SubscriptionRecoveryStripeGateway.WriteResult("SUCCEEDED","req_test",null,sub);
+        });
+        if("cancel_first".equals(order)){
+            var paid=f.remote().get();
+            var unpaid=snapshot();
+            unpaid.invoice().setAutoAdvance(false);
+            f.remote().set(new SubscriptionRecoveryStripeGateway.Snapshot(unpaid.invoice(),sub,null,
+                    unpaid.lines(),unpaid.paymentIntent(),unpaid.charge(),now));
+            service.setCancellationPreference("user",1L,true);
+            assertTrue(f.history().isEmpty());
+            f.remote().set(paid);
+            service.reconcile(1L);
+        }else{
+            service.reconcile(1L);
+            if("untracked".equals(order)){
+                sub.setCancelAtPeriodEnd(true);sub.setCancelAt(sub.getCurrentPeriodEnd());
+            }else if(!"shift_in_flight".equals(order))service.setCancellationPreference("user",1L,true);
+        }
+        if(Set.of("wrong_target","failed_cancel").contains(order)){
+            var cancel=f.ledger().stream().filter(a->"SET_CANCEL_PREFERENCE".equals(a.getActionType())).findFirst().orElseThrow();
+            if("wrong_target".equals(order))cancel.setTargetId("sub_other");
+            else cancel.setStatus("FAILED");
+        }
+        if("changed_terms".equals(order))sub.setCollectionMethod("send_invoice");
+        if("wrong_date".equals(order))sub.setCancelAt(sub.getCurrentPeriodEnd()-1);
+        var shift=f.ledger().stream().filter(a->"SHIFT_RENEWAL".equals(a.getActionType())).findFirst()
+                .orElseThrow(()->new AssertionError(f.root().getReviewReason()));
+        service.runDueAction(shift.getId());
+        service.runDueAction(shift.getId());
+        assertOriginalCashPeriodAndOneGrant(f);
+        if(Set.of("changed_terms","wrong_date","untracked","wrong_target","failed_cancel").contains(order)){
+            assertEquals("SKIPPED_CONTRACT_CHANGED",shift.getSkipReason());
+            verify(stripe,never()).execute(argThat(a->"SHIFT_RENEWAL".equals(a.getActionType())));
+            return;
+        }
+        assertEquals("SUCCEEDED",shift.getStatus(),f.root().getReviewReason());
+        assertEquals("CONFIRMED",f.root().getAnchorSyncState(),f.root().getReviewReason());
+        assertEquals(end,sub.getCancelAt());assertTrue(f.user().getCancelAtPeriodEnd());
+        verify(stripe,times(2)).execute(any());verify(stripe,never()).preview(anyString());
+    }
+
     private record PostAdmissionContractFixture(SubscriptionPaymentRecoveryEntity root,
             java.util.concurrent.atomic.AtomicReference<SubscriptionRecoveryStripeGateway.Snapshot> remote,
             List<SubscriptionRecoveryActionEntity> ledger,List<RechargeOrderEntity> history,

@@ -544,6 +544,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 + ":" + Objects.toString(quote.getSourceOrderNo(), "")
                 + ":" + Objects.toString(quote.getSourcePaymentIntentId(), "")
                 + ":" + quote.getCurrentNetPaidCents()
+                + ":" + quote.getCarriedCreditCents()
                 + ":" + quote.getRemainingAnnualMonthsExcludingCurrent()
                 + ":" + quote.getCreditCents();
         return pricingService.quote(user, "subscription", target.getPlanCode(), "upgrade", target.getCurrency(), quote.getAmountCents(),
@@ -2654,7 +2655,9 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         String orderNo = generateOrderNo();
 
         try {
-            resumeCancellationBeforeManualUpgradeCheckout(current);
+            // Checkout is not consent to renew. Remember only the cancellation that predates it.
+            Subscription source = retrieveStripeSubscription(current.getStripeSubscriptionId());
+            Long canceledAt = Boolean.TRUE.equals(source.getCancelAtPeriodEnd()) ? source.getCanceledAt() : null;
             SessionCreateParams.PaymentIntentData.Builder paymentIntentDataBuilder =
                     SessionCreateParams.PaymentIntentData.builder()
                             .putMetadata("purchase_type", "subscription_upgrade_manual")
@@ -2685,7 +2688,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                     .build();
             Session session = createStripeCheckoutSession(params, options);
             try {
-                insertPendingUpgradeOrder(orderNo, clerkUserId, currentPlan, targetPlan, current, quote, session);
+                insertPendingUpgradeOrder(orderNo, clerkUserId, currentPlan, targetPlan, current, quote, session, canceledAt);
                 markPendingUpgradeCheckout(current, orderNo, session);
             } catch (RuntimeException e) {
                 expireCheckoutAfterPersistenceFailure(session, e);
@@ -2729,19 +2732,6 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         }
     }
 
-    /**
-     * 创建升级 Checkout 时只恢复「已预约取消」，**不动待切换的 Schedule**：
-     * 释放必须等到支付成功（webhook attemptManualUpgradeSwitch），否则用户放弃支付会丢掉已排期的变更。
-     */
-    private void resumeCancellationBeforeManualUpgradeCheckout(
-            UserSubscriptionEntity current) throws StripeException {
-        if (current == null || !hasText(current.getStripeSubscriptionId())) {
-            return;
-        }
-        Subscription subscription = retrieveStripeSubscription(current.getStripeSubscriptionId());
-        resumeCancellationBeforePaidPlanChangeIfNeeded(current, subscription);
-    }
-
     private UpgradeChargeQuote manualUpgradeQuote(
             String userId, SubscriptionPlanEntity currentPlan,
             SubscriptionPlanEntity targetPlan, UserSubscriptionEntity current) {
@@ -2782,7 +2772,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         }
         UpgradeChargeQuote quote = UpgradeChargeCalculator.quote(currentPlan, targetPlan,
                 quotaStart, LocalDateTime.ofInstant(current.getCurrentPeriodEnd().atZone(zone).toInstant(), ZoneOffset.UTC),
-                LocalDateTime.now(ZoneOffset.UTC), basis.netPaidCents(), basis.sourceInvoiceId());
+                LocalDateTime.now(ZoneOffset.UTC), basis.netPaidCents(), basis.sourceInvoiceId(), basis.carriedCreditCents());
         return quote.toBuilder()
                 .sourceType(basis.sourceType())
                 .sourceOrderNo(basis.sourceOrderNo())
@@ -3546,23 +3536,30 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             throw new BillingDomainException("PAYMENT_PROCESSING", "Refresh the current recovery before changing its cancellation preference");
         assertRecoveryMutationAllowed(current, true);
         try {
-            Subscription subscription = Subscription.retrieve(current.getStripeSubscriptionId());
+            Subscription subscription = retrieveStripeSubscription(current.getStripeSubscriptionId());
             String scheduleId = firstNonBlank(current.getStripeScheduleId(), subscription.getSchedule());
             boolean shouldClearPendingScheduleState =
                     shouldClearPendingScheduleStateBeforeCancellation(cancel, scheduleId, current);
             if (scheduleId != null) {
                 releasePendingScheduleIfPresent(current, subscription);
-                subscription = Subscription.retrieve(current.getStripeSubscriptionId());
+                subscription = retrieveStripeSubscription(current.getStripeSubscriptionId());
             }
             if (shouldClearPendingScheduleState) {
                 clearPendingScheduleState(current);
             }
-            if (canSkipCancellationUpdate(current.getCancelAtPeriodEnd(), cancel, current.getStripeScheduleId(), subscription.getSchedule())) {
+            if (canSkipCancellationUpdate(subscription.getCancelAtPeriodEnd(), cancel,
+                    current.getStripeScheduleId(), subscription.getSchedule())) {
+                if (!Boolean.valueOf(cancel).equals(current.getCancelAtPeriodEnd())) {
+                    syncCancellationFields(current, subscription);
+                }
                 return toResult(current);
             }
-            Subscription updated = subscription.update(SubscriptionUpdateParams.builder()
+            Subscription updated = updateStripeSubscription(subscription, SubscriptionUpdateParams.builder()
                     .setCancelAtPeriodEnd(cancel)
                     .build());
+            if (updated == null || !Boolean.valueOf(cancel).equals(updated.getCancelAtPeriodEnd())) {
+                throw new BillingDomainException("STRIPE_ERROR", "Stripe did not confirm the cancellation preference");
+            }
             syncCancellationFields(current, updated);
             return toResult(current);
         } catch (StripeException e) {
@@ -3571,11 +3568,11 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     }
 
     static boolean canSkipCancellationUpdate(
-            Boolean currentCancelAtPeriodEnd,
+            Boolean remoteCancelAtPeriodEnd,
             boolean requestedCancelAtPeriodEnd,
             String localScheduleId,
             String remoteScheduleId) {
-        return Boolean.valueOf(requestedCancelAtPeriodEnd).equals(currentCancelAtPeriodEnd)
+        return Boolean.valueOf(requestedCancelAtPeriodEnd).equals(remoteCancelAtPeriodEnd)
                 && firstNonBlank(localScheduleId, remoteScheduleId) == null;
     }
 
@@ -4767,7 +4764,8 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             SubscriptionPlanEntity targetPlan,
             UserSubscriptionEntity current,
             UpgradeChargeQuote quote,
-            Session session) {
+            Session session,
+            Long canceledAt) {
         LocalDateTime now = LocalDateTime.now();
         RechargeOrderEntity order = new RechargeOrderEntity();
         order.setOrderNo(orderNo);
@@ -4790,6 +4788,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         // biz_context 兼容旧解析：snapshot 读取器只取已知键，新增 zone 字段对旧订单无影响。
         Map<String, Object> snapshot = new LinkedHashMap<>();
         snapshot.put("snapshot_version", quote.getSnapshotVersion() > 0 ? quote.getSnapshotVersion() : 2);
+        if (canceledAt != null) snapshot.put("checkout_canceled_at", canceledAt);
         snapshot.put("current_tier", currentPlan.getTier());
         snapshot.put("target_tier", targetPlan.getTier());
         snapshot.put("current_interval", currentPlan.getBillingInterval());
@@ -4802,6 +4801,10 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         snapshot.put("source_invoice_id", String.valueOf(quote.getSourceInvoiceId()));
         snapshot.put("subscription_latest_invoice_id", quote.getSubscriptionLatestInvoiceId());
         snapshot.put("current_net_paid_cents", quote.getCurrentNetPaidCents());
+        if (quote.getSnapshotVersion() >= UpgradeChargeCalculator.TRANSFER_VERSION) {
+            snapshot.put("carried_credit_cents", quote.getCarriedCreditCents());
+            snapshot.put("target_price_cents", targetPlan.getPriceCents());
+        }
         snapshot.put("credit_cents", quote.getCreditCents());
         snapshot.put("switch_strategy", quote.getSwitchStrategy());
         snapshot.put("old_period_start", quote.getOldPeriodStart().toString());

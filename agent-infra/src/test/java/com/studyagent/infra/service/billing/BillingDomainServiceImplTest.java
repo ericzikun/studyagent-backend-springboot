@@ -1695,18 +1695,29 @@ class BillingDomainServiceImplTest {
         assertEquals("upgrade", quote.getAction());
     }
 
-    @Test
-    void annualUpgradePreviewSecondUpgradeUsesFirstUpgradeActualPayment() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"63159,116892", "50000,128955"})
+    void secondAnnualUpgradeUsesPaidAmountPlusVerifiedTransfer(int paid, int expected) {
         AnnualUpgradeFixture fixture = annualUpgradeFixture(
                 "plus_yearly", "plus", 119900, "pro_yearly", "pro", 226800);
         fixture.addManualUpgradeSource("RO_PLUS_PAID", "plus_yearly", "cs_plus", "pi_plus",
-                "in_plus_paid", 63159L, 0L, false, "hkd");
+                "in_plus_paid", paid, 0L, false, "hkd");
+        fixture.lastManualOrder.setPlanCode("basic_yearly");
+        fixture.lastManualOrder.setQuotedAmountCents(63159);
+        fixture.lastManualOrder.setBizContext("""
+                {"snapshot_version":2,"source_type":"renewal_invoice","source_invoice_id":"in_basic",
+                 "current_interval":"year","target_interval":"year","current_net_paid_cents":61900,
+                 "remaining_annual_months_excluding_current":11,"credit_cents":56741,
+                 "old_period_start":"%s","old_period_end":"%s","old_period_time_zone":"UTC"}
+                """.formatted(fixture.periodStart, fixture.periodEnd));
+        fixture.addInvoice("in_basic",61900,61900,"hkd","sub_annual","cus_123","ch_basic");
+        fixture.addCharge("ch_basic",61900,0,false,"hkd");
         fixture.service.subscriptionToRetrieve.setLatestInvoice("in_technical_zero_2");
         fixture.addInvoice("in_technical_zero_2", 0L, 0L, "hkd", "sub_annual", "cus_123", null);
 
         var quote = fixture.service.getPurchaseQuote("user_1", "subscription", "pro_yearly");
 
-        assertEquals(168905, quote.getAmountCents());
+        assertEquals(expected, quote.getAmountCents());
         assertEquals("hkd", quote.getCurrency());
     }
 
@@ -1725,7 +1736,7 @@ class BillingDomainServiceImplTest {
     }
 
     @Test
-    void annualUpgradePreviewUsesOrdinaryRenewalInvoiceWithPartialRefund() {
+    void annualUpgradePreviewRequiresReviewWithPartialRefund() {
         AnnualUpgradeFixture fixture = annualUpgradeFixture(
                 "basic_yearly", "basic", 61900, "plus_yearly", "plus", 119900);
         fixture.service.subscriptionToRetrieve.setLatestInvoice("in_renewal");
@@ -1733,9 +1744,9 @@ class BillingDomainServiceImplTest {
         fixture.addCharge("ch_renewal", 61900L, 10000L, false, "hkd");
         when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of());
 
-        var quote = fixture.service.getPurchaseQuote("user_1", "subscription", "plus_yearly");
-
-        assertEquals(72325, quote.getAmountCents());
+        var error = assertThrows(BillingDomainException.class,
+                () -> fixture.service.getPurchaseQuote("user_1", "subscription", "plus_yearly"));
+        assertEquals("UPGRADE_QUOTE_UNAVAILABLE", error.getCode());
     }
 
     @Test
@@ -2251,7 +2262,9 @@ class BillingDomainServiceImplTest {
         RechargeOrderEntity order = orderCaptor.getValue();
         assertEquals(63159, order.getQuotedAmountCents());
         String context = order.getBizContext();
-        assertTrue(context.contains("\"snapshot_version\":2"));
+        assertTrue(context.contains("\"snapshot_version\":3"));
+        assertTrue(context.contains("\"carried_credit_cents\":0"));
+        assertTrue(context.contains("\"target_price_cents\":119900"));
         assertTrue(context.contains("\"source_type\":\"manual_upgrade\""));
         assertTrue(context.contains("\"source_invoice_id\":\"in_basic_paid\""));
         assertTrue(context.contains("\"subscription_latest_invoice_id\":\"in_technical_zero\""));
@@ -2264,7 +2277,7 @@ class BillingDomainServiceImplTest {
     }
 
     @Test
-    void annualUpgradeQuoteVersionChangesWhenSettledSourceChanges() {
+    void annualUpgradeQuoteIsBlockedWhenSettledSourceIsRefunded() {
         AnnualUpgradeFixture fixture = annualUpgradeFixture(
                 "basic_yearly", "basic", 61900, "plus_yearly", "plus", 119900);
         fixture.addManualUpgradeSource("RO_BASIC_PAID", "basic_yearly", "cs_basic", "pi_basic",
@@ -2276,11 +2289,9 @@ class BillingDomainServiceImplTest {
 
         var first = fixture.service.getPurchaseQuote("user_1", "subscription", "plus_yearly");
         fixture.service.chargesById.get("ch_in_basic_paid").setAmountRefunded(10000L);
-        var second = fixture.service.getPurchaseQuote("user_1", "subscription", "plus_yearly");
-
         assertEquals(63159, first.getAmountCents());
-        assertEquals(72325, second.getAmountCents());
-        assertNotEquals(first.getQuoteVersion(), second.getQuoteVersion());
+        assertThrows(BillingDomainException.class,
+                () -> fixture.service.getPurchaseQuote("user_1", "subscription", "plus_yearly"));
     }
 
     @Test
@@ -2529,7 +2540,7 @@ class BillingDomainServiceImplTest {
     }
 
     @Test
-    void proTrialManualUpgradeStillResumesScheduledCancellation() throws Exception {
+    void proTrialUpgradeCheckoutPreservesCancellationAndSchedule() throws Exception {
         UserSubscriptionEntity current = new UserSubscriptionEntity();
         current.setId(32L);
         current.setClerkUserId("user_1");
@@ -2570,6 +2581,7 @@ class BillingDomainServiceImplTest {
                 1782302367L,
                 1782907167L);
         service.subscriptionToRetrieve.setCancelAtPeriodEnd(true);
+        service.subscriptionToRetrieve.setCanceledAt(1782302400L);
         service.existingScheduleToRetrieve = schedule("sub_sched_intro");
 
         service.createSubscriptionCheckout(
@@ -2580,8 +2592,12 @@ class BillingDomainServiceImplTest {
                 "http://localhost:3001/payment-canceled",
                 "resume_tok_7");
 
-        assertEquals(false, service.lastSubscriptionUpdateParams.getCancelAtPeriodEnd());
-        assertFalse(current.getCancelAtPeriodEnd());
+        assertNull(service.lastSubscriptionUpdateParams);
+        assertTrue(current.getCancelAtPeriodEnd());
+        assertTrue(service.subscriptionToRetrieve.getCancelAtPeriodEnd());
+        var saved = ArgumentCaptor.forClass(RechargeOrderEntity.class);
+        verify(rechargeOrderMapper).insert(saved.capture());
+        assertTrue(saved.getValue().getBizContext().contains("\"checkout_canceled_at\":1782302400"));
         assertNull(service.releasedScheduleId);
         assertEquals("pro_monthly", current.getPendingPlanCode());
     }
@@ -2968,7 +2984,16 @@ class BillingDomainServiceImplTest {
     }
 
     @Test
-    void manualUpgradeCheckoutResumesCancelAtPeriodEndBeforeCreatingCheckout() throws Exception {
+    void manualUpgradeCheckoutSnapshotsCancellationWithoutResuming() throws Exception {
+        checkCanceledUpgradeCheckout(false);
+    }
+
+    @Test
+    void failedUpgradeCheckoutCreationDoesNotResumeRenewal() throws Exception {
+        checkCanceledUpgradeCheckout(true);
+    }
+
+    private void checkCanceledUpgradeCheckout(boolean failCreation) throws Exception {
         UserSubscriptionEntity current = new UserSubscriptionEntity();
         current.setId(22L);
         current.setClerkUserId("user_1");
@@ -2995,9 +3020,16 @@ class BillingDomainServiceImplTest {
 
         when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
-        when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
+        if (!failCreation) when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
 
-        TestBillingDomainService service = new TestBillingDomainService();
+        TestBillingDomainService service = new TestBillingDomainService() {
+            @Override
+            Session createStripeCheckoutSession(SessionCreateParams params, RequestOptions options)
+                    throws com.stripe.exception.StripeException {
+                if (failCreation) throw new com.stripe.exception.ApiConnectionException("Checkout unavailable");
+                return super.createStripeCheckoutSession(params, options);
+            }
+        };
         setStripeSecretKey(service, "sk_test_123");
         service.subscriptionToRetrieve = subscription(
                 "sub_123",
@@ -3006,7 +3038,18 @@ class BillingDomainServiceImplTest {
                 1782302367L,
                 1784894367L);
         service.subscriptionToRetrieve.setCancelAtPeriodEnd(true);
+        service.subscriptionToRetrieve.setCanceledAt(1782302400L);
 
+        if (failCreation) {
+            assertEquals("STRIPE_ERROR", assertThrows(BillingDomainException.class,
+                    () -> service.createSubscriptionCheckout("user_1", "user@example.com", "plus_monthly",
+                            "http://localhost:3001/payment-success", "http://localhost:3001/payment-canceled",
+                            "resume_tok_5")).getCode());
+            assertTrue(current.getCancelAtPeriodEnd());
+            assertNull(service.lastSubscriptionUpdateParams);
+            verify(rechargeOrderMapper, never()).insert(any(RechargeOrderEntity.class));
+            return;
+        }
         var result = service.createSubscriptionCheckout(
                 "user_1",
                 "user@example.com",
@@ -3016,8 +3059,12 @@ class BillingDomainServiceImplTest {
                 "resume_tok_5");
 
         assertEquals("cs_test_manual_upgrade", result.getSessionId());
-        assertEquals(false, service.lastSubscriptionUpdateParams.getCancelAtPeriodEnd());
-        assertFalse(current.getCancelAtPeriodEnd());
+        assertNull(service.lastSubscriptionUpdateParams);
+        assertTrue(current.getCancelAtPeriodEnd());
+        assertTrue(service.subscriptionToRetrieve.getCancelAtPeriodEnd());
+        var saved = ArgumentCaptor.forClass(RechargeOrderEntity.class);
+        verify(rechargeOrderMapper).insert(saved.capture());
+        assertTrue(saved.getValue().getBizContext().contains("\"checkout_canceled_at\":1782302400"));
     }
 
     @Test
@@ -3083,6 +3130,47 @@ class BillingDomainServiceImplTest {
 
         assertEquals("cs_old_upgrade", service.expiredCheckoutSessionId);
         verify(rechargeOrderMapper).update(isNull(), any(Wrapper.class));
+    }
+
+    @Test
+    void repeatedCancellationAndResumeCorrectRemoteDrift() throws Exception {
+        for (boolean cancel : List.of(true, false)) {
+            var current = stubLegacyProBadgeAccount();
+            current.setCancelAtPeriodEnd(cancel);
+            var service = new TestBillingDomainService();
+            setStripeSecretKey(service, "sk_test_123");
+            var remote = new Subscription();
+            remote.setId("sub_badge");
+            remote.setStatus("active");
+            remote.setCancelAtPeriodEnd(!cancel);
+            service.subscriptionToRetrieve = remote;
+            if (cancel) service.cancelAtPeriodEnd("user_badge");
+            else service.resumeSubscription("user_badge");
+            assertEquals(cancel, service.lastSubscriptionUpdateParams.getCancelAtPeriodEnd());
+            assertEquals(cancel, current.getCancelAtPeriodEnd());
+            service.lastSubscriptionUpdateParams = null;
+            current.setCancelAtPeriodEnd(!cancel);
+            if (cancel) service.cancelAtPeriodEnd("user_badge");
+            else service.resumeSubscription("user_badge");
+            assertNull(service.lastSubscriptionUpdateParams);
+            assertEquals(cancel, current.getCancelAtPeriodEnd());
+        }
+    }
+
+    @Test
+    void unconfirmedCancellationCannotReturnSuccess() throws Exception {
+        var current = stubLegacyProBadgeAccount();
+        current.setCancelAtPeriodEnd(false);
+        var service = new TestBillingDomainService() {
+            @Override
+            Subscription updateStripeSubscription(Subscription subscription, SubscriptionUpdateParams params) {
+                return subscription;
+            }
+        };
+        setStripeSecretKey(service, "sk_test_123");
+        assertEquals("STRIPE_ERROR", assertThrows(BillingDomainException.class,
+                () -> service.cancelAtPeriodEnd("user_badge")).getCode());
+        assertEquals(false, current.getCancelAtPeriodEnd());
     }
 
     @Test
@@ -5201,9 +5289,8 @@ class BillingDomainServiceImplTest {
         @Override
         Subscription updateStripeSubscription(Subscription subscription, SubscriptionUpdateParams params) {
             lastSubscriptionUpdateParams = params;
-            subscription.setCancelAtPeriodEnd(false);
-            if (subscriptionToRetrieve != null) {
-                subscriptionToRetrieve.setCancelAtPeriodEnd(false);
+            if (params.getCancelAtPeriodEnd() != null) {
+                subscription.setCancelAtPeriodEnd((Boolean) params.getCancelAtPeriodEnd());
             }
             return subscription;
         }

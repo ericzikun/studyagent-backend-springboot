@@ -13,6 +13,7 @@ public class UpgradeChargeQuote {
     int remainingAnnualMonthsExcludingCurrent;
     String pricingFormula;
     int currentNetPaidCents;
+    int carriedCreditCents;
     String sourceInvoiceId;
     int snapshotVersion;
     String sourceType;

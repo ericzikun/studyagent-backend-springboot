@@ -291,7 +291,7 @@ public class VideoTutorCloneAgentService {
                 && !raw.matches("(?is).*<h1.*") && !text.matches("(?is).*(今日路线|学习路线|本节目标|roadmap|agenda).*"))) {
             if (text.length() >= 6 && !turn.boardFacts.contains(text)) turn.boardFacts.add(text);
         } else return;
-        if (turn.explanations.size() < 2 || turn.boardFacts.isEmpty()
+        if (turn.explanations.isEmpty() || turn.boardFacts.isEmpty()
                 || turn.explanations.size() + turn.boardFacts.size() < 4) return;
         var points = new ArrayList<>(turn.explanations);
         points.addAll(turn.boardFacts);

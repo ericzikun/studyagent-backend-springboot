@@ -31,4 +31,14 @@ public interface RechargeOrderMapper extends BaseMapper<RechargeOrderEntity> {
             ORDER BY id DESC LIMIT 1 FOR SHARE
             """)
     String selectCurrentUpgradeOrderNo(@Param("userId") String userId, @Param("subscriptionId") String subscriptionId);
+
+    @Select("""
+            SELECT CASE WHEN source_type = 'invoice' AND ledger_type IN ('plan_reset', 'upgrade_grant')
+                        THEN source_id END
+            FROM quota_ledger
+            WHERE clerk_user_id = #{userId} AND subscription_id = #{subscriptionId}
+              AND ledger_type IN ('upgrade_grant', 'plan_reset', 'plan_clear')
+            ORDER BY id DESC LIMIT 1 FOR SHARE
+            """)
+    String selectCurrentGrantInvoiceId(@Param("userId") String userId, @Param("subscriptionId") String subscriptionId);
 }

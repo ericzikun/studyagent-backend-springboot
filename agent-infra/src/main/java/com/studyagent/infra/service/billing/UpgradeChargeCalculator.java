@@ -3,6 +3,8 @@ package com.studyagent.infra.service.billing;
 import com.studyagent.infra.entity.SubscriptionPlanEntity;
 
 import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 
 public final class UpgradeChargeCalculator {
@@ -38,7 +40,22 @@ public final class UpgradeChargeCalculator {
                 currentNetPaidCents, sourceInvoiceId, 0);
     }
 
-    static UpgradeChargeQuote quote(
+    // Calendar months must follow the stored quota window. The contract itself stays in UTC.
+    static UpgradeChargeQuote quoteFromUtc(
+            SubscriptionPlanEntity currentPlan, SubscriptionPlanEntity targetPlan,
+            LocalDateTime quotaStartUtc, LocalDateTime endUtc, LocalDateTime nowUtc,
+            int paid, String invoice, int carried, ZoneId quotaZone) {
+        if (quotaStartUtc == null || quotaZone == null) {
+            return quote(currentPlan, targetPlan, null, endUtc, nowUtc, paid, invoice, carried);
+        }
+        return quote(currentPlan, targetPlan,
+                LocalDateTime.ofInstant(quotaStartUtc.toInstant(ZoneOffset.UTC), quotaZone),
+                LocalDateTime.ofInstant(endUtc.toInstant(ZoneOffset.UTC), quotaZone),
+                LocalDateTime.ofInstant(nowUtc.toInstant(ZoneOffset.UTC), quotaZone),
+                paid, invoice, carried);
+    }
+
+    private static UpgradeChargeQuote quote(
             SubscriptionPlanEntity currentPlan, SubscriptionPlanEntity targetPlan,
             LocalDateTime quotaPeriodStart, LocalDateTime currentPeriodEnd, LocalDateTime now,
             int currentNetPaidCents, String sourceInvoiceId, int carriedCreditCents) {

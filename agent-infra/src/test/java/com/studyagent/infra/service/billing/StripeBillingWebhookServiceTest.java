@@ -540,10 +540,165 @@ class StripeBillingWebhookServiceTest {
     }
 
     @Test
-    void fullRefundOfCurrentSubscriptionInvoiceCancelsCurrentSubscription() throws Exception {
+    void annualReplayAfterLocalRollbackMustNotRefundAppliedSwitch() {
+        var h = annualTransferFixture("valid");
+        var original = h.order.getBizContext();
+        var db = new org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder()
+                .generateUniqueName(true)
+                .setType(org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType.H2)
+                .build();
+        try {
+            var jdbc = new org.springframework.jdbc.core.JdbcTemplate(db);
+            jdbc.execute("create table upgrade_op (context varchar(16000))");
+            jdbc.update("insert into upgrade_op values (?)", original);
+            org.springframework.test.util.ReflectionTestUtils.setField(h.service, "transactionManager",
+                    new org.springframework.jdbc.datasource.DataSourceTransactionManager(db));
+            org.springframework.test.util.ReflectionTestUtils.setField(h.service, "webhookRetryMaxAttempts", 8);
+            var event = com.stripe.net.ApiResource.GSON.fromJson("""
+                    {"id":"evt_a","type":"checkout.session.completed","object":"event","created":1781696510,
+                     "api_version":"2023-10-16","data":{"object":{"id":"cs_pro","object":"checkout.session",
+                     "payment_status":"paid","payment_intent":"pi_pro","metadata":{"purchase_type":"subscription_upgrade_manual",
+                     "clerk_user_id":"user_1","upgrade_order_no":"RO_PRO_PAID"}}}}
+                    """, Event.class);
+            var evt = webhookEvent(event, "received");
+            when(webhookEventMapper.selectById("evt_a")).thenReturn(evt);
+            when(webhookEventMapper.update(isNull(), any())).thenReturn(1);
+            when(rechargeOrderMapper.selectOne(any())).thenReturn(h.order);
+            // Back the snapshot write with a real transaction. Stripe state is outside it.
+            org.mockito.Mockito.doAnswer(invocation -> {
+                LambdaUpdateWrapper<?> wrapper = invocation.getArgument(1);
+                wrapper.getSqlSet();
+                wrapper.getSqlSegment();
+                for (var value : wrapper.getParamNameValuePairs().values()) {
+                    h.updateValues.add(value);
+                    if (value instanceof String json && json.contains("paid_annual_upgrade_start")) {
+                        jdbc.update("update upgrade_op set context = ?", json);
+                    }
+                }
+                return 1;
+            }).when(rechargeOrderMapper).update(isNull(), any());
+            h.order.setStatus("checkout_created");
+            org.mockito.Mockito.doThrow(new RuntimeException("quota storage outage")).when(h.billingQuotaGateway)
+                    .grantUpgradeFromCheckout(any(), any(), any(), any(), any(), any());
+            org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class, () -> h.service.process(event));
+            assertTrue(h.switched.get());
+            assertTrue(h.order.getBizContext().contains("paid_annual_upgrade_start"));
+            assertTrue(h.updateValues.contains(h.order.getBizContext()));
+            assertEquals(h.order.getOrderNo(), h.switchedSubscription.getMetadata().get("manual_upgrade_order_no"));
+            h.order.setBizContext(jdbc.queryForObject("select context from upgrade_op", String.class));
+            assertEquals(original, h.order.getBizContext());
+            evt.setStatus("failed");
+            h.order.setStatus("checkout_created");
+            h.subscription.setMetadata(h.switchedSubscription.getMetadata());
+            h.subscription.setStatus(h.switchedSubscription.getStatus());
+            h.subscription.setItems(h.switchedSubscription.getItems());
+            h.subscription.setTrialEnd(h.switchedSubscription.getTrialEnd());
+            h.subscription.setCurrentPeriodEnd(h.switchedSubscription.getCurrentPeriodEnd());
+            h.subscription.setLatestInvoice("in_pro_zero");
+            h.current.setPlanCode("plus_yearly");
+            h.current.setStatus("active");
+            h.current.setCurrentPeriodStart(h.periodStart);
+            h.current.setCurrentPeriodEnd(h.periodEnd);
+            var subEvent = com.stripe.net.ApiResource.GSON.fromJson("""
+                    {"id":"evt_b","type":"customer.subscription.updated","object":"event","created":1781696520,
+                     "api_version":"2023-10-16","data":{"object":{"id":"sub_annual","object":"subscription"}}}
+                    """, Event.class);
+            when(webhookEventMapper.selectById("evt_b")).thenReturn(webhookEvent(subEvent, "received"));
+            h.service.process(subEvent);
+            assertEquals("pro_yearly", h.current.getPlanCode());
+            h.switched.set(false);
+            h.service.process(event);
+            assertFalse(h.refunded.get());
+            assertFalse(h.switched.get());
+            assertTrue(h.updateValues.contains("review_required"));
+            verify(h.billingQuotaGateway).grantUpgradeFromCheckout(any(), any(), any(), any(), any(), any());
+        } finally {
+            db.shutdown();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"review_required", "checkout_created", "switch_failed", "quota_failed"})
+    void technicalInvoiceMustNotGrantWhileUpgradeUnderReview(String status) throws Exception {
+        var h = new AnnualSwitchHarness();
+        h.order.setStatus(status);
+        h.subscription.setItems(h.switchedSubscription.getItems());
+        h.subscription.setStatus("trialing");
+        var metadata = new java.util.HashMap<>(Map.of("clerk_user_id", "user_1",
+                "paid_annual_upgrade_start", String.valueOf(h.startEpoch)));
+        if (!"review_required".equals(status)) metadata.put("manual_upgrade_order_no", h.order.getOrderNo());
+        h.subscription.setMetadata(metadata);
+        h.subscription.setTrialEnd(h.endEpoch);
+        var invoice = h.invoices.get("in_plus_zero_new");
+        invoice.setBillingReason("subscription_update");
+        when(rechargeOrderMapper.selectOne(any())).thenAnswer(i -> {
+            LambdaQueryWrapper<?> q = i.getArgument(0);
+            q.getSqlSegment();
+            if (!q.getParamNameValuePairs().containsValue("subscription_upgrade_manual")) return null;
+            if (!"review_required".equals(status)) assertTrue(q.getParamNameValuePairs().containsValue(h.order.getOrderNo()));
+            return h.order;
+        });
+        invokeHandleInvoicePaid(h.service, invoice, "sub_annual", h.startEpoch);
+        verify(h.billingQuotaGateway, never()).addFullPlanForUpgrade(any(), any(), any(), any(), any(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "2024-01-31T02:00, 2024-02-29T02:00",
+            "2024-02-29T02:00, 2024-03-29T02:00",
+            "2025-01-31T02:00, 2025-02-28T02:00"
+    })
+    void annualCreditRollsOverWithTheQuotaWindow(LocalDateTime start, LocalDateTime boundary) {
+        var h = new AnnualSwitchHarness();
+        var zone = java.time.ZoneId.of("Asia/Shanghai");
+        var startUtc = LocalDateTime.ofInstant(start.atZone(zone).toInstant(), ZoneOffset.UTC);
+        var boundaryUtc = LocalDateTime.ofInstant(boundary.atZone(zone).toInstant(), ZoneOffset.UTC);
+        var before = UpgradeChargeCalculator.quoteFromUtc(h.plusPlan, h.proPlan, startUtc, startUtc.plusYears(1),
+                boundaryUtc.minusSeconds(1), 63159, "in_plus", 56741, zone);
+        var after = UpgradeChargeCalculator.quoteFromUtc(h.plusPlan, h.proPlan, startUtc, startUtc.plusYears(1),
+                boundaryUtc, 63159, "in_plus", 56741, zone);
+        assertEquals(11, before.getRemainingAnnualMonthsExcludingCurrent());
+        assertEquals(10, after.getRemainingAnnualMonthsExcludingCurrent());
+    }
+
+    @Test
+    void annualCreditMustFollowQuotaMonthAtUtcMonthEnd() {
+        var h = new AnnualSwitchHarness();
+        var start = LocalDateTime.of(2026, 4, 30, 18, 0);
+        var end = start.plusYears(1);
+        var now = LocalDateTime.of(2026, 5, 30, 20, 0);
+        var remote = h.subscription;
+        remote.setCurrentPeriodStart(start.toEpochSecond(ZoneOffset.UTC));
+        remote.setCurrentPeriodEnd(end.toEpochSecond(ZoneOffset.UTC));
+        remote.setTrialEnd(remote.getCurrentPeriodEnd());
+        remote.setMetadata(Map.of("clerk_user_id", "user_1", "paid_annual_upgrade_start", String.valueOf(remote.getCurrentPeriodStart())));
+        h.service.applySubscription(h.current, remote, h.plusPlan, false, false, null, null, now);
+        assertEquals(LocalDateTime.of(2026, 6, 1, 2, 0), h.current.getQuotaPeriodEnd());
+        var quotaZone = BillingPeriodTimes.quotaZone(h.current, ZoneOffset.UTC);
+        var quotaStart = BillingPeriodTimes.utcQuotaStart(h.current, ZoneOffset.UTC);
+        var q = UpgradeChargeCalculator.quoteFromUtc(h.plusPlan, h.proPlan, quotaStart, end, now,
+                63159, "in_plus", 56741, quotaZone);
+        assertEquals(11, q.getRemainingAnnualMonthsExcludingCurrent());
+        assertEquals(116892, q.getAmountCents());
+        var boundary = UpgradeChargeCalculator.quoteFromUtc(h.plusPlan, h.proPlan, quotaStart, end,
+                LocalDateTime.of(2026, 5, 31, 18, 0), 63159, "in_plus", 56741, quotaZone);
+        assertEquals(10, boundary.getRemainingAnnualMonthsExcludingCurrent());
+        assertEquals(126884, boundary.getAmountCents());
+        var legacy = UpgradeChargeCalculator.quoteFromUtc(h.plusPlan, h.proPlan, quotaStart, end, now,
+                63159, "in_plus", 56741, ZoneOffset.UTC);
+        assertEquals(10, legacy.getRemainingAnnualMonthsExcludingCurrent());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"current", "initial", "old_renewal", "newer_grant", "transferred", "remote_changed", "partial_review"})
+    void fullRefundOfCurrentSubscriptionInvoiceCancelsCurrentSubscription(String scenario) throws Exception {
         RechargeOrderEntity order = new RechargeOrderEntity();
         order.setId(77L);
-        order.setOrderType("subscription_renewal");
+        order.setOrderType("initial".equals(scenario) ? "subscription_initial" : "subscription_renewal");
+        order.setOrderNo("RO_invoice");
+        order.setStatus("partial_review".equals(scenario) ? "review_required" : "completed");
+        order.setPriceCents(1999);
+        order.setCurrency("usd");
         order.setClerkUserId("user_1");
         order.setPlanCode("plus_monthly");
         order.setStripePaymentIntentId("pi_subscription_refund");
@@ -553,9 +708,20 @@ class StripeBillingWebhookServiceTest {
         UserSubscriptionEntity current = activeSubscription();
         current.setId(88L);
         current.setStripeSubscriptionId("sub_current");
-        current.setPlanCode("plus_monthly");
+        current.setPlanCode("old_renewal".equals(scenario) ? "pro_yearly" : "plus_monthly");
+        var start = LocalDateTime.of(2026, 1, 1, 0, 0);
+        current.setCurrentPeriodStart(start);
+        current.setCurrentPeriodEnd(start.plusMonths(1));
+        current.setCurrentPeriodTimeZone("UTC");
+        current.setStripeCustomerId("cus_current");
+        org.mockito.Mockito.lenient().when(rechargeOrderMapper.selectCurrentGrantInvoiceId("user_1", "sub_current"))
+                .thenReturn("newer_grant".equals(scenario) ? null : "in_current");
+        if ("transferred".equals(scenario)) {
+            when(rechargeOrderMapper.countOtherTransfers("user_1", "sub_current", "RO_invoice", "in_current"))
+                    .thenReturn(1);
+        }
         when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
-        when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
+        org.mockito.Mockito.lenient().when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
         AtomicBoolean canceledInStripe = new AtomicBoolean(false);
         StripeBillingWebhookService service = new StripeBillingWebhookService(
                 webhookEventMapper,
@@ -572,12 +738,31 @@ class StripeBillingWebhookServiceTest {
             @Override
             Subscription retrieveStripeSubscription(String subscriptionId) {
                 Subscription subscription = new Subscription();
-        subscription.setCurrency("usd");
+                subscription.setCurrency("usd");
+                subscription.setCustomer("cus_current");
+                subscription.setStatus("active");
+                subscription.setCurrentPeriodStart(start.toEpochSecond(ZoneOffset.UTC));
+                subscription.setCurrentPeriodEnd(start.plusMonths(1).toEpochSecond(ZoneOffset.UTC));
+                var items = new com.stripe.model.SubscriptionItemCollection();
+                var item = new SubscriptionItem();
+                var price = new com.stripe.model.Price();
+                price.setId("price_plus");
+                item.setPrice(price);
+                items.setData(List.of(item));
+                subscription.setItems(items);
                 subscription.setId(subscriptionId);
                 subscription.setLatestInvoice("in_current");
                 return subscription;
             }
 
+            @Override
+            ResolvedSubscriptionPlan resolveSubscriptionPlan(Subscription subscription) {
+                var plan = new SubscriptionPlanEntity();
+                plan.setPlanCode("remote_changed".equals(scenario) ? "pro_monthly" : "plus_monthly");
+                return ResolvedSubscriptionPlan.legacy(plan);
+            }
+
+            @Override
             Subscription cancelStripeSubscription(Subscription subscription) {
                 canceledInStripe.set(true);
                 subscription.setStatus("canceled");
@@ -588,12 +773,17 @@ class StripeBillingWebhookServiceTest {
                 {"id":"evt_subscription_refund","object":"event","created":1781696510,
                  "api_version":"2023-10-16","type":"charge.refunded","data":{"object":{
                    "id":"ch_subscription_refund","object":"charge",
-                   "payment_intent":"pi_subscription_refund","amount":1999,
+                   "payment_intent":"pi_subscription_refund","amount":1999,"currency":"usd","customer":"cus_current",
                    "amount_refunded":1999,"refunded":true}}}
                 """;
 
         invokeHandle(service, com.stripe.net.ApiResource.GSON.fromJson(json, Event.class));
 
+        if (!"current".equals(scenario) && !"initial".equals(scenario)) {
+            assertFalse(canceledInStripe.get());
+            org.mockito.Mockito.verifyNoInteractions(billingQuotaGateway);
+            return;
+        }
         verify(billingQuotaGateway).clearPlanQuota(
                 "user_1", "sub_current", "plus_monthly", "refund:ch_subscription_refund:plan");
         verify(billingQuotaGateway).pauseAddons(
@@ -721,6 +911,226 @@ class StripeBillingWebhookServiceTest {
                 "user_1", "sub_current", "refund:ch_manual_upgrade_refund:addons");
         verify(userSubscriptionMapper).update(isNull(), any());
         assertTrue(canceledInStripe.get());
+    }
+
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"2023-10-16", "2025-03-31.basil"})
+    void lateConfiguredScheduleMustNotReplaceNewSchedule(String version) throws Exception {
+        String payload = """
+                {"id":"evt_sched","type":"subscription_schedule.updated","object":"event","created":1781696510,
+                 "api_version":"%s","data":{"object":{"id":"sched_old","object":"subscription_schedule",
+                 "subscription":"sub_current","status":"active","metadata":{"intro_resume_schedule":"sched_old",
+                 "change_type":"intro_trial_conversion","pending_plan_code":"pro_monthly"}}}}
+                """.formatted(version);
+        Event event = com.stripe.net.ApiResource.GSON.fromJson(payload, Event.class);
+        var current = activeSubscription();
+        current.setId(88L);
+        current.setStripeSubscriptionId("sub_current");
+        current.setStripeScheduleId("sched_new");
+        current.setPendingPlanCode("plus_monthly");
+        when(userSubscriptionMapper.selectByStripeSubscriptionIdForUpdate("sub_current")).thenReturn(current);
+        var webhook = org.mockito.Mockito.spy(service());
+        var remote = new Subscription();
+        remote.setId("sub_current");
+        remote.setSchedule("sched_new");
+        org.mockito.Mockito.doReturn(remote).when(webhook).retrieveStripeSubscription("sub_current");
+        invokeHandle(webhook, event);
+        assertEquals("sched_new", current.getStripeScheduleId());
+        assertEquals("plus_monthly", current.getPendingPlanCode());
+        verify(userSubscriptionMapper, never()).update(isNull(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"released", "canceled", "aborted", "completed"})
+    void terminalScheduleCannotClearDifferentBinding(String status) {
+        var current = activeSubscription();
+        current.setStripeScheduleId("sched_new");
+        current.setPendingPlanCode("basic_monthly");
+        when(userSubscriptionMapper.selectByStripeSubscriptionIdForUpdate("sub_active")).thenReturn(current);
+        var old = new SubscriptionSchedule();
+        old.setId("sched_old");
+        old.setStatus(status);
+        old.setReleasedSubscription("sub_active");
+        service().handleSubscriptionScheduleEvent(old);
+        assertEquals("sched_new", current.getStripeScheduleId());
+        assertEquals("basic_monthly", current.getPendingPlanCode());
+        verify(userSubscriptionMapper, never()).update(isNull(), any());
+        old.setId("sched_new");
+        service().handleSubscriptionScheduleEvent(old);
+        assertNull(current.getStripeScheduleId());
+        assertNull(current.getPendingPlanCode());
+        verify(userSubscriptionMapper).update(isNull(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void currentScheduleUsesVerifiedTermsInsteadOfTheEventSnapshot(boolean finalPhase) throws Exception {
+        var current = activeSubscription();
+        current.setStripeScheduleId("sched_old");
+        current.setPendingEffectiveAt(LocalDateTime.of(2026, 1, 1, 0, 0));
+        when(userSubscriptionMapper.selectByStripeSubscriptionIdForUpdate("sub_active")).thenReturn(current);
+        var webhook = org.mockito.Mockito.spy(service());
+        var remote = new Subscription();
+        remote.setId("sub_active");
+        remote.setSchedule("sched_new");
+        org.mockito.Mockito.doReturn(remote).when(webhook).retrieveStripeSubscription("sub_active");
+        var event = new SubscriptionSchedule();
+        event.setId("sched_new");
+        event.setStatus("active");
+        event.setSubscription("sub_active");
+        event.setMetadata(Map.of("pending_plan_code", "pro_monthly"));
+        var fresh = new SubscriptionSchedule();
+        fresh.setId(event.getId());
+        fresh.setStatus("active");
+        fresh.setSubscription("sub_active");
+        fresh.setMetadata(Map.of("pending_plan_code", "basic_yearly", "change_type", "downgrade"));
+        var phase = new SubscriptionSchedule.CurrentPhase();
+        var source = new SubscriptionSchedule.Phase();
+        source.setEndDate(1803643200L);
+        var target = new SubscriptionSchedule.Phase();
+        target.setStartDate(1803643200L);
+        target.setEndDate(1835179200L);
+        fresh.setPhases(List.of(source, target));
+        phase.setEndDate(finalPhase ? target.getEndDate() : source.getEndDate());
+        fresh.setCurrentPhase(phase);
+        org.mockito.Mockito.doReturn(fresh).when(webhook).retrieveStripeSubscriptionSchedule("sched_new");
+        if (finalPhase) {
+            current.setStripeScheduleId(null);
+            current.setPendingEffectiveAt(null);
+            webhook.handleSubscriptionScheduleEvent(event);
+            verify(userSubscriptionMapper, never()).update(isNull(), any());
+            assertNull(current.getPendingEffectiveAt());
+            return;
+        }
+        webhook.handleSubscriptionScheduleEvent(event);
+        assertEquals("sched_new", current.getStripeScheduleId());
+        assertEquals("basic_yearly", current.getPendingPlanCode());
+        assertEquals(LocalDateTime.ofEpochSecond(1803643200L, 0, ZoneOffset.UTC), current.getPendingEffectiveAt());
+        verify(userSubscriptionMapper).update(isNull(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void lateTechnicalInvoiceMustNotRewindSecondUpgrade(boolean latestAdvanced) throws Exception {
+        var h = new AnnualSwitchHarness();
+        h.order.setStatus("completed");
+        h.subscription.setItems(h.switchedSubscription.getItems());
+        h.subscription.setStatus("trialing");
+        h.subscription.setTrialEnd(h.endEpoch);
+        h.subscription.setLatestInvoice(latestAdvanced ? "in_pro_zero" : "in_plus_zero_new");
+        h.subscription.setMetadata(Map.of("clerk_user_id", "user_1",
+                "paid_annual_upgrade_start", String.valueOf(h.startEpoch), "manual_upgrade_order_no", h.order.getOrderNo()));
+        h.service.applySubscription(h.current, h.subscription, h.proPlan, false, false, null, null, LocalDateTime.now());
+        var invoice = h.invoices.get("in_plus_zero_new");
+        invoice.setBillingReason("subscription_update");
+        invoice.setPeriodStart(h.startEpoch - 86400L);
+        invoice.setPeriodEnd(h.endEpoch - 86400L);
+        var lines = new com.stripe.model.InvoiceLineItemCollection();
+        var line = new com.stripe.model.InvoiceLineItem();
+        var oldPrice = new Price();
+        oldPrice.setId("price_plus_yearly");
+        line.setPrice(oldPrice);
+        var period = new com.stripe.model.InvoiceLineItem.Period();
+        period.setStart(h.startEpoch - 86400L);
+        period.setEnd(h.endEpoch - 86400L);
+        line.setPeriod(period);
+        lines.setData(List.of(line));
+        invoice.setLines(lines);
+        if (!latestAdvanced) {
+            when(rechargeOrderMapper.selectOne(any())).thenAnswer(i -> {
+                LambdaQueryWrapper<?> q = i.getArgument(0);
+                q.getSqlSegment();
+                return q.getParamNameValuePairs().containsValue("subscription_upgrade_manual") ? h.order : null;
+            });
+        }
+        invokeHandleInvoicePaid(h.service, invoice, "sub_annual", h.startEpoch - 86400L);
+        assertEquals(h.periodEnd, h.current.getCurrentPeriodEnd());
+        assertEquals("Asia/Shanghai", h.current.getQuotaPeriodTimeZone());
+        verify(userSubscriptionMapper, never()).update(isNull(), any());
+        verify(rechargeOrderMapper, never()).insert(any(RechargeOrderEntity.class));
+        org.mockito.Mockito.verifyNoInteractions(h.billingQuotaGateway);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"live", "snapshot", "parent"})
+    void unmatchedMarkedTechnicalInvoiceMustNotGrant(String marker) throws Exception {
+        var h = new AnnualSwitchHarness();
+        h.subscription.setItems(h.switchedSubscription.getItems());
+        h.subscription.setStatus("trialing");
+        h.subscription.setTrialEnd(h.endEpoch);
+        h.subscription.setMetadata("live".equals(marker)
+                ? Map.of("clerk_user_id", "user_1", "manual_upgrade_order_no", "RO_UNKNOWN")
+                : Map.of("clerk_user_id", "user_1"));
+        String details = """
+                "subscription_details":{"subscription":"sub_annual","metadata":{"manual_upgrade_order_no":"RO_UNKNOWN"}}
+                """;
+        String subscription = "\"subscription\":\"sub_annual\"";
+        String binding = switch (marker) {
+            case "parent" -> "\"parent\":{" + details + "}";
+            case "snapshot" -> subscription + "," + details;
+            default -> subscription;
+        };
+        h.addInvoice("in_pro_zero", 0, 0, "hkd", "sub_annual", null);
+        h.subscription.setLatestInvoice("in_pro_zero");
+        String version = "parent".equals(marker) ? "2025-03-31.basil" : "2023-10-16";
+        var event = com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"evt_unmatched","object":"event","created":%d,"api_version":"%s","type":"invoice.paid",
+                 "data":{"object":{"id":"in_pro_zero","object":"invoice",%s,
+                 "billing_reason":"subscription_update","paid":true,"amount_paid":0,"subtotal":0,"total":0}}}
+                """.formatted(h.startEpoch, version, binding), Event.class);
+        assertReviewRequired(event, h.service);
+        verify(userSubscriptionMapper, never()).update(isNull(), any());
+        org.mockito.Mockito.verifyNoInteractions(h.billingQuotaGateway);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"subscription_initial", "subscription_renewal",
+            "subscription_intro_trial", "subscription_upgrade", "subscription_upgrade_manual", "concurrent"})
+    void latePartialRefundMustNotReopenRefundedRenewal(String variant) throws Exception {
+        boolean concurrent = "concurrent".equals(variant);
+        var order = new RechargeOrderEntity();
+        order.setId(77L);
+        order.setStatus(concurrent ? "completed" : "refunded");
+        order.setOrderType(concurrent ? "subscription_renewal" : variant);
+        order.setStripePaymentIntentId("pi_refund");
+        order.setStripeInvoiceId("in_refund");
+        order.setStripeSubscriptionId("sub_current");
+        when(rechargeOrderMapper.selectList(any())).thenReturn(List.of(order));
+        var event = com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"evt_late","object":"event","created":1781696510,
+                 "api_version":"2023-10-16","type":"charge.refunded","data":{"object":{
+                   "id":"ch_refund","object":"charge","payment_intent":"pi_refund","amount":1999,
+                   "amount_refunded":1000,"refunded":false}}}
+                """, Event.class);
+        invokeHandle(service(), event);
+        if (concurrent) {
+            // The read saw completed, but a full refund committed before the conditional update.
+            var update = ArgumentCaptor.forClass(LambdaUpdateWrapper.class);
+            verify(rechargeOrderMapper).update(isNull(), update.capture());
+            assertTrue(update.getValue().getSqlSegment().contains("status <>"));
+            assertTrue(update.getValue().getParamNameValuePairs().containsValue("refunded"));
+        } else {
+            verify(rechargeOrderMapper, never()).update(isNull(), any());
+        }
+        verify(billingRobotNotifyGatewayProvider, never()).getIfAvailable();
+    }
+
+    @Test
+    void delayedTrialResumeMarkerDoesNotRestoreReleasedSchedule() {
+        var marker = new SubscriptionSchedule();
+        marker.setId("sched_resume");
+        marker.setSubscription("sub_current");
+        marker.setStatus("active");
+        marker.setMetadata(Map.of("intro_resume_schedule", marker.getId()));
+        var webhook = service();
+        webhook.handleSubscriptionScheduleEvent(marker);
+        org.mockito.Mockito.verifyNoInteractions(userSubscriptionMapper);
+        marker.setStatus("released");
+        marker.setSubscription(null);
+        marker.setReleasedSubscription("sub_current");
+        webhook.handleSubscriptionScheduleEvent(marker);
+        verify(userSubscriptionMapper).selectByStripeSubscriptionIdForUpdate("sub_current");
     }
 
     @Test
@@ -2164,29 +2574,7 @@ class StripeBillingWebhookServiceTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings={"valid","refund","dispute","changed_transfer","changed_quote","wrong_months"})
     void annualTransferIsVerifiedAgainAtPayment(String scenario) {
-        var h = new AnnualSwitchHarness();
-        h.sourceOrder.setBizContext("""
-                {"snapshot_version":2,"source_type":"renewal_invoice","source_invoice_id":"in_basic_paid",
-                 "current_interval":"year","target_interval":"year","current_net_paid_cents":61900,
-                 "remaining_annual_months_excluding_current":11,"credit_cents":56741,
-                 "old_period_start":"%s","old_period_end":"%s","old_period_time_zone":"UTC"}
-                """.formatted(h.periodStart,h.periodEnd));
-        h.addInvoice("in_basic_paid",61900,61900,"hkd","sub_annual","ch_basic_paid");
-        var charge = new com.stripe.model.Charge();
-        charge.setId("ch_basic_paid"); charge.setPaid(true); charge.setStatus("succeeded");
-        charge.setAmount(61900L); charge.setAmountCaptured(61900L); charge.setCurrency("hkd");
-        charge.setAmountRefunded("refund".equals(scenario) ? 1000L : 0L);
-        charge.setDisputed("dispute".equals(scenario));
-        h.charges.put("ch_basic_paid",charge);
-        var ctx = com.google.gson.JsonParser.parseString(h.newVersionSnapshot("in_plus_zero_new")).getAsJsonObject();
-        ctx.addProperty("snapshot_version",3);
-        ctx.addProperty("target_price_cents",226800);
-        ctx.addProperty("carried_credit_cents","changed_transfer".equals(scenario) ? 56740 : 56741);
-        ctx.addProperty("credit_cents",109908);
-        if ("wrong_months".equals(scenario)) ctx.addProperty("remaining_annual_months_excluding_current",10);
-        h.order.setBizContext(ctx.toString());
-        h.order.setPriceCents(116892);
-        h.order.setQuotedAmountCents("changed_quote".equals(scenario) ? 116893 : 116892);
+        var h = annualTransferFixture(scenario);
         boolean ok = "valid".equals(scenario);
         assertEquals(ok,h.service.attemptManualUpgradeSwitch(h.order,"user_1","cs_pro","pi_pro"));
         assertEquals(ok,h.switched.get());
@@ -2284,6 +2672,19 @@ class StripeBillingWebhookServiceTest {
             assertEquals(first.getTrialEnd(), h.sentParams.getTrialEnd());
             assertEquals(first.getMetadata(), h.sentParams.getMetadata());
         }
+    }
+
+    @Test
+    void legacyAnnualStartAndRemoteTargetCannotProveAnUnappliedCheckout() {
+        var h = new AnnualSwitchHarness();
+        h.order.setBizContext(h.newVersionSnapshot("in_plus_zero_new"));
+        h.current.setPlanCode("pro_yearly");
+        h.subscription.setItems(h.switchedSubscription.getItems());
+        h.subscription.setMetadata(Map.of("paid_annual_upgrade_start", String.valueOf(h.startEpoch)));
+        assertFalse(h.service.attemptManualUpgradeSwitch(h.order, "user_1", "cs_pro", "pi_pro"));
+        assertFalse(h.refunded.get());
+        assertFalse(h.switched.get());
+        assertTrue(h.updateValues.contains("review_required"));
     }
 
     @Test
@@ -2680,6 +3081,33 @@ class StripeBillingWebhookServiceTest {
         assertFalse(harness.refunded.get());
         assertFalse(harness.switched.get());
         verify(harness.billingQuotaGateway, never()).grantUpgradeFromCheckout(any(), any(), any(), any(), any(), any());
+    }
+
+    private AnnualSwitchHarness annualTransferFixture(String scenario) {
+        var h = new AnnualSwitchHarness();
+        h.sourceOrder.setBizContext("""
+                {"snapshot_version":2,"source_type":"renewal_invoice","source_invoice_id":"in_basic_paid",
+                 "current_interval":"year","target_interval":"year","current_net_paid_cents":61900,
+                 "remaining_annual_months_excluding_current":11,"credit_cents":56741,
+                 "old_period_start":"%s","old_period_end":"%s","old_period_time_zone":"UTC"}
+                """.formatted(h.periodStart,h.periodEnd));
+        h.addInvoice("in_basic_paid",61900,61900,"hkd","sub_annual","ch_basic_paid");
+        var charge = new com.stripe.model.Charge();
+        charge.setId("ch_basic_paid"); charge.setPaid(true); charge.setStatus("succeeded");
+        charge.setAmount(61900L); charge.setAmountCaptured(61900L); charge.setCurrency("hkd");
+        charge.setAmountRefunded("refund".equals(scenario) ? 1000L : 0L);
+        charge.setDisputed("dispute".equals(scenario));
+        h.charges.put("ch_basic_paid",charge);
+        var ctx = com.google.gson.JsonParser.parseString(h.newVersionSnapshot("in_plus_zero_new")).getAsJsonObject();
+        ctx.addProperty("snapshot_version",3);
+        ctx.addProperty("target_price_cents",226800);
+        ctx.addProperty("carried_credit_cents","changed_transfer".equals(scenario) ? 56740 : 56741);
+        ctx.addProperty("credit_cents",109908);
+        if ("wrong_months".equals(scenario)) ctx.addProperty("remaining_annual_months_excluding_current",10);
+        h.order.setBizContext(ctx.toString());
+        h.order.setPriceCents(116892);
+        h.order.setQuotedAmountCents("changed_quote".equals(scenario) ? 116893 : 116892);
+        return h;
     }
 
     private final class AnnualSwitchHarness {
@@ -3223,6 +3651,7 @@ class StripeBillingWebhookServiceTest {
                 item,
                 targetPlan,
                 "user_123",
+                "RO_test",
                 new StripeBillingWebhookService.ManualUpgradeSwitchStrategy(
                         StripeBillingWebhookService.ManualUpgradeSwitchMode.RESET_CYCLE_WITH_TRIAL,
                         java.time.LocalDateTime.parse("2027-06-24T12:00:00")
@@ -3919,6 +4348,10 @@ class StripeBillingWebhookServiceTest {
     }
 
     private void assertReviewRequired(Event event) {
+        assertReviewRequired(event, service());
+    }
+
+    private void assertReviewRequired(Event event, StripeBillingWebhookService handler) {
         StripeWebhookEventEntity received = webhookEvent(event, "received");
         StripeWebhookEventEntity processing = webhookEvent(event, "processing");
         processing.setAttemptCount(1);
@@ -3932,7 +4365,7 @@ class StripeBillingWebhookServiceTest {
             return 1;
         });
 
-        assertDoesNotThrow(() -> service().process(event));
+        assertDoesNotThrow(() -> handler.process(event));
         assertTrue(updateValues.contains("review_required"));
         assertFalse(updateValues.contains("failed"));
         assertFalse(updateValues.contains("dead_letter"));
@@ -4045,8 +4478,14 @@ class StripeBillingWebhookServiceTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"basic", "plus"})
-    void annualActivationResetsSameTierButAddsForHigherTier(String tier) throws Exception {
+    @org.junit.jupiter.params.provider.CsvSource({
+            "basic,subscription_update,10999,10999",
+            "plus,subscription_update,10999,10999",
+            "basic,subscription_update,0,0",
+            "plus,subscription_update,0,10999",
+            "basic,subscription_cycle,0,10999"
+    })
+    void annualActivationResetsSameTierButAddsForHigherTier(String tier, String reason, long paid, long subtotal) throws Exception {
         UserSubscriptionEntity current = new UserSubscriptionEntity();
         current.setClerkUserId("user_1");
         current.setStripeSubscriptionId("sub_interval");
@@ -4069,7 +4508,7 @@ class StripeBillingWebhookServiceTest {
         sub.setId("sub_interval");
         sub.setCustomer("cus_interval");
         sub.setStatus("active");
-        sub.setMetadata(Map.of("clerk_user_id", "user_1"));
+        sub.setMetadata(Map.of("clerk_user_id", "user_1", "manual_upgrade_order_no", "RO_OLD"));
         sub.setLatestInvoice("in_interval");
         sub.setCurrentPeriodStart(1803643200L);
         sub.setCurrentPeriodEnd(1835179200L);
@@ -4084,9 +4523,11 @@ class StripeBillingWebhookServiceTest {
         Invoice invoice = new Invoice();
         invoice.setId("in_interval");
         invoice.setSubscription(sub.getId());
-        invoice.setBillingReason("subscription_update");
+        invoice.setBillingReason(reason);
         invoice.setCurrency("sgd");
-        invoice.setAmountPaid(10999L);
+        invoice.setAmountPaid(paid);
+        invoice.setSubtotal(subtotal);
+        invoice.setTotal(paid);
         invokeHandleInvoicePaid(handler, invoice, sub.getId(), 1803646800L);
         Instant start = Instant.parse("2027-02-26T12:00:00Z");
         Instant end = Instant.parse("2027-03-26T12:00:00Z");

@@ -1243,7 +1243,9 @@ public class SubscriptionPaymentRecoveryService {
                 if(intent==null || !Objects.equals(action.getActionKey(),string(intent,"action_key")) || !Objects.equals(user.getPaymentRecoveryId(),r.getId())
                         || !Objects.equals(user.getStripeSubscriptionId(),r.getStripeSubscriptionId()))skip="SKIPPED_SUPERSEDED";
                 else if(actions.selectByRecovery(r.getId()).stream().anyMatch(a->!Objects.equals(a.getId(),action.getId()) && "SET_CANCEL_PREFERENCE".equals(a.getActionType()) && Set.of("DISPATCHING","UNKNOWN","REVIEW").contains(a.getStatus())))return null;
-                else if(snapshot.subscription().getSchedule()!=null || "canceled".equals(snapshot.subscription().getStatus())){review(r,"CANCELLATION_PREFERENCE_REQUIRES_MANUAL_SYNC");recoveries.updateById(r);skip="SKIPPED_REMOTE_CONTRACT";}
+                else if(snapshot.subscription().getSchedule()!=null || "canceled".equals(snapshot.subscription().getStatus())
+                        || (Boolean.FALSE.equals(SubscriptionRecoveryStripeGateway.thaw(action.getPayloadJson()).get("cancel_at_period_end"))
+                            && !BillingPricingService.canResumeWithoutSchedule(snapshot.subscription()))){review(r,"CANCELLATION_PREFERENCE_REQUIRES_MANUAL_SYNC");recoveries.updateById(r);skip="SKIPPED_REMOTE_CONTRACT";}
             }else if("CREATE_CHECKOUT".equals(action.getActionType())){
                 boolean eligible=Set.of("OPEN_AUTO","OPEN_MANUAL").contains(r.getStatus())&&Objects.equals(user.getPaymentRecoveryId(),r.getId())&&Objects.equals(user.getStripeSubscriptionId(),r.getStripeSubscriptionId())
                         &&"ACTIVE".equals(r.getProtectionState())&&snapshot.businessNow().isBefore(instant(r.getDeadlineAt()))&&!isPaid(snapshot)&&snapshot.invoice().getAmountPaid()!=null&&snapshot.invoice().getAmountPaid()==0;
@@ -1753,7 +1755,8 @@ public class SubscriptionPaymentRecoveryService {
     }
     public void setCancellationPreference(String userId,long id,boolean cancel) {
         var root=owned(userId,id);var snapshot=stripe.readInvoice(root.getStripeInvoiceId());
-        if(snapshot.subscription()==null || snapshot.subscription().getSchedule()!=null || "canceled".equals(snapshot.subscription().getStatus())){
+        if(snapshot.subscription()==null || snapshot.subscription().getSchedule()!=null || "canceled".equals(snapshot.subscription().getStatus())
+                || (!cancel && !BillingPricingService.canResumeWithoutSchedule(snapshot.subscription()))){
             locked(id,(u,r)->{review(r,"CANCELLATION_PREFERENCE_REQUIRES_MANUAL_SYNC");recoveries.updateById(r);return null;});
             throw new BillingDomainException("PAYMENT_PROCESSING","Cancellation preference requires verification");
         }

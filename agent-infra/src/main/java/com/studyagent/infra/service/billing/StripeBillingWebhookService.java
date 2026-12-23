@@ -87,6 +87,7 @@ public class StripeBillingWebhookService {
         }
     }
 
+    private static final String UPGRADE_ORDER = "manual_upgrade_order_no";
     private static final String ANNUAL_START = "paid_annual_upgrade_start";
 
     record ManualUpgradeQuoteSnapshot(
@@ -277,7 +278,7 @@ public class StripeBillingWebhookService {
                     handleInvoicePaid(
                             resolveRequired(event, Invoice.class),
                             resolveInvoiceSubscriptionId(event),
-                            event.getCreated());
+                            event.getCreated(), invoiceUpgradeOrder(event));
             case "invoice_payment.paid" -> handleInvoicePaymentPaid(event);
             case "invoice.payment_failed", "invoice.payment_action_required" ->
                     handleInvoiceFailed(
@@ -320,7 +321,9 @@ public class StripeBillingWebhookService {
                     "Expected one billing order for refunded charge: " + charge.getId());
         }
         RechargeOrderEntity order = matches.get(0);
-        if ("subscription_upgrade_manual".equals(order.getOrderType()) && "refunded".equals(order.getStatus())) {
+        if ("refunded".equals(order.getStatus()) && isOrderType(order, "subscription_upgrade_manual",
+                "subscription_initial", "subscription_renewal", "subscription_upgrade", IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL)) {
+            // The event contains the cumulative total at creation, which can be stale.
             return;
         }
         long cumulativeRefund = Math.min(charge.getAmountRefunded(), charge.getAmount());
@@ -377,13 +380,15 @@ public class StripeBillingWebhookService {
                 || !order.getStripeSubscriptionId().equals(current.getStripeSubscriptionId())) {
             return false;
         }
-        if (manualUpgrade && !ownsCurrentUpgrade(order, current, charge)) {
+        if (!ownsCurrentPayment(order, current, charge)
+                || (manualUpgrade && !ownsCurrentUpgrade(order, current))
+                || (!manualUpgrade && !ownsCurrentInvoice(order, current))) {
             return false;
         }
         try {
             Subscription remote = retrieveStripeSubscription(order.getStripeSubscriptionId());
             if (remote == null
-                    || (manualUpgrade && !matchesRemoteUpgrade(current, remote, charge))
+                    || !matchesRemotePayment(current, remote, charge)
                     || (!manualUpgrade && !order.getStripeInvoiceId().equals(remote.getLatestInvoice()))) {
                 return false;
             }
@@ -414,11 +419,8 @@ public class StripeBillingWebhookService {
         return true;
     }
 
-    private boolean ownsCurrentUpgrade(RechargeOrderEntity order, UserSubscriptionEntity current, Charge charge) {
-        // Multiple upgrades can share both subscription ID and period start. Require the
-        // actual checkout grant, not just a matching tier or the most recent order by date.
-        return "completed".equals(order.getStatus()) && hasText(order.getOrderNo())
-                && hasText(order.getTargetPlanCode()) && order.getTargetPlanCode().equals(current.getPlanCode())
+    private boolean ownsCurrentPayment(RechargeOrderEntity order, UserSubscriptionEntity current, Charge charge) {
+        return "completed".equals(order.getStatus())
                 && hasText(order.getClerkUserId()) && order.getClerkUserId().equals(current.getClerkUserId())
                 && hasText(charge.getCustomer()) && charge.getCustomer().equals(current.getStripeCustomerId())
                 && charge.getPaymentIntent().equals(order.getStripePaymentIntentId())
@@ -428,20 +430,37 @@ public class StripeBillingWebhookService {
                 && hasText(order.getCurrency()) && order.getCurrency().equalsIgnoreCase(charge.getCurrency())
                 && current.getPaymentRecoveryId() == null && !hasText(current.getPendingUpgradeOrderNo())
                 && ("active".equals(current.getStatus()) || "trialing".equals(current.getStatus()))
+                && current.getCurrentPeriodStart() != null && current.getCurrentPeriodEnd() != null;
+    }
+
+    private boolean ownsCurrentInvoice(RechargeOrderEntity order, UserSubscriptionEntity current) {
+        // latest_invoice may still point at the original invoice after a standalone Checkout.
+        return isOrderType(order, "subscription_initial", "subscription_renewal", "subscription_upgrade",
+                        IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL)
+                && hasText(order.getPlanCode()) && order.getPlanCode().equals(current.getPlanCode())
+                && order.getStripeInvoiceId().equals(rechargeOrderMapper.selectCurrentGrantInvoiceId(
+                        order.getClerkUserId(), order.getStripeSubscriptionId()))
+                && rechargeOrderMapper.countOtherTransfers(order.getClerkUserId(), order.getStripeSubscriptionId(),
+                        Objects.toString(order.getOrderNo(), ""), order.getStripeInvoiceId()) == 0;
+    }
+
+    private boolean ownsCurrentUpgrade(RechargeOrderEntity order, UserSubscriptionEntity current) {
+        return hasText(order.getOrderNo())
+                && hasText(order.getTargetPlanCode()) && order.getTargetPlanCode().equals(current.getPlanCode())
                 && "UTC".equals(current.getCurrentPeriodTimeZone())
                 && order.getUpgradeEffectiveAt() != null && order.getUpgradeEffectiveAt().equals(current.getCurrentPeriodStart())
-                && current.getCurrentPeriodEnd() != null && current.getCurrentPeriodEnd().isAfter(current.getCurrentPeriodStart())
+                && current.getCurrentPeriodEnd().isAfter(current.getCurrentPeriodStart())
                 && order.getOrderNo().equals(rechargeOrderMapper.selectCurrentUpgradeOrderNo(
                         order.getClerkUserId(), order.getStripeSubscriptionId()));
     }
 
-    private boolean matchesRemoteUpgrade(UserSubscriptionEntity current, Subscription remote, Charge charge) {
+    private boolean matchesRemotePayment(UserSubscriptionEntity current, Subscription remote, Charge charge) {
         if (!current.getStripeSubscriptionId().equals(remote.getId())
                 || !current.getStripeCustomerId().equals(remote.getCustomer())
                 || !charge.getCurrency().equalsIgnoreCase(remote.getCurrency())
                 || !("active".equals(remote.getStatus()) || "trialing".equals(remote.getStatus()))
-                || !current.getCurrentPeriodStart().equals(fromEpoch(resolveSubscriptionPeriodStart(remote)))
-                || !current.getCurrentPeriodEnd().equals(fromEpoch(resolveSubscriptionPeriodEnd(remote)))
+                || BillingPeriodTimes.verifiedZone(current, resolveSubscriptionPeriodStart(remote),
+                        resolveSubscriptionPeriodEnd(remote)) == null
                 || remote.getItems() == null || remote.getItems().getData() == null
                 || remote.getItems().getData().size() != 1 || Boolean.TRUE.equals(remote.getItems().getHasMore())) {
             return false;
@@ -456,8 +475,13 @@ public class StripeBillingWebhookService {
     }
 
     private void updateOrderRefundState(RechargeOrderEntity order, String status, String reason) {
-        rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
+        updateOrderRefundState(order, status, reason, false);
+    }
+
+    private int updateOrderRefundState(RechargeOrderEntity order, String status, String reason, boolean guardFullRefund) {
+        return rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
                 .eq(RechargeOrderEntity::getId, order.getId())
+                .ne(guardFullRefund, RechargeOrderEntity::getStatus, "refunded")
                 .set(RechargeOrderEntity::getStatus, status)
                 .set(RechargeOrderEntity::getFailureReason, reason)
                 .set(RechargeOrderEntity::getUpdatedAt, LocalDateTime.now()));
@@ -469,7 +493,9 @@ public class StripeBillingWebhookService {
             String stripeEventType,
             String objectId,
             String reason) {
-        updateOrderRefundState(order, "review_required", reason);
+        boolean guardFullRefund = "charge.refunded".equals(stripeEventType);
+        int updated = updateOrderRefundState(order, "review_required", reason, guardFullRefund);
+        if (guardFullRefund && updated == 0) return;
         notifyBillingReviewRequired(BillingReviewNotifyRequest.builder()
                 .stripeEventId(stripeEventId)
                 .stripeEventType(stripeEventType)
@@ -1071,6 +1097,14 @@ public class StripeBillingWebhookService {
                 markManualUpgradeReviewRequired(order, "annual_upgrade_outcome_unverified");
                 return false;
             }
+            // This marker commits with the remote price even if the entire local webhook
+            // transaction (including the frozen annual start) rolls back.
+            String appliedOrder = subscription == null || subscription.getMetadata() == null
+                    ? null : subscription.getMetadata().get(UPGRADE_ORDER);
+            if (hasText(appliedOrder) && appliedOrder.equals(order.getOrderNo())) {
+                markManualUpgradeReviewRequired(order, "manual_upgrade_outcome_unverified");
+                return false;
+            }
             ManualUpgradeValidation validation =
                     validateManualUpgradeForSwitch(order, current, subscription);
             if (validation.kind() == ManualUpgradeValidationKind.REVIEW_REQUIRED) {
@@ -1083,7 +1117,7 @@ public class StripeBillingWebhookService {
             }
             if (validation.kind() == ManualUpgradeValidationKind.CONFIRMED_CHANGED) {
                 // A previous timed-out update may itself have changed the remote price/period.
-                if (frozen != null) {
+                if (frozen != null || (!hasText(appliedOrder) && mayHaveAppliedLegacyAnnualSwitch(subscription, order))) {
                     markManualUpgradeReviewRequired(order, "annual_upgrade_outcome_unverified");
                     return false;
                 }
@@ -1144,7 +1178,7 @@ public class StripeBillingWebhookService {
             String resetEvidence = annualResetEvidence(order, subscription, item);
             Subscription updated = updateStripeSubscription(
                     subscription,
-                    buildManualUpgradeUpdateParams(item, targetPlan, clerkUserId, strategy,
+                    buildManualUpgradeUpdateParams(item, targetPlan, clerkUserId, order.getOrderNo(), strategy,
                             shouldResumePaidUpgrade(order, subscription)),
                     RequestOptions.builder()
                             .setIdempotencyKey("manual-upgrade-switch:" + order.getOrderNo())
@@ -1211,6 +1245,18 @@ public class StripeBillingWebhookService {
                     .set(RechargeOrderEntity::getUpdatedAt, LocalDateTime.now()));
             throw e;
         }
+    }
+
+    private boolean mayHaveAppliedLegacyAnnualSwitch(Subscription subscription, RechargeOrderEntity order) {
+        if (subscription == null || subscription.getMetadata() == null
+                || !hasText(subscription.getMetadata().get(ANNUAL_START))) return false;
+        // Pre-marker orders cannot prove ownership of an already switched annual price.
+        var items = subscription.getItems();
+        if (items == null || items.getData() == null || items.getData().size() != 1
+                || Boolean.TRUE.equals(items.getHasMore())) return true;
+        var item = items.getData().get(0);
+        return item == null || item.getPrice() == null || !hasText(item.getPrice().getId())
+                || subscriptionPriceStillMatchesPlan(item.getPrice().getId(), order.getTargetPlanCode());
     }
 
     private ManualUpgradeValidation validateManualUpgradeForSwitch(
@@ -1674,6 +1720,7 @@ public class StripeBillingWebhookService {
             SubscriptionItem item,
             SubscriptionPlanEntity targetPlan,
             String clerkUserId,
+            String orderNo,
             ManualUpgradeSwitchStrategy strategy,
             boolean resumeRenewal) {
         SubscriptionUpdateParams.Builder builder = SubscriptionUpdateParams.builder()
@@ -1684,6 +1731,7 @@ public class StripeBillingWebhookService {
                         .setQuantity(item.getQuantity() == null ? 1L : item.getQuantity())
                         .build())
                 .putMetadata("clerk_user_id", clerkUserId)
+                .putMetadata(UPGRADE_ORDER, orderNo)
                 .putMetadata("change_type", "upgrade");
         if (resumeRenewal) builder.setCancelAtPeriodEnd(false);
         if (strategy != null
@@ -1704,7 +1752,20 @@ public class StripeBillingWebhookService {
         return service.syncStudyPassSubscription(subscription.getId(), invoiceId);
     }
 
+    private String invoiceUpgradeOrder(Event event) {
+        // Newer API versions moved the creation-time snapshot under parent.
+        String raw = event.getDataObjectDeserializer().getRawJson();
+        if (!hasText(raw)) return null;
+        return readString(com.google.gson.JsonParser.parseString(raw).getAsJsonObject(),
+                "parent", "subscription_details", "metadata", UPGRADE_ORDER);
+    }
+
     private void handleInvoicePaid(Invoice invoice, String eventSubscriptionId, Long eventCreatedEpoch) {
+        handleInvoicePaid(invoice, eventSubscriptionId, eventCreatedEpoch, null);
+    }
+
+    private void handleInvoicePaid(Invoice invoice, String eventSubscriptionId, Long eventCreatedEpoch,
+            String eventUpgradeOrder) {
         String subscriptionId = firstNonBlank(resolveInvoiceSubscriptionId(invoice), eventSubscriptionId);
         if (subscriptionId == null) {
             log.info("Paid invoice has no subscription, ignored: invoice={}", invoice.getId());
@@ -1795,11 +1856,40 @@ public class StripeBillingWebhookService {
                 plan.getTier(),
                 invoice,
                 selectedUpgradeOrder));
+        boolean technicalUpdate = upgrade && isSubscriptionUpdateBillingReason(invoice)
+                && Long.valueOf(0).equals(invoice.getAmountPaid())
+                && (invoice.getSubtotal() == null || invoice.getSubtotal() == 0)
+                && (invoice.getTotal() == null || invoice.getTotal() == 0);
+        if (technicalUpdate && hasText(subscription.getLatestInvoice())
+                && !subscription.getLatestInvoice().equals(invoice.getId()) && periodStartEpoch != null
+                && subscription.getCurrentPeriodStart() != null && periodStartEpoch < subscription.getCurrentPeriodStart()) {
+            log.info("Ignore prior-period technical invoice {} on {}", invoice.getId(), subscriptionId);
+            return;
+        }
+        var details = invoice.getSubscriptionDetails();
+        String snapshotOrder = firstNonBlank(eventUpgradeOrder, details == null || details.getMetadata() == null
+                ? null : details.getMetadata().get(UPGRADE_ORDER));
+        String liveOrder = subscription.getMetadata() == null ? null : subscription.getMetadata().get(UPGRADE_ORDER);
+        String appliedOrder = technicalUpdate ? firstNonBlank(snapshotOrder, liveOrder) : null;
         RechargeOrderEntity matchingManualUpgradeOrder = findMatchingManualUpgradeOrder(
-                clerkUserId,
-                subscriptionId,
-                invoice.getPaymentIntent(),
-                plan.getPlanCode());
+                clerkUserId, subscriptionId, invoice.getPaymentIntent(), plan.getPlanCode(), appliedOrder);
+        if (technicalUpdate && (hasText(appliedOrder) || matchingManualUpgradeOrder != null)) {
+            // Checkout owns fulfillment. A technical invoice must not rewind the current
+            // contract, complete unrelated orders, grant quota or resume add-ons.
+            if (hasText(snapshotOrder) && hasText(liveOrder) && !snapshotOrder.equals(liveOrder)) {
+                log.info("Ignore superseded upgrade invoice {}, order {}", invoice.getId(), snapshotOrder);
+                return;
+            }
+            if (matchingManualUpgradeOrder == null) {
+                throw new ReviewRequiredException("Unmatched upgrade on zero subscription update: "
+                        + invoice.getId() + " order " + appliedOrder);
+            }
+            if (hasText(appliedOrder) || !shouldApplyQuotaGrantForInvoice(true, matchingManualUpgradeOrder)) {
+                log.info("Leave technical invoice {} to Checkout order {}", invoice.getId(),
+                        matchingManualUpgradeOrder.getOrderNo());
+                return;
+            }
+        }
 
         Long periodEndEpoch = resolvePeriodEpoch(resolveInvoicePeriodEnd(invoice), subscription.getCurrentPeriodEnd());
         Instant periodStart = instant(periodStartEpoch);
@@ -2219,16 +2309,51 @@ public class StripeBillingWebhookService {
     }
 
     void handleSubscriptionScheduleEvent(SubscriptionSchedule schedule) {
+        // A delayed metadata-only update must not resurrect a released trial schedule.
+        if (schedule != null && "active".equals(schedule.getStatus()) && schedule.getMetadata() != null
+                && hasText(schedule.getId())
+                && schedule.getId().equals(schedule.getMetadata().get(BillingDomainServiceImpl.INTRO_RESUME_SCHEDULE))
+                && !hasText(schedule.getMetadata().get("pending_plan_code"))) {
+            return;
+        }
         String subscriptionId = resolveScheduleSubscriptionId(schedule);
         if (!hasText(subscriptionId)) {
             log.info("Ignore schedule event without subscription binding: schedule={}", schedule == null ? null : schedule.getId());
             return;
         }
-        UserSubscriptionEntity existing = userSubscriptionMapper.selectOne(
-                new LambdaQueryWrapper<UserSubscriptionEntity>()
-                        .eq(UserSubscriptionEntity::getStripeSubscriptionId, subscriptionId)
-                        .last("LIMIT 1"));
-        if (existing == null) {
+        UserSubscriptionEntity existing = userSubscriptionMapper.selectByStripeSubscriptionIdForUpdate(subscriptionId);
+        if (existing == null || !subscriptionId.equals(existing.getStripeSubscriptionId()) || !hasText(schedule.getId())) return;
+        if ("active".equals(schedule.getStatus()) || "not_started".equals(schedule.getStatus())) {
+            // Even the same schedule ID can have multiple revisions. Never project an
+            // old event snapshot over a newer binding or a newer set of phases.
+            try {
+                Subscription remote = retrieveStripeSubscription(subscriptionId);
+                if (remote == null || !subscriptionId.equals(remote.getId())
+                        || (hasText(existing.getStripeCustomerId()) && !existing.getStripeCustomerId().equals(remote.getCustomer()))) {
+                    throw new ReviewRequiredException("Cannot verify schedule subscription " + subscriptionId);
+                }
+                if (!schedule.getId().equals(remote.getSchedule())) return;
+                SubscriptionSchedule active = retrieveStripeSubscriptionSchedule(schedule.getId());
+                if (active == null || !schedule.getId().equals(active.getId()) || !subscriptionId.equals(active.getSubscription())
+                        || !("active".equals(active.getStatus()) || "not_started".equals(active.getStatus()))) return;
+                Map<String, String> metadata = active.getMetadata();
+                if (metadata == null || !hasText(metadata.get("pending_plan_code"))) return;
+                if (hasText(metadata.get("clerk_user_id")) && !metadata.get("clerk_user_id").equals(existing.getClerkUserId())) {
+                    throw new ReviewRequiredException("Schedule user mismatch " + active.getId());
+                }
+                // Metadata remains on a released-at-end schedule through its final phase.
+                // Only invoice fulfillment can activate the plan or clear a pending payment.
+                if (metadata.get("pending_plan_code").equals(existing.getPlanCode())) return;
+                var phase = active.getCurrentPhase();
+                if (phase != null && phase.getEndDate() != null && active.getPhases() != null
+                        && !active.getPhases().isEmpty() && active.getPhases().stream()
+                        .noneMatch(next -> phase.getEndDate().equals(next.getStartDate()))) return;
+                schedule = active;
+            } catch (StripeException unavailable) {
+                throw new IllegalStateException("Cannot verify current schedule " + schedule.getId(), unavailable);
+            }
+        } else if (!schedule.getId().equals(existing.getStripeScheduleId())
+                || !Set.of("released", "canceled", "aborted", "completed").contains(Objects.toString(schedule.getStatus(), ""))) {
             return;
         }
         LocalDateTime now = LocalDateTime.now();
@@ -2385,11 +2510,12 @@ public class StripeBillingWebhookService {
         String status = schedule.getStatus();
         String pendingPlanCode = schedule.getMetadata() == null ? null : schedule.getMetadata().get("pending_plan_code");
         if ("active".equals(status) || "not_started".equals(status)) {
+            boolean replaced = !schedule.getId().equals(entity.getStripeScheduleId());
             entity.setStripeScheduleId(schedule.getId());
             if (hasText(pendingPlanCode)) {
                 entity.setPendingPlanCode(pendingPlanCode);
-                if (entity.getPendingEffectiveAt() == null) {
-                    LocalDateTime effectiveAt = fromEpoch(resolveScheduleCurrentPhaseEnd(schedule));
+                LocalDateTime effectiveAt = fromEpoch(resolveScheduleCurrentPhaseEnd(schedule));
+                if (effectiveAt != null || replaced || entity.getPendingEffectiveAt() == null) {
                     entity.setPendingEffectiveAt(effectiveAt != null ? effectiveAt : entity.getCurrentPeriodEnd());
                 }
             }
@@ -2779,7 +2905,7 @@ public class StripeBillingWebhookService {
         if (!"subscription_upgrade_manual".equals(matchingManualUpgradeOrder.getOrderType())) {
             return true;
         }
-        return !Set.of("paid", "switching", "switched", "completed")
+        return !Set.of("paid", "switching", "switched", "completed", "review_required")
                 .contains(matchingManualUpgradeOrder.getStatus());
     }
 
@@ -2944,7 +3070,8 @@ public class StripeBillingWebhookService {
             String clerkUserId,
             String subscriptionId,
             String paymentIntentId,
-            String targetPlanCode) {
+            String targetPlanCode,
+            String appliedOrder) {
         if (!hasText(clerkUserId) || !hasText(targetPlanCode)) {
             return null;
         }
@@ -2952,7 +3079,10 @@ public class StripeBillingWebhookService {
                 .eq(RechargeOrderEntity::getClerkUserId, clerkUserId)
                 .eq(RechargeOrderEntity::getOrderType, "subscription_upgrade_manual")
                 .eq(RechargeOrderEntity::getTargetPlanCode, targetPlanCode);
-        if (hasText(paymentIntentId)) {
+        if (hasText(appliedOrder)) {
+            query.eq(RechargeOrderEntity::getStripeSubscriptionId, subscriptionId)
+                    .eq(RechargeOrderEntity::getOrderNo, appliedOrder);
+        } else if (hasText(paymentIntentId)) {
             query.eq(RechargeOrderEntity::getStripePaymentIntentId, paymentIntentId);
         } else if (hasText(subscriptionId)) {
             query.eq(RechargeOrderEntity::getStripeSubscriptionId, subscriptionId);
@@ -3808,10 +3938,14 @@ public class StripeBillingWebhookService {
         return null;
     }
 
+    SubscriptionSchedule retrieveStripeSubscriptionSchedule(String scheduleId) throws StripeException {
+        return SubscriptionSchedule.retrieve(scheduleId);
+    }
+
     private String resolveScheduleSubscriptionId(SubscriptionSchedule schedule) {
-        if (schedule == null) {
-            return null;
-        }
+        if (schedule == null) return null;
+        String binding = firstNonBlank(schedule.getSubscription(), schedule.getReleasedSubscription());
+        if (hasText(binding)) return binding;
         JsonObject raw = schedule.getRawJsonObject();
         String subscriptionId = readString(raw, "subscription");
         if (subscriptionId != null) {

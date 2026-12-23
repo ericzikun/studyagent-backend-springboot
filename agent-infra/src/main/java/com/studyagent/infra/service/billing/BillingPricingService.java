@@ -34,6 +34,18 @@ public class BillingPricingService {
         String country = BillingPricingContext.country();
         return country == null ? "UNKNOWN" : country.trim().toUpperCase(Locale.ROOT);
     }
+    // A bare cancellation flag can resume only an established monthly/annual membership.
+    // A converted trial may still have intro metadata. Its live price is authoritative.
+    static boolean canResumeWithoutSchedule(Subscription subscription) {
+        var items = subscription == null ? null : subscription.getItems();
+        if (items == null || Boolean.TRUE.equals(items.getHasMore()) || items.getData() == null
+                || items.getData().size() != 1 || items.getData().get(0) == null) return false;
+        var price = items.getData().get(0).getPrice();
+        if (price == null || price.getId() == null || price.getId().isBlank() || price.getRecurring() == null) return false;
+        String interval = price.getRecurring().getInterval();
+        return "month".equals(interval) || "year".equals(interval);
+    }
+
     public static String subscriptionCurrency(Subscription subscription) {
         if (subscription == null || subscription.getCurrency() == null || subscription.getCurrency().isBlank())
             throw new BillingDomainException("PRICING_CURRENCY_UNAVAILABLE", "Subscription currency is unavailable");

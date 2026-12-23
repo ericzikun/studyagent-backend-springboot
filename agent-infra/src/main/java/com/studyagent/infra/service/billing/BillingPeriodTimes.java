@@ -52,15 +52,18 @@ final class BillingPeriodTimes {
                 ? DateTimeFormats.APP_ZONE : null;
     }
 
+    static ZoneId quotaZone(UserSubscriptionEntity current, ZoneId periodZone) {
+        String name = current.getQuotaPeriodTimeZone();
+        return current.getQuotaPeriodStart() == null || name == null || name.isBlank()
+                ? periodZone : zoneOrNull(name);
+    }
+
     static LocalDateTime utcQuotaStart(UserSubscriptionEntity current, ZoneId periodZone) {
-        LocalDateTime value = current.getQuotaPeriodStart();
-        if (value == null) {
-            value = current.getCurrentPeriodStart();
-        } else if (current.getQuotaPeriodTimeZone() != null && !current.getQuotaPeriodTimeZone().isBlank()) {
-            periodZone = zoneOrNull(current.getQuotaPeriodTimeZone());
-        }
-        return periodZone == null || value == null ? null
-                : LocalDateTime.ofInstant(value.atZone(periodZone).toInstant(), ZoneOffset.UTC);
+        LocalDateTime value = current.getQuotaPeriodStart() == null
+                ? current.getCurrentPeriodStart() : current.getQuotaPeriodStart();
+        ZoneId zone = quotaZone(current, periodZone);
+        return zone == null || value == null ? null
+                : LocalDateTime.ofInstant(value.atZone(zone).toInstant(), ZoneOffset.UTC);
     }
 
     static Comparison compareSnapshot(

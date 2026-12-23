@@ -9,7 +9,16 @@ import java.util.*;
 
 /** Pure classification of complete remote snapshots. Missing reads remain UNKNOWN, never NO_SCHEDULE. */
 final class RecoveryContractClassifier {
-    record Result(String scheduleClass, String cancelMode, String contractHash, String contractJson) {}
+    record Result(String scheduleClass, String cancelMode, String contractHash, String contractJson) {
+        // Reconstruct the original renewal hash without changing the stored admission or live subscription.
+        boolean matchesBeforePeriodEndCancellation(String originalHash) {
+            if (!"NO_SCHEDULE".equals(scheduleClass) || !"PERIOD_END".equals(cancelMode)) return false;
+            JsonObject terms = JsonParser.parseString(contractJson).getAsJsonObject();
+            terms.addProperty("cancel_at_period_end", false);
+            terms.add("cancel_at", JsonNull.INSTANCE);
+            return result(scheduleClass, "RENEW", terms).contractHash().equals(originalHash);
+        }
+    }
     private RecoveryContractClassifier() {}
 
     static Result classify(Subscription sub, SubscriptionSchedule schedule, boolean complete, String priceId, Long quantity) {

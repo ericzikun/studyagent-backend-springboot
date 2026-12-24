@@ -355,6 +355,15 @@ public class WebhookController {
         );
     }
 
+    // Legacy packages carry package_type. Billing Checkout can reuse the same
+    // PaymentIntent after a decline and must keep its original order.
+    private static boolean isLegacyRecharge(PaymentIntent intent) {
+        Map<String, String> metadata = intent == null ? null : intent.getMetadata();
+        return metadata != null && !metadata.containsKey("purchase_type")
+                && !metadata.containsKey("upgrade_order_no")
+                && metadata.get("package_type") != null && !metadata.get("package_type").isBlank();
+    }
+
     /**
      * 处理 charge.failed 事件（Stripe 实际发送的支付失败事件）
      * Charge 有 failure_code、failure_message，但 metadata 为空，需通过 payment_intent 拉取 PaymentIntent 获取用户信息
@@ -378,6 +387,7 @@ public class WebhookController {
         } catch (StripeException e) {
             log.warn("拉取 PaymentIntent 失败: payment_intent_id={}, error={}", paymentIntentId, e.getMessage());
         }
+        if (!isLegacyRecharge(paymentIntent)) return;
 
         String clerkUserId = null;
         String packageType = null;
@@ -473,6 +483,7 @@ public class WebhookController {
     }
 
     private void handlePaymentIntentFailed(PaymentIntent paymentIntent, String stripeEventType) {
+        if (!isLegacyRecharge(paymentIntent)) return;
         String failureReason = "Payment failed";
         try {
             Object lastError = paymentIntent.getLastPaymentError();

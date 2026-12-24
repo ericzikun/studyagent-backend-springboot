@@ -274,11 +274,11 @@ public class StripeBillingWebhookService {
                     "subscription_schedule.canceled", "subscription_schedule.aborted",
                     "subscription_schedule.completed" ->
                     handleSubscriptionScheduleEvent(resolveRequired(event, SubscriptionSchedule.class));
-            case "invoice.paid", "invoice.payment_succeeded" ->
-                    handleInvoicePaid(
-                            resolveRequired(event, Invoice.class),
-                            resolveInvoiceSubscriptionId(event),
-                            event.getCreated(), invoiceUpgradeOrder(event));
+            case "invoice.paid", "invoice.payment_succeeded" -> {
+                JsonObject raw = invoiceEventData(event);
+                handleInvoicePaid(resolveRequired(event, Invoice.class), resolveInvoiceSubscriptionId(raw),
+                        event.getCreated(), raw);
+            }
             case "invoice_payment.paid" -> handleInvoicePaymentPaid(event);
             case "invoice.payment_failed", "invoice.payment_action_required" ->
                     handleInvoiceFailed(
@@ -312,15 +312,7 @@ public class StripeBillingWebhookService {
                 || charge.getAmountRefunded() <= 0) {
             throw new IllegalStateException("Invalid charge.refunded payload: " + charge.getId());
         }
-        List<RechargeOrderEntity> matches = rechargeOrderMapper.selectList(
-                new LambdaQueryWrapper<RechargeOrderEntity>()
-                        .eq(RechargeOrderEntity::getStripePaymentIntentId, charge.getPaymentIntent())
-                        .last("LIMIT 2"));
-        if (matches.size() != 1) {
-            throw new ReviewRequiredException(
-                    "Expected one billing order for refunded charge: " + charge.getId());
-        }
-        RechargeOrderEntity order = matches.get(0);
+        RechargeOrderEntity order = resolveRefundOrder(charge);
         if ("refunded".equals(order.getStatus()) && isOrderType(order, "subscription_upgrade_manual",
                 "subscription_initial", "subscription_renewal", "subscription_upgrade", IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL)) {
             // The event contains the cumulative total at creation, which can be stale.
@@ -359,6 +351,43 @@ public class StripeBillingWebhookService {
                 "charge.refunded",
                 charge.getId(),
                 "subscription_refund:" + charge.getId());
+    }
+
+    private RechargeOrderEntity resolveRefundOrder(Charge charge) {
+        List<RechargeOrderEntity> matches = rechargeOrderMapper.selectList(
+                new LambdaQueryWrapper<RechargeOrderEntity>()
+                        .eq(RechargeOrderEntity::getStripePaymentIntentId, charge.getPaymentIntent())
+                        .last("LIMIT 3"));
+        if (matches.size() == 1) return matches.get(0);
+        // The old recharge handler also inserted a failure for a declined upgrade.
+        // Only ignore that exact non-payment. Never pick the first of multiple sales.
+        if (matches.size() == 2) {
+            int failedIndex = isUnpaidLegacyFailure(matches.get(0)) ? 0 : 1;
+            RechargeOrderEntity failed = matches.get(failedIndex);
+            RechargeOrderEntity upgrade = matches.get(1 - failedIndex);
+            if (isOrderType(upgrade, "subscription_upgrade_manual")
+                    && ("completed".equals(upgrade.getStatus()) || "refunded".equals(upgrade.getStatus()))
+                    && upgrade.getPaidAt() != null && hasText(upgrade.getStripeSubscriptionId())
+                    && isUnpaidLegacyFailure(failed)
+                    && hasText(upgrade.getClerkUserId()) && upgrade.getClerkUserId().equals(failed.getClerkUserId())
+                    && matchesCharge(upgrade, charge) && matchesCharge(failed, charge)) {
+                return upgrade;
+            }
+        }
+        throw new ReviewRequiredException("Expected one billing order for refunded charge: " + charge.getId());
+    }
+
+    private boolean isUnpaidLegacyFailure(RechargeOrderEntity order) {
+        return isOrderType(order, "legacy_recharge") && "failed".equals(order.getStatus())
+                && order.getPaidAt() == null && !hasText(order.getStripeSessionId())
+                && !hasText(order.getStripeInvoiceId()) && !hasText(order.getStripeSubscriptionId())
+                && "unknown".equals(order.getPackageCode()) && Long.valueOf(0L).equals(order.getQuotaAmount());
+    }
+
+    private boolean matchesCharge(RechargeOrderEntity order, Charge charge) {
+        return charge.getPaymentIntent().equals(order.getStripePaymentIntentId())
+                && order.getPriceCents() != null && order.getPriceCents().longValue() == charge.getAmount()
+                && hasText(charge.getCurrency()) && charge.getCurrency().equalsIgnoreCase(order.getCurrency());
     }
 
     private boolean isAutoRefundedAddonOrder(RechargeOrderEntity order) {
@@ -1752,20 +1781,12 @@ public class StripeBillingWebhookService {
         return service.syncStudyPassSubscription(subscription.getId(), invoiceId);
     }
 
-    private String invoiceUpgradeOrder(Event event) {
-        // Newer API versions moved the creation-time snapshot under parent.
-        String raw = event.getDataObjectDeserializer().getRawJson();
-        if (!hasText(raw)) return null;
-        return readString(com.google.gson.JsonParser.parseString(raw).getAsJsonObject(),
-                "parent", "subscription_details", "metadata", UPGRADE_ORDER);
-    }
-
     private void handleInvoicePaid(Invoice invoice, String eventSubscriptionId, Long eventCreatedEpoch) {
-        handleInvoicePaid(invoice, eventSubscriptionId, eventCreatedEpoch, null);
+        handleInvoicePaid(invoice, eventSubscriptionId, eventCreatedEpoch, invoice.getRawJsonObject());
     }
 
     private void handleInvoicePaid(Invoice invoice, String eventSubscriptionId, Long eventCreatedEpoch,
-            String eventUpgradeOrder) {
+            JsonObject rawInvoice) {
         String subscriptionId = firstNonBlank(resolveInvoiceSubscriptionId(invoice), eventSubscriptionId);
         if (subscriptionId == null) {
             log.info("Paid invoice has no subscription, ignored: invoice={}", invoice.getId());
@@ -1815,11 +1836,13 @@ public class StripeBillingWebhookService {
                         .last("LIMIT 1"));
         Long periodStartEpoch = resolvePeriodEpoch(resolveInvoicePeriodStart(invoice), subscription.getCurrentPeriodStart());
         // Replays arrive after syncSubscription clears the pending plan. Keep the original grant mode.
-        boolean intervalRenewal = isSubscriptionUpdateBillingReason(invoice)
-                && (existingInvoiceOrder != null
-                    ? isOrderType(existingInvoiceOrder, "subscription_renewal")
-                    : isScheduledMonthlyToAnnual(existing, plan, subscriptionId, periodStartEpoch));
-        RechargeOrderEntity pendingUpgrade = intervalRenewal ? null : rechargeOrderMapper.selectOne(
+        boolean downgrade = existingInvoiceOrder == null && canDowngrade(existing, subscription, invoice)
+                && isLowerFormalTier(existing, plan);
+        boolean scheduledRenewal = existingInvoiceOrder != null
+                ? isOrderType(existingInvoiceOrder, "subscription_renewal")
+                : downgrade || (isSubscriptionUpdateBillingReason(invoice)
+                    && isScheduledMonthlyToAnnual(existing, plan, subscriptionId, periodStartEpoch));
+        RechargeOrderEntity pendingUpgrade = scheduledRenewal ? null : rechargeOrderMapper.selectOne(
                 new LambdaQueryWrapper<RechargeOrderEntity>()
                         .eq(RechargeOrderEntity::getClerkUserId, clerkUserId)
                         .eq(RechargeOrderEntity::getOrderType, "subscription_upgrade")
@@ -1827,7 +1850,7 @@ public class StripeBillingWebhookService {
                         .eq(RechargeOrderEntity::getStatus, "pending")
                         .orderByDesc(RechargeOrderEntity::getCreatedAt)
                         .last("LIMIT 1"));
-        RechargeOrderEntity pendingInitial = intervalRenewal ? null : rechargeOrderMapper.selectOne(
+        RechargeOrderEntity pendingInitial = scheduledRenewal ? null : rechargeOrderMapper.selectOne(
                 new LambdaQueryWrapper<RechargeOrderEntity>()
                         .eq(RechargeOrderEntity::getClerkUserId, clerkUserId)
                         .in(RechargeOrderEntity::getOrderType,
@@ -1849,14 +1872,14 @@ public class StripeBillingWebhookService {
                         : null,
                 pendingInitial,
                 subscriptionId);
-        boolean upgrade = !intervalRenewal && (isSubscriptionUpgradeInvoice(invoice, firstNonNull(selectedUpgradeOrder, existingInvoiceOrder))
+        boolean upgrade = !scheduledRenewal && (isSubscriptionUpgradeInvoice(invoice, firstNonNull(selectedUpgradeOrder, existingInvoiceOrder))
                 || isPendingPlanActivationUpgrade(
                 existing,
                 plan.getPlanCode(),
                 plan.getTier(),
                 invoice,
                 selectedUpgradeOrder));
-        boolean technicalUpdate = upgrade && isSubscriptionUpdateBillingReason(invoice)
+        boolean technicalUpdate = (upgrade || downgrade) && isSubscriptionUpdateBillingReason(invoice)
                 && Long.valueOf(0).equals(invoice.getAmountPaid())
                 && (invoice.getSubtotal() == null || invoice.getSubtotal() == 0)
                 && (invoice.getTotal() == null || invoice.getTotal() == 0);
@@ -1867,6 +1890,7 @@ public class StripeBillingWebhookService {
             return;
         }
         var details = invoice.getSubscriptionDetails();
+        String eventUpgradeOrder = readString(rawInvoice, "parent", "subscription_details", "metadata", UPGRADE_ORDER);
         String snapshotOrder = firstNonBlank(eventUpgradeOrder, details == null || details.getMetadata() == null
                 ? null : details.getMetadata().get(UPGRADE_ORDER));
         String liveOrder = subscription.getMetadata() == null ? null : subscription.getMetadata().get(UPGRADE_ORDER);
@@ -1891,6 +1915,10 @@ public class StripeBillingWebhookService {
             }
         }
 
+        // Old technical updates belong to Checkout even when the live tier has since dropped.
+        if (downgrade) {
+            requireScheduledDowngrade(existing, plan, subscription, invoice, rawInvoice);
+        }
         Long periodEndEpoch = resolvePeriodEpoch(resolveInvoicePeriodEnd(invoice), subscription.getCurrentPeriodEnd());
         Instant periodStart = instant(periodStartEpoch);
         Instant quotaPeriodEnd = "year".equals(plan.getBillingInterval())
@@ -1928,7 +1956,7 @@ public class StripeBillingWebhookService {
         } else if (selectedInitialOrder != null) {
             completeSubscriptionOrder(selectedInitialOrder, invoice, subscriptionId);
         } else {
-            String orderType = intervalRenewal ? "subscription_renewal"
+            String orderType = scheduledRenewal ? "subscription_renewal"
                     : upgrade ? "subscription_upgrade" : resolveInvoiceOrderType(invoice);
             markInvoicePaid(invoice, subscriptionId, clerkUserId, plan, orderType);
         }
@@ -1955,6 +1983,7 @@ public class StripeBillingWebhookService {
                 new LambdaQueryWrapper<UserSubscriptionEntity>()
                         .eq(UserSubscriptionEntity::getStripeSubscriptionId, subscriptionId)
                         .last("LIMIT 1"));
+        boolean pendingDowngrade = false;
         if (entity != null) {
             UserSubscriptionEntity locked =
                     userSubscriptionMapper.selectByUserForUpdate(entity.getClerkUserId());
@@ -1995,6 +2024,9 @@ public class StripeBillingWebhookService {
                         subscriptionId);
                 return;
             }
+            // A declined scheduled charge still needs its reservation when the same invoice is paid.
+            pendingDowngrade = hasText(entity.getPendingPlanCode()) && canDowngrade(entity, authoritative, invoice)
+                    && isLowerFormalTier(entity, requirePlanBySubscription(authoritative));
             LocalDateTime now = LocalDateTime.now();
             userSubscriptionMapper.update(null, new LambdaUpdateWrapper<UserSubscriptionEntity>()
                     .eq(UserSubscriptionEntity::getId, entity.getId())
@@ -2018,7 +2050,7 @@ public class StripeBillingWebhookService {
                 new LambdaQueryWrapper<RechargeOrderEntity>()
                         .eq(RechargeOrderEntity::getStripeInvoiceId, invoice.getId())
                         .last("LIMIT 1"));
-        if (order == null && entity != null) {
+        if (order == null && entity != null && !pendingDowngrade) {
             order = rechargeOrderMapper.selectOne(
                     new LambdaQueryWrapper<RechargeOrderEntity>()
                             .eq(RechargeOrderEntity::getClerkUserId, entity.getClerkUserId())
@@ -2041,7 +2073,7 @@ public class StripeBillingWebhookService {
         }
         captureInvoicePaymentFailed(entity, order, invoice, eventType);
         notifyInvoicePaymentFailed(stripeEventId, eventType, entity, order, invoice);
-        if ("invoice.payment_failed".equals(eventType) && entity != null) {
+        if ("invoice.payment_failed".equals(eventType) && entity != null && !pendingDowngrade) {
             clearPendingUpgradeState(entity, order, eventType);
         }
     }
@@ -2127,6 +2159,17 @@ public class StripeBillingWebhookService {
     private void syncSubscription(Event event, boolean deleted, boolean activatePendingPlan) {
         Subscription eventSubscription = resolveRequired(event, Subscription.class);
         if (syncStudyPassIfNeeded(eventSubscription, null)) return;
+        // Cancel/resume holds this row across release and the final Stripe update.
+        // Reading Stripe before waiting for it can persist the intermediate renewal flag.
+        // Probe without a gap lock for new subscriptions that are not yet bound.
+        UserSubscriptionEntity locked = null;
+        if ("customer.subscription.updated".equals(event.getType())) {
+            UserSubscriptionEntity bound = userSubscriptionMapper.selectByStripeSubscriptionId(eventSubscription.getId());
+            if (bound != null) {
+                locked = userSubscriptionMapper.selectByUserForUpdate(bound.getClerkUserId());
+                if (locked == null || !eventSubscription.getId().equals(locked.getStripeSubscriptionId())) return;
+            }
+        }
         Subscription subscription = eventSubscription;
         boolean authoritativeDeleted = deleted;
         try {
@@ -2144,8 +2187,10 @@ public class StripeBillingWebhookService {
                     eventSubscription.getId(), e);
         }
         String clerkUserId = resolveUserId(subscription);
-        UserSubscriptionEntity existing =
-                userSubscriptionMapper.selectByUserForUpdate(clerkUserId);
+        if (locked != null && !clerkUserId.equals(locked.getClerkUserId())) {
+            throw new ReviewRequiredException("Subscription owner mismatch: " + subscription.getId());
+        }
+        UserSubscriptionEntity existing = locked != null ? locked : userSubscriptionMapper.selectByUserForUpdate(clerkUserId);
         if (isStaleSubscriptionEvent(existing, event.getCreated(), event.getId())) {
             log.info("Ignore stale Stripe subscription event: event={}, subscription={}, user={}",
                     event.getId(), subscription.getId(), clerkUserId);
@@ -2796,6 +2841,69 @@ public class StripeBillingWebhookService {
         props.put("currency", currency);
         props.put("customer_email", customerEmail);
         return props;
+    }
+
+    private boolean canDowngrade(UserSubscriptionEntity current, Subscription subscription, Invoice invoice) {
+        return current != null && hasText(current.getPlanCode()) && hasText(current.getTier())
+                && tierRank(current.getTier()) > tierRank("basic")
+                && (isSubscriptionUpdateBillingReason(invoice) || "subscription_cycle".equals(invoice.getBillingReason()))
+                && subscription.getId().equals(current.getStripeSubscriptionId())
+                && !IntroTrialPlans.isIntroTrialPlanCode(current.getPlanCode());
+    }
+
+    private boolean isLowerFormalTier(UserSubscriptionEntity current, SubscriptionPlanEntity target) {
+        return !IntroTrialPlans.isIntroTrialPlan(target.getPlanCode(), target.getOfferKind())
+                && hasText(target.getTier()) && tierRank(target.getTier()) > 0
+                && tierRank(target.getTier()) < tierRank(current.getTier());
+    }
+
+    private void requireScheduledDowngrade(UserSubscriptionEntity current, SubscriptionPlanEntity target,
+                                            Subscription subscription, Invoice invoice, JsonObject rawInvoice) {
+        // A lower live tier alone does not prove this invoice owns the new period. Never
+        // fall through to an additive upgrade when the reservation and bill disagree.
+        if (!target.getPlanCode().equals(current.getPendingPlanCode())
+                || current.getPendingEffectiveAt() == null
+                || (hasText(current.getStripeScheduleId()) && !current.getStripeScheduleId().equals(subscription.getSchedule()))
+                || (hasText(current.getStripeCustomerId()) && !current.getStripeCustomerId().equals(subscription.getCustomer()))
+                || invoice.getLines() == null || invoice.getLines().getData() == null
+                || invoice.getLines().getData().size() != 1 || Boolean.TRUE.equals(invoice.getLines().getHasMore())
+                || subscription.getItems().getData().size() != 1
+                || !matchesDowngradeLine(invoice, rawInvoice, subscription, current.getPendingEffectiveAt())) {
+            throw new ReviewRequiredException("Cannot verify scheduled downgrade invoice " + invoice.getId());
+        }
+    }
+
+    private boolean matchesDowngradeLine(Invoice invoice, JsonObject raw, Subscription subscription, LocalDateTime effectiveAt) {
+        InvoiceLineItem line = invoice.getLines().getData().get(0);
+        SubscriptionItem item = subscription.getItems().getData().get(0);
+        // A fully discounted renewal can still have a positive subtotal.
+        boolean billed = (invoice.getSubtotal() != null && invoice.getSubtotal() > 0)
+                || (invoice.getAmountPaid() != null && invoice.getAmountPaid() > 0);
+        if (line.getPeriod() == null || !Objects.equals(line.getPeriod().getStart(), effectiveAt.toEpochSecond(ZoneOffset.UTC))
+                || !Objects.equals(line.getPeriod().getStart(), resolveSubscriptionPeriodStart(subscription))
+                || line.getPeriod().getEnd() == null || !line.getPeriod().getEnd().equals(resolveSubscriptionPeriodEnd(subscription))
+                || !Objects.equals(1L, line.getQuantity()) || !Objects.equals(1L, item.getQuantity())
+                || !billed || !Objects.equals(invoice.getCurrency(), subscription.getCurrency())
+                || (hasText(invoice.getCustomer()) && !invoice.getCustomer().equals(subscription.getCustomer()))) {
+            return false;
+        }
+
+        String priceId = line.getPrice() == null ? null : line.getPrice().getId();
+        String lineSubscription = line.getSubscription();
+        String lineItem = line.getSubscriptionItem();
+        if (priceId == null) {
+            // Clover moved the Price and subscription item out of the legacy SDK fields.
+            if (raw == null || !raw.has("lines")) return false;
+            JsonObject rawLine = raw.getAsJsonObject("lines").getAsJsonArray("data").get(0).getAsJsonObject();
+            priceId = readString(rawLine, "pricing", "price_details", "price");
+            lineSubscription = readString(rawLine, "parent", "subscription_item_details", "subscription");
+            lineItem = readString(rawLine, "parent", "subscription_item_details", "subscription_item");
+            if (!"false".equals(readString(rawLine, "parent", "subscription_item_details", "proration"))) return false;
+        } else if (!"subscription".equals(line.getType()) || !Boolean.FALSE.equals(line.getProration())) {
+            return false;
+        }
+        return hasText(priceId) && priceId.equals(item.getPrice().getId())
+                && subscription.getId().equals(lineSubscription) && hasText(lineItem) && lineItem.equals(item.getId());
     }
 
     private boolean isScheduledMonthlyToAnnual(UserSubscriptionEntity current, SubscriptionPlanEntity target,
@@ -3888,12 +3996,15 @@ public class StripeBillingWebhookService {
     }
 
     String resolveInvoiceSubscriptionId(Event event) {
+        return resolveInvoiceSubscriptionId(invoiceEventData(event));
+    }
+
+    private JsonObject invoiceEventData(Event event) {
         String raw = event.getDataObjectDeserializer().getRawJson();
         if (raw == null || raw.isBlank()) {
             return null;
         }
-        JsonObject invoice = com.stripe.net.ApiResource.GSON.fromJson(raw, JsonObject.class);
-        return resolveInvoiceSubscriptionId(invoice);
+        return com.stripe.net.ApiResource.GSON.fromJson(raw, JsonObject.class);
     }
 
     String resolveInvoiceIdFromInvoicePayment(Event event) {

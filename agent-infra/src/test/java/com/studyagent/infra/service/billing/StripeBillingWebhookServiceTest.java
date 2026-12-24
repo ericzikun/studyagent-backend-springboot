@@ -40,6 +40,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionStatus;
 
 import java.time.Instant;
@@ -5106,9 +5107,33 @@ class StripeBillingWebhookServiceTest {
         }
     }
 
-    @Test
-    void invoicePaidWaitingForUserLockMustNotUndoCancellation() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"invoice.finalized", "customer.subscription.trial_will_end"})
+    void unrelatedCallbacksKeepDefaultIsolation(String type) {
+        var event = recoveryRouteEvent(type);
+        prepareRoutedInbox(event);
+        when(transactionManager.getTransaction(any())).thenReturn(transactionStatus);
+        assertTrue(service().process(event));
+        var tx = ArgumentCaptor.forClass(TransactionDefinition.class);
+        verify(transactionManager).getTransaction(tx.capture());
+        assertEquals(TransactionDefinition.ISOLATION_DEFAULT,
+                tx.getValue().getIsolationLevel());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"invoice.paid", "invoice.payment_succeeded", "invoice_payment.paid"})
+    void invoicePaidWaitingForUserLockMustNotUndoCancellation(String type) throws Exception {
         var f = downgradeFixture("month", "year", "subscription_update", 10999, true);
+        var event = f.event();
+        if ("invoice_payment.paid".equals(type)) {
+            event = reversalEvent("evt_payment", type, "invoice_payment", "\"invoice\":\"in_due\"");
+            f.invoice().setSubscription("sub_due");
+            f.invoice().setPaymentIntent("pi_due");
+        } else {
+            event.setType(type);
+        }
+        var states = prepareRoutedInbox(event);
+        when(transactionManager.getTransaction(any())).thenReturn(transactionStatus);
         var current = f.current();
         current.setPlanCode("basic_yearly");
         current.setTier("basic");
@@ -5135,11 +5160,45 @@ class StripeBillingWebhookServiceTest {
         row.setStripeInvoiceId("in_due");
         row.setStatus("completed");
         row.setId(875L);
-        when(rechargeOrderMapper.selectOne(any())).thenReturn(row);
+        row.setStripePaymentIntentId("pi_due");
+        when(rechargeOrderMapper.selectOne(any())).thenAnswer(call -> {
+            LambdaQueryWrapper<?> query = call.getArgument(0);
+            query.getSqlSegment();
+            return query.getParamNameValuePairs().containsValue("in_due") ? row : null;
+        });
         when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
-        invokeHandle(f.handler(), f.event());
+        try (var stripe = org.mockito.Mockito.mockStatic(Invoice.class)) {
+            stripe.when(() -> Invoice.retrieve("in_due")).thenReturn(f.invoice());
+            assertTrue(f.handler().process(event));
+        }
+
+        // Both the order and the idempotency ledger must be visible after the lock wait.
+        var tx = ArgumentCaptor.forClass(TransactionDefinition.class);
+        verify(transactionManager).getTransaction(tx.capture());
+        assertEquals(TransactionDefinition.ISOLATION_READ_COMMITTED, tx.getValue().getIsolationLevel());
+        verify(transactionManager).commit(transactionStatus);
+        assertTrue(states.contains("succeeded"));
         assertTrue(locked.get());
         assertEquals(Boolean.TRUE, current.getCancelAtPeriodEnd());
+        verify(billingQuotaGateway).resetFromPaidInvoice(any(), any(), any(), any(), any(),
+                eq("in_due"), eq("subscription_renewal"));
+        verify(billingQuotaGateway, never()).addFullPlanForUpgrade(any(), any(), any(), any(), any(), any());
+        verify(rechargeOrderMapper, never()).insert(any(RechargeOrderEntity.class));
+    }
+
+    @Test
+    void paidInvoiceQuotaConflictStillRollsBackAndRetries() throws Exception {
+        var f = downgradeFixture("month", "year", "subscription_update", 10999, true);
+        var states = prepareRoutedInbox(f.event());
+        when(transactionManager.getTransaction(any())).thenReturn(transactionStatus);
+        when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
+        org.mockito.Mockito.doThrow(new IllegalStateException("Quota update conflict"))
+                .when(billingQuotaGateway).resetFromPaidInvoice(any(), any(), any(), any(), any(), any(), any());
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> f.handler().process(f.event()));
+        verify(transactionManager).rollback(transactionStatus);
+        verify(rechargeOrderMapper, never()).insert(any(RechargeOrderEntity.class));
+        assertTrue(states.contains("failed"));
+        assertFalse(states.contains("succeeded"));
     }
 
     @Test

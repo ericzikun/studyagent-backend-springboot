@@ -55,6 +55,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
@@ -137,13 +138,12 @@ public class StripeBillingWebhookService {
         }
     }
 
+    private static final Set<String> PAID_INVOICE_EVENTS = Set.of(
+            "invoice.paid", "invoice.payment_succeeded", "invoice_payment.paid");
     private static final Set<String> SUBSCRIPTION_EVENTS = Set.of(
             "customer.subscription.created",
             "customer.subscription.updated",
             "customer.subscription.deleted",
-            "invoice.paid",
-            "invoice.payment_succeeded",
-            "invoice_payment.paid",
             "invoice.payment_failed",
             "invoice.payment_action_required"
     );
@@ -209,7 +209,7 @@ public class StripeBillingWebhookService {
 
     public boolean supports(Event event) {
         if (Set.of("invoice.finalized","invoice.voided","invoice.marked_uncollectible","customer.updated","customer.subscription.trial_will_end").contains(event.getType())) return true;
-        if (SUBSCRIPTION_EVENTS.contains(event.getType())) {
+        if (PAID_INVOICE_EVENTS.contains(event.getType()) || SUBSCRIPTION_EVENTS.contains(event.getType())) {
             return true;
         }
         if (SUBSCRIPTION_SCHEDULE_EVENTS.contains(event.getType())) {
@@ -241,9 +241,15 @@ public class StripeBillingWebhookService {
         if (!claim(event.getId())) {
             return false;
         }
-        TransactionTemplate transaction = new TransactionTemplate(transactionManager);
         try {
             if (paymentRecoveryService == null || !paymentRecoveryService.tryProcessEvent(event)) {
+                TransactionTemplate transaction = new TransactionTemplate(transactionManager);
+                if (PAID_INVOICE_EVENTS.contains(event.getType())) {
+                    // Under InnoDB REPEATABLE READ the binding probe can freeze a snapshot
+                    // before the user lock. A competing payment may commit the renewal
+                    // order, quota and ledger while we wait. Read all three after it commits.
+                    transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+                }
                 transaction.executeWithoutResult(status -> handle(event));
             }
             markSucceeded(event.getId());
@@ -2312,6 +2318,23 @@ public class StripeBillingWebhookService {
                     clerkUserId, existing.getStripeSubscriptionId(), subscription.getId());
             return;
         }
+        syncLockedSubscription(existing, clerkUserId, subscription, deleted, activatePendingPlan,
+                periodStartOverride, periodEndOverride);
+    }
+
+    // The cancellation endpoint holds the same row lock as subscription.deleted.
+    // Use identical entitlement mutations and idempotency keys in either arrival order.
+    void applyConfirmedCancellation(UserSubscriptionEntity current, Subscription subscription) {
+        if (!"canceled".equals(subscription.getStatus())
+                || !subscription.getId().equals(current.getStripeSubscriptionId())) {
+            throw new IllegalStateException("Immediate subscription cancellation was not confirmed");
+        }
+        syncLockedSubscription(current, current.getClerkUserId(), subscription, true, false, null, null);
+    }
+
+    private void syncLockedSubscription(UserSubscriptionEntity existing, String clerkUserId,
+            Subscription subscription, boolean deleted, boolean activatePendingPlan,
+            Long periodStartOverride, Long periodEndOverride) {
         String previousPlanCode = existing == null ? null : existing.getPlanCode();
         // applySubscription normalizes deleted rows (period and plan fields become null),
         // so capture the simulation quota window before the mutation for the clear ledger.

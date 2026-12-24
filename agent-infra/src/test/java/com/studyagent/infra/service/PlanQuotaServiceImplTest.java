@@ -355,6 +355,42 @@ class PlanQuotaServiceImplTest {
     }
 
     @Test
+    void clearPlanQuotaIncludesBothInfographicWindowsAndPreservesOtherBalances() {
+        com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper.initTableInfo(UserAiQuotaEntity.class);
+        var note = quota(21L, "note_infographic", 2L, 235L, 7L);
+        var exam = quota(22L, "exam_prep_infographic", 2L, 235L, 7L);
+        var rows = List.of(note, exam);
+        rows.forEach(row -> {
+            row.setPlanPeriodStart(LocalDateTime.of(2026, 12, 23, 0, 0));
+            row.setPlanPeriodEnd(row.getPlanPeriodStart().plusMonths(1));
+        });
+        when(userAiQuotaMapper.selectList(any(Wrapper.class))).thenAnswer(call -> {
+            com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<?> query = call.getArgument(0);
+            query.getSqlSegment();
+            var values = query.getParamNameValuePairs().values();
+            return rows.stream().filter(row -> values.contains(row.getFeatureCode())).toList();
+        });
+        when(userAiQuotaMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
+        var service = new PlanQuotaServiceImpl(subscriptionPlanMapper, aiFeatureDefsMapper,
+                userAiQuotaMapper, quotaLedgerMapper, userSubscriptionMapper);
+        service.clearPlanQuotaAt("user_1", "sub_1", "pro_yearly", "refund:ch_1:plan",
+                java.time.Instant.parse("2026-12-24T00:00:00Z"));
+        for (var row : rows) {
+            assertEquals(0L, row.getPlanBalance());
+            assertNull(row.getPlanPeriodStart());
+            assertNull(row.getPlanPeriodEnd());
+            assertEquals(2L, row.getFreeBalance());
+            assertEquals(7L, row.getPaidBalance());
+        }
+        var ledger = ArgumentCaptor.forClass(QuotaLedgerEntity.class);
+        verify(quotaLedgerMapper, times(2)).insert(ledger.capture());
+        assertEquals(List.of("note_infographic", "exam_prep_infographic"),
+                ledger.getAllValues().stream().map(QuotaLedgerEntity::getFeatureCode).toList());
+        assertTrue(ledger.getAllValues().stream().allMatch(entry -> entry.getAmount() == -235L
+                && "plan_clear".equals(entry.getLedgerType())));
+    }
+
+    @Test
     void clearPlanQuota_isIdempotent_andClearsPlanWindow() {
         UserAiQuotaEntity assignment = quota(11L, "task_create", 1L, 2L, 0L);
         assignment.setPlanPeriodStart(LocalDateTime.parse("2026-06-15T00:00:00"));

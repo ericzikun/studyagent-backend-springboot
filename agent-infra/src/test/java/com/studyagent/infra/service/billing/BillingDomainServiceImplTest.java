@@ -6083,7 +6083,7 @@ class BillingDomainServiceImplTest {
             current.setPendingPlanCode("basic_monthly");
             current.setPendingEffectiveAt(switched ? current.getCurrentPeriodStart() : current.getCurrentPeriodEnd());
             remote.setSchedule("sched_due");
-            remote.setLatestInvoice("in_draft");
+            remote.setLatestInvoice("in_settled_before_cancel");
             if (switched) remote.getItems().getData().get(0).getPrice().setId("price_basic_monthly");
             service.existingScheduleToRetrieve = schedule("sched_due");
             service.existingScheduleToRetrieve.setSubscription(remote.getId());
@@ -6126,5 +6126,357 @@ class BillingDomainServiceImplTest {
         assertThrows(BillingDomainException.class, () -> service.cancelAtPeriodEnd("user_badge"));
         assertNull(service.releasedScheduleId);
         assertEquals("sched_resume", remote.getSchedule());
+    }
+
+    private class RenewalFixture {
+        final UserSubscriptionEntity current = downgradeCurrentSubscription("user_1", "sub_due", "pro_monthly", "pro");
+        final Invoice invoice = new Invoice();
+        final Subscription remote;
+        final List<String> actions = new java.util.ArrayList<>();
+        boolean failAfterPause;
+        boolean failPauseReadback;
+        boolean paymentWins;
+        boolean crossBoundary;
+        boolean loseCancellationResponse;
+        final TestBillingDomainService service = new TestBillingDomainService() {
+            @Override
+            protected long resolveBusinessNowEpoch(Subscription sub) {
+                return sub.getCurrentPeriodStart() + 1;
+            }
+
+            @Override
+            Subscription updateStripeSubscription(Subscription sub, SubscriptionUpdateParams params) {
+                if (crossBoundary) sub.setLatestInvoice("in_due");
+                return super.updateStripeSubscription(sub, params);
+            }
+
+            @Override
+            Invoice retrieveStripeInvoice(String id) throws com.stripe.exception.StripeException {
+                if (failPauseReadback && actions.contains("pause"))
+                    throw new com.stripe.exception.ApiConnectionException("readback unavailable");
+                return super.retrieveStripeInvoice(id);
+            }
+
+            @Override
+            void pauseUnattemptedRenewal(Invoice target) throws com.stripe.exception.StripeException {
+                actions.add("pause");
+                invoice.setAutoAdvance(false);
+                invoice.setMetadata(Map.of("cancel_before_collection", remote.getId()));
+                if (paymentWins) {
+                    invoice.setStatus("paid");
+                    invoice.setAmountPaid(10999L);
+                }
+                if (failAfterPause) throw new com.stripe.exception.ApiConnectionException("pause response lost");
+            }
+
+            @Override
+            Invoice voidStripeInvoice(String id) {
+                assertEquals(invoice.getId(), id);
+                actions.add("void");
+                invoice.setStatus("void");
+                return invoice;
+            }
+
+            @Override
+            void syncEndedRenewal(UserSubscriptionEntity entity, Subscription canceled) {
+                var gateway = org.mockito.Mockito.mock(com.studyagent.service.domain.billing.BillingQuotaGateway.class);
+                org.springframework.beans.factory.ObjectProvider<com.studyagent.service.domain.billing.BillingQuotaGateway>
+                        provider = org.mockito.Mockito.mock(org.springframework.beans.factory.ObjectProvider.class);
+                when(provider.getIfAvailable()).thenReturn(gateway);
+                new StripeBillingWebhookService(null, userSubscriptionMapper, subscriptionPlanMapper, null,
+                        rechargeOrderMapper, null, provider, null, null, null, regionalPricing, zonePricing)
+                        .applyConfirmedCancellation(entity, canceled);
+                verify(gateway).clearPlanQuota(eq("user_1"), eq("sub_due"), eq("pro_monthly"),
+                        eq("subscription:sub_due:deleted"), any(), any(), any());
+                verify(gateway).pauseAddons("user_1", "sub_due", "subscription:sub_due:pause-addons");
+            }
+
+            @Override
+            void endUnpaidSubscription(Subscription sub, SubscriptionSchedule schedule)
+                    throws com.stripe.exception.StripeException {
+                assertFalse(invoice.getAutoAdvance());
+                assertEquals(sub.getSchedule(), schedule == null ? null : schedule.getId());
+                actions.add(schedule == null ? "cancel-subscription" : "cancel-schedule");
+                remote.setStatus("canceled");
+                remote.setSchedule(null);
+                if (loseCancellationResponse) throw new com.stripe.exception.ApiConnectionException("cancel response lost");
+            }
+        };
+
+        RenewalFixture(boolean scheduled) throws Exception {
+            service.renewalTasks = org.mockito.Mockito.mock(RenewalCancellationTasks.class);
+            setStripeSecretKey(service, "sk_test_123");
+            current.setStripeCustomerId("cus_due");
+            current.setCurrentPeriodTimeZone("UTC");
+            when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+            String price = scheduled ? "price_basic_yearly" : "price_pro_monthly";
+            long start = current.getCurrentPeriodEnd().toEpochSecond(java.time.ZoneOffset.UTC);
+            long end = current.getCurrentPeriodEnd().plusMonths(scheduled ? 12 : 1).toEpochSecond(java.time.ZoneOffset.UTC);
+            remote = subscription("sub_due", scheduled ? "sched_due" : null, price, start, end);
+            remote.setStatus("active");
+            remote.setCustomer("cus_due");
+            remote.setLatestInvoice("in_due");
+            service.subscriptionToRetrieve = remote;
+            if (scheduled) {
+                current.setPendingPlanCode("basic_yearly");
+                current.setPendingEffectiveAt(current.getCurrentPeriodEnd());
+                current.setStripeScheduleId("sched_due");
+                service.existingScheduleToRetrieve = schedule("sched_due");
+                service.existingScheduleToRetrieve.setSubscription(remote.getId());
+            }
+            invoice.setId("in_due");
+            invoice.setSubscription(remote.getId());
+            invoice.setCustomer("cus_due");
+            invoice.setCollectionMethod("charge_automatically");
+            invoice.setBillingReason(scheduled ? "subscription_update" : "subscription_cycle");
+            invoice.setStatus("draft");
+            invoice.setAmountDue(10999L);
+            invoice.setAmountRemaining(10999L);
+            invoice.setStartingBalance(0L);
+            invoice.setAmountPaid(0L);
+            invoice.setAttempted(false);
+            invoice.setAttemptCount(0L);
+            invoice.setPaid(false);
+            invoice.setAutoAdvance(true);
+            addInvoiceLine(invoice, price, start, end, "sgd");
+            invoice.getLines().setHasMore(false);
+            var line = invoice.getLines().getData().get(0);
+            line.setSubscriptionItem("si_123");
+            line.setType("subscription");
+            line.setSubscription(remote.getId());
+            line.setProration(false);
+            line.setQuantity(1L);
+            service.invoicesById.put(invoice.getId(), invoice);
+        }
+    }
+
+    @Test
+    void cancelBeforeFirstCollectionStopsScheduledYearAndClearsUnpaidAccess() throws Exception {
+        var f = new RenewalFixture(true);
+        var result = f.service.cancelAtPeriodEnd("user_1");
+        assertEquals(List.of("pause", "cancel-schedule"), f.actions);
+        assertEquals("draft", f.invoice.getStatus());
+        assertNull(f.service.releasedScheduleId);
+        assertNull(f.current.getPendingPlanCode());
+        assertNull(f.current.getStripeSubscriptionId());
+        assertEquals("free", result.getStatus());
+        assertFalse(result.getCanConsumePaidEntitlements());
+    }
+
+    @Test
+    void cancelUnattemptedOpenRenewalVoidsBeforeEndingSubscription() throws Exception {
+        var f = new RenewalFixture(false);
+        f.invoice.setStatus("open");
+        var intent = new com.stripe.model.PaymentIntent();
+        intent.setId("pi_fresh");
+        intent.setStatus("requires_confirmation");
+        intent.setAmountReceived(0L);
+        f.invoice.setPaymentIntent(intent.getId());
+        f.service.paymentIntentsById.put(intent.getId(), intent);
+        f.service.cancelAtPeriodEnd("user_1");
+        assertEquals(List.of("pause", "void", "cancel-subscription"), f.actions);
+    }
+
+    @Test
+    void retryAfterLostPauseResponseClosesOnlyTheMarkedRenewal() throws Exception {
+        var f = new RenewalFixture(true);
+        f.failAfterPause = true;
+        f.failPauseReadback = true;
+        assertThrows(BillingDomainException.class, () -> f.service.cancelAtPeriodEnd("user_1"));
+        assertFalse(f.invoice.getAutoAdvance());
+        assertNull(f.service.releasedScheduleId);
+        f.failAfterPause = false;
+        f.failPauseReadback = false;
+        f.service.cancelAtPeriodEnd("user_1");
+        assertEquals(List.of("pause", "cancel-schedule"), f.actions);
+    }
+
+    @Test
+    void paidOrAttemptedRenewalsKeepPeriodEndCancellationAndDowngradeEvidence() throws Exception {
+        for (String scenario : List.of("paid", "processing", "failed", "payment-race", "zero")) {
+            var f = new RenewalFixture(true);
+            f.invoice.setStatus("open");
+            switch (scenario) {
+                case "paid" -> {
+                    f.invoice.setStatus("paid");
+                    f.invoice.setAmountPaid(10999L);
+                }
+                case "processing" -> {
+                    var intent = new com.stripe.model.PaymentIntent();
+                    intent.setId("pi_processing");
+                    intent.setStatus("processing");
+                    f.invoice.setPaymentIntent(intent.getId());
+                    f.service.paymentIntentsById.put(intent.getId(), intent);
+                }
+                case "failed" -> {
+                    f.invoice.setAttempted(true);
+                    f.invoice.setAttemptCount(1L);
+                }
+                case "payment-race" -> f.paymentWins = true;
+                case "zero" -> f.invoice.setAmountDue(0L);
+            }
+            f.service.cancelAtPeriodEnd("user_1");
+            assertEquals(f.paymentWins ? List.of("pause") : List.of(), f.actions, scenario);
+            assertTrue(f.current.getCancelAtPeriodEnd(), scenario);
+            assertEquals("basic_yearly", f.current.getPendingPlanCode(), scenario);
+            assertEquals("sub_due", f.current.getStripeSubscriptionId(), scenario);
+        }
+    }
+
+    @Test
+    void rejectUnverifiedRenewalWithoutEndingPaidAccessOrReleasingSchedule() throws Exception {
+        for (String scenario : List.of("paid-through", "customer", "invoice", "price", "period", "mixed", "balance", "proration", "reservation")) {
+            var f = new RenewalFixture(true);
+            var line = f.invoice.getLines().getData().get(0);
+            switch (scenario) {
+                case "paid-through" -> f.current.setCurrentPeriodEnd(f.current.getCurrentPeriodEnd().plusDays(7));
+                case "customer" -> f.invoice.setCustomer("cus_elsewhere");
+                case "invoice" -> f.invoice.setSubscription("sub_other");
+                case "price" -> line.getPrice().setId("price_other");
+                case "period" -> line.getPeriod().setStart(f.remote.getCurrentPeriodStart() - 86400);
+                case "mixed" -> f.invoice.getLines().setHasMore(true);
+                case "balance" -> f.invoice.setStartingBalance(100L);
+                case "proration" -> line.setProration(true);
+                case "reservation" -> f.current.setPendingEffectiveAt(null);
+            }
+            assertThrows(BillingDomainException.class, () -> f.service.cancelAtPeriodEnd("user_1"), scenario);
+            assertTrue(f.actions.isEmpty(), scenario);
+            assertNull(f.service.releasedScheduleId, scenario);
+        }
+    }
+
+    @Test
+    void alreadyMirroredMonthlyRenewalAndRenewalDuringCancelAreStopped() throws Exception {
+        for (boolean during : List.of(true, false)) {
+            var f = new RenewalFixture(false);
+            if (during) {
+                f.crossBoundary = true;
+                f.remote.setLatestInvoice("in_old");
+            } else {
+                f.current.setCurrentPeriodStart(f.current.getCurrentPeriodEnd());
+                f.current.setCurrentPeriodEnd(f.current.getCurrentPeriodStart().plusMonths(1));
+            }
+            f.service.cancelAtPeriodEnd("user_1");
+            assertEquals(List.of("pause", "cancel-subscription"), f.actions);
+            assertNull(f.current.getCurrentPeriodEnd());
+        }
+    }
+
+    @Test
+    void interruptedCancellationCannotResumeWhileInvoiceIsPaused() throws Exception {
+        var f = new RenewalFixture(false);
+        f.failAfterPause = true;
+        f.failPauseReadback = true;
+        assertThrows(BillingDomainException.class, () -> f.service.cancelAtPeriodEnd("user_1"));
+        f.failPauseReadback = false;
+        assertThrows(BillingDomainException.class, () -> f.service.resumeSubscription("user_1"));
+        assertNull(f.service.lastSubscriptionUpdateParams);
+    }
+
+    @Test
+    void lostCancelResponseThenScheduleCallbackCanStillReconcileWithoutSecondCancellation() throws Exception {
+        var f = new RenewalFixture(true);
+        f.loseCancellationResponse = true;
+        assertThrows(BillingDomainException.class, () -> f.service.cancelAtPeriodEnd("user_1"));
+        f.current.setPendingPlanCode(null);
+        f.current.setPendingEffectiveAt(null);
+        f.current.setStripeScheduleId(null);
+        assertEquals("free", f.service.cancelAtPeriodEnd("user_1").getStatus());
+        assertEquals(List.of("pause", "cancel-schedule"), f.actions);
+    }
+
+    @Test
+    void cancelDuringFirstRenewalAfterPaidRecoveryDoesNotJustToggleNextYear() throws Exception {
+        var f = new RenewalFixture(true);
+        var coordinator = org.mockito.Mockito.mock(SubscriptionPaymentRecoveryService.class);
+        f.current.setPaymentRecoveryId(91L);
+        org.springframework.test.util.ReflectionTestUtils.setField(f.service, "paymentRecoveryService", coordinator);
+        var resolver = org.mockito.Mockito.mock(com.studyagent.service.domain.billing.PaymentRecoveryAccessService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(f.service, "paymentRecoveryAccessService", resolver);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(f.current);
+        f.current.setCurrentPeriodEnd(f.current.getCurrentPeriodEnd().plusHours(8));
+        f.current.setCurrentPeriodTimeZone("Asia/Shanghai");
+        var next = new SubscriptionRecoveryStripeGateway.Snapshot(f.invoice, f.remote, f.service.existingScheduleToRetrieve,
+                f.invoice.getLines().getData(), null, null, Instant.ofEpochSecond(f.remote.getCurrentPeriodStart()));
+        when(coordinator.followingRenewal("user_1", 91L)).thenReturn(next);
+        org.mockito.Mockito.doAnswer(invocation -> {
+            f.current.setPaymentRecoveryId(null);
+            return null;
+        }).when(coordinator).releasePaidCycle(f.current, next);
+        var manager = org.mockito.Mockito.mock(org.springframework.transaction.PlatformTransactionManager.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(f.service, "transactionManager", manager);
+        assertEquals("free", f.service.cancelAtPeriodEnd("user_1").getStatus());
+        assertEquals(List.of("pause", "cancel-schedule"), f.actions);
+        verify(coordinator).releasePaidCycle(f.current, next);
+        verify(coordinator, never()).setCancellationPreference("user_1", 91L, true);
+    }
+
+    @Test void lostPauseResponseWithoutAnotherClickLeavesUnpaidMembershipActive() throws Exception {
+        var f = new RenewalFixture(true);
+        // The paid period ended at the switch. Stripe applied auto_advance=false,
+        // then the client lost the response. The customer does not click again.
+        f.failAfterPause = true;
+        assertEquals(f.current.getCurrentPeriodEnd().toEpochSecond(java.time.ZoneOffset.UTC),
+                f.remote.getCurrentPeriodStart());
+        assertTrue(f.service.resolveBusinessNowEpoch(f.remote) > f.remote.getCurrentPeriodStart());
+        try {
+            f.service.cancelAtPeriodEnd("user_1");
+        } catch (BillingDomainException lostResponse) {
+            // The exception alone cannot undo the remote write.
+        }
+        assertFalse(f.invoice.getAutoAdvance());
+        assertEquals(0L, f.invoice.getAmountPaid());
+        assertFalse("active".equals(f.remote.getStatus()) && f.service.isPaidMember("user_1"),
+                "First collection is paused, but the remote subscription and local paid access are both active.");
+    }
+
+    @Test
+    void backgroundReconcilesPausedDraftAfterDoubleTimeoutWithoutAnotherClick() throws Exception {
+        var f = new RenewalFixture(true);
+        f.failAfterPause = true;
+        f.failPauseReadback = true;
+        assertThrows(BillingDomainException.class, () -> f.service.cancelAtPeriodEnd("user_1"));
+        verify(f.service.renewalTasks).remember("user_1", "sub_due", "in_due");
+        verify(f.service.renewalTasks, never()).finished(any(), any(), any());
+        f.failPauseReadback = false;
+        var manager = org.mockito.Mockito.mock(org.springframework.transaction.PlatformTransactionManager.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(f.service, "transactionManager", manager);
+        when(userSubscriptionMapper.selectByUser("user_1")).thenReturn(f.current);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(f.current);
+        var task = new RenewalCancellationTasks.Task("user_1", "sub_due", "in_due", 0);
+        f.service.reconcileRenewalCancellation(task);
+        f.service.reconcileRenewalCancellation(task);
+        assertEquals(List.of("pause", "cancel-schedule"), f.actions);
+        assertEquals("canceled", f.remote.getStatus());
+        assertEquals("free", f.current.getTier());
+        assertNull(f.current.getPendingPlanCode());
+        verify(f.service.renewalTasks).finished("user_1", "sub_due", "in_due");
+    }
+
+    @Test
+    void backgroundMustNotCancelAnUnmarkedChangedOrPaidInvoice() throws Exception {
+        for (String scenario : List.of("unmarked", "other-invoice", "paid", "other-subscription")) {
+            var f = new RenewalFixture(false);
+            f.failAfterPause = true;
+            f.failPauseReadback = true;
+            assertThrows(BillingDomainException.class, () -> f.service.cancelAtPeriodEnd("user_1"));
+            f.failPauseReadback = false;
+            when(userSubscriptionMapper.selectByUser("user_1")).thenReturn(f.current);
+            org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(f.current);
+            var manager = org.mockito.Mockito.mock(org.springframework.transaction.PlatformTransactionManager.class);
+            org.springframework.test.util.ReflectionTestUtils.setField(f.service, "transactionManager", manager);
+            var task = new RenewalCancellationTasks.Task("user_1", "sub_due", "in_due", 0);
+            switch (scenario) {
+                case "unmarked" -> f.invoice.setMetadata(Map.of());
+                case "other-invoice" -> f.remote.setLatestInvoice("in_other");
+                case "paid" -> { f.invoice.setStatus("paid"); f.invoice.setAmountPaid(10999L); }
+                case "other-subscription" -> f.current.setStripeSubscriptionId("sub_new");
+            }
+            if ("other-subscription".equals(scenario)) f.service.reconcileRenewalCancellation(task);
+            else assertThrows(BillingDomainException.class, () -> f.service.reconcileRenewalCancellation(task));
+            assertEquals(List.of("pause"), f.actions, scenario);
+            assertEquals("active", f.remote.getStatus(), scenario);
+            assertEquals("pro", f.current.getTier(), scenario);
+        }
     }
 }

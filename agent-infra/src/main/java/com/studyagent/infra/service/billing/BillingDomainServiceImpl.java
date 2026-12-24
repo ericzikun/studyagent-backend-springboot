@@ -168,6 +168,10 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     @org.springframework.beans.factory.annotation.Autowired
     private SubscriptionPaymentRecoveryService paymentRecoveryService;
     @org.springframework.beans.factory.annotation.Autowired
+    private StripeBillingWebhookService subscriptionSync;
+    @org.springframework.beans.factory.annotation.Autowired
+    RenewalCancellationTasks renewalTasks;
+    @org.springframework.beans.factory.annotation.Autowired
     private SubscriptionRecoveryStripeGateway recoveryStripeGateway;
     @org.springframework.beans.factory.annotation.Autowired
     private PaymentRecoveryProperties paymentRecoveryProperties;
@@ -2937,13 +2941,42 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         requireStripeConfigured();
         UserSubscriptionEntity current = findByUser(user);
         if (current != null && hasText(current.getStripeSubscriptionId()) && current.getPaymentRecoveryId() != null) {
-            // Recovery owns the durable preference action; never release a Schedule or change its Price here.
-            paymentRecoveryService.setCancellationPreference(user, current.getPaymentRecoveryId(), cancel);
+            Long recoveryId = current.getPaymentRecoveryId();
+            var next = paymentRecoveryService.followingRenewal(user, recoveryId);
+            if (next != null) {
+                SubscriptionResult ended = cancelAfterPaidRecovery(user, recoveryId, next, cancel, null);
+                if (ended != null) return ended;
+            }
+            // A failed or unsettled bill remains under Recovery's durable cancellation preference.
+            paymentRecoveryService.setCancellationPreference(user, recoveryId, cancel);
             return getCurrentSubscription(user);
         }
         if (transactionManager == null) return setCancelAtPeriodEnd(user, cancel);
         return new org.springframework.transaction.support.TransactionTemplate(transactionManager)
                 .execute(status -> setCancelAtPeriodEnd(user, cancel));
+    }
+
+    SubscriptionResult cancelAfterPaidRecovery(String user, Long recoveryId,
+            SubscriptionRecoveryStripeGateway.Snapshot next, boolean cancel, String actionKey) {
+        return new org.springframework.transaction.support.TransactionTemplate(transactionManager).execute(tx -> {
+            UserSubscriptionEntity current = requireCurrentSubscription(user);
+            if (!recoveryId.equals(current.getPaymentRecoveryId()))
+                throw new BillingDomainException("PAYMENT_PROCESSING", "Refresh the current recovery");
+            assertRecoveryMutationAllowed(current, true);
+            try {
+                Subscription live = retrieveStripeSubscription(current.getStripeSubscriptionId());
+                if (!next.invoice().getId().equals(live.getLatestInvoice()))
+                    throw new BillingDomainException("PAYMENT_PROCESSING", "Renewal invoice changed");
+                if (actionKey != null) paymentRecoveryService.requireCurrentCancellation(recoveryId, actionKey);
+                if (cancel) paymentRecoveryService.releasePaidCycle(current, next);
+                if (UnattemptedRenewal.cancelIfDue(this, current, live, cancel)) return toResult(current);
+                // Settlement may have won the race. Leave the original Recovery in control.
+                tx.setRollbackOnly();
+                return null;
+            } catch (StripeException e) {
+                throw stripeFailure("Verify renewal after recovery failed", e);
+            }
+        });
     }
 
     @Override
@@ -3538,6 +3571,8 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         assertRecoveryMutationAllowed(current, true);
         try {
             Subscription subscription = retrieveStripeSubscription(current.getStripeSubscriptionId());
+            String checkedInvoice = subscription.getLatestInvoice();
+            if (UnattemptedRenewal.cancelIfDue(this, current, subscription, cancel)) return toResult(current);
             if (!cancel && IntroTrialPlans.isIntroTrialPlanCode(current.getPlanCode())
                     && !IntroTrialPlans.isOneTimeProTrialPlanCode(current.getPlanCode())) {
                 return resumeIntroTrial(current, subscription);
@@ -3554,13 +3589,16 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                     releasePendingScheduleIfPresent(current, subscription);
                 }
                 subscription = retrieveStripeSubscription(current.getStripeSubscriptionId());
+                if (!Objects.equals(checkedInvoice, subscription.getLatestInvoice())
+                        && UnattemptedRenewal.cancelIfDue(this, current, subscription, cancel)) return toResult(current);
+                checkedInvoice = subscription.getLatestInvoice();
                 if (!cancel) requireStandardRenewalPrice(subscription);
             }
-            if (shouldClearPendingScheduleState) {
-                clearPendingScheduleState(current, awaitingPlanSettlement(current, subscription));
-            }
             if (canSkipCancellationUpdate(subscription.getCancelAtPeriodEnd(), cancel,
-                    current.getStripeScheduleId(), subscription.getSchedule())) {
+                    shouldClearPendingScheduleState ? null : current.getStripeScheduleId(), subscription.getSchedule())) {
+                if (shouldClearPendingScheduleState) {
+                    clearPendingScheduleState(current, awaitingPlanSettlement(current, subscription));
+                }
                 if (!Boolean.valueOf(cancel).equals(current.getCancelAtPeriodEnd())) {
                     syncCancellationFields(current, subscription);
                 }
@@ -3571,6 +3609,12 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                     .build());
             if (updated == null || !Boolean.valueOf(cancel).equals(updated.getCancelAtPeriodEnd())) {
                 throw new BillingDomainException("STRIPE_ERROR", "Stripe did not confirm the cancellation preference");
+            }
+            // Stripe can cross the renewal boundary while the cancellation is in progress.
+            if (cancel && !Objects.equals(checkedInvoice, updated.getLatestInvoice())
+                    && UnattemptedRenewal.cancelIfDue(this, current, updated, true)) return toResult(current);
+            if (shouldClearPendingScheduleState) {
+                clearPendingScheduleState(current, awaitingPlanSettlement(current, updated));
             }
             syncCancellationFields(current, updated);
             return toResult(current);
@@ -4731,6 +4775,49 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 .setLimit(10L)
                 .build());
         return invoices == null || invoices.getData() == null ? List.of() : invoices.getData();
+    }
+
+    void reconcileRenewalCancellation(RenewalCancellationTasks.Task task) {
+        requireStripeConfigured();
+        var before = userSubscriptionMapper.selectByUser(task.user());
+        if (before == null || !task.subscription().equals(before.getStripeSubscriptionId())) return;
+        Long recoveryId = before.getPaymentRecoveryId();
+        var next = recoveryId == null ? null : paymentRecoveryService.followingRenewal(task.user(), recoveryId);
+        new org.springframework.transaction.support.TransactionTemplate(transactionManager).executeWithoutResult(tx -> {
+            var current = userSubscriptionMapper.selectByUserForUpdate(task.user());
+            if (current == null || !task.subscription().equals(current.getStripeSubscriptionId())) return;
+            if (!Objects.equals(recoveryId, current.getPaymentRecoveryId()))
+                throw new BillingDomainException("PAYMENT_PROCESSING", "Recovery changed during cancellation");
+            assertRecoveryMutationAllowed(current, true);
+            try {
+                var live = retrieveStripeSubscription(task.subscription());
+                if (recoveryId != null) {
+                    if (next == null || !task.invoice().equals(next.invoice().getId()))
+                        throw new BillingDomainException("PAYMENT_PROCESSING", "Cannot verify the next recovery invoice");
+                    paymentRecoveryService.releasePaidCycle(current, next);
+                }
+                if (!UnattemptedRenewal.cancelIfDue(this, current, live, true, task))
+                    throw new BillingDomainException("PAYMENT_PROCESSING", "Renewal payment requires verification");
+            } catch (StripeException e) {
+                throw stripeFailure("Verify interrupted subscription cancellation", e);
+            }
+        });
+    }
+
+    void pauseUnattemptedRenewal(Invoice invoice) throws StripeException {
+        invoice.update(Map.of("auto_advance", false,
+                        "metadata", Map.of(UnattemptedRenewal.MARKER, invoice.getSubscription())),
+                RequestOptions.builder().setIdempotencyKey("cancel-before-collection:" + invoice.getId()).build());
+    }
+
+    void endUnpaidSubscription(Subscription subscription, SubscriptionSchedule schedule) throws StripeException {
+        var params = SubscriptionRecoveryStripeGateway.cancelParams();
+        if (schedule == null) subscription.cancel(params);
+        else schedule.cancel(params);
+    }
+
+    void syncEndedRenewal(UserSubscriptionEntity current, Subscription canceled) {
+        subscriptionSync.applyConfirmedCancellation(current, canceled);
     }
 
     Invoice voidStripeInvoice(String invoiceId) throws StripeException {

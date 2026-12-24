@@ -171,7 +171,9 @@ class StripeBillingWebhookServiceTest {
         var invoice = new Invoice(); invoice.setId("in_pass"); invoice.setSubscription("sub_pass");
         invokeHandleInvoicePaid(handler, invoice, "sub_pass", 100L);
         verify(domain).syncStudyPassSubscription("sub_pass", "in_pass");
-        org.mockito.Mockito.verifyNoInteractions(subscriptionPlanMapper, billingQuotaGateway, userSubscriptionMapper);
+        verify(userSubscriptionMapper).selectByStripeSubscriptionId("sub_pass");
+        org.mockito.Mockito.verifyNoMoreInteractions(userSubscriptionMapper);
+        org.mockito.Mockito.verifyNoInteractions(subscriptionPlanMapper, billingQuotaGateway);
     }
 
     @Test
@@ -3492,23 +3494,22 @@ class StripeBillingWebhookServiceTest {
 
     @Test
     void resolveMirroredScheduleIdPreservesStripeScheduleUntilPendingPlanActivates() {
-        assertEquals(
-                "sub_sched_123",
-                StripeBillingWebhookService.resolveMirroredScheduleId(
-                        "sub_sched_123",
-                        false,
-                        false,
-                        false));
-        assertNull(StripeBillingWebhookService.resolveMirroredScheduleId(
-                "sub_sched_123",
-                true,
-                false,
-                false));
-        assertNull(StripeBillingWebhookService.resolveMirroredScheduleId(
-                "sub_sched_123",
-                false,
-                true,
-                true));
+        var current = activeSubscription();
+        current.setStripeScheduleId("sub_sched_123");
+        var remote = new Subscription();
+        remote.setId(current.getStripeSubscriptionId());
+        remote.setSchedule("sub_sched_123");
+        assertEquals("sub_sched_123", StripeBillingWebhookService.resolveMirroredScheduleId(current, remote, false, false));
+        assertNull(StripeBillingWebhookService.resolveMirroredScheduleId(current, remote, true, false));
+        assertNull(StripeBillingWebhookService.resolveMirroredScheduleId(current, remote, false, true));
+
+        current.setSubscriptionPhase("intro");
+        assertEquals("sub_sched_123", StripeBillingWebhookService.resolveMirroredScheduleId(current, remote, false, true));
+        remote.setId("sub_other");
+        assertNull(StripeBillingWebhookService.resolveMirroredScheduleId(current, remote, false, true));
+        remote.setId(current.getStripeSubscriptionId());
+        remote.setSchedule(null);
+        assertNull(StripeBillingWebhookService.resolveMirroredScheduleId(current, remote, false, true));
     }
 
     @Test
@@ -4784,7 +4785,7 @@ class StripeBillingWebhookServiceTest {
                  "items":{"data":[{"id":"si_due","quantity":1,"price":{"id":"price_basic","recurring":{"interval":"%s"}}}]}}
                 """.formatted(end, to), Subscription.class);
         var handler = org.mockito.Mockito.spy(service());
-        org.mockito.Mockito.doReturn(sub).when(handler).retrieveStripeSubscription(sub.getId());
+        org.mockito.Mockito.lenient().doReturn(sub).when(handler).retrieveStripeSubscription(sub.getId());
         String details = clover ? """
                 "parent":{"type":"subscription_item_details","subscription_item_details":{
                 "subscription":"sub_due","subscription_item":"si_due","proration":false}},
@@ -4915,5 +4916,271 @@ class StripeBillingWebhookServiceTest {
         subscription.setStripeSubscriptionId("sub_active");
         subscription.setStatus("active");
         return subscription;
+    }
+
+    private AnnualSwitchHarness activePaidAnnualSwitch() {
+        var h = new AnnualSwitchHarness();
+        h.order.setStatus("completed");
+        h.subscription.setItems(h.switchedSubscription.getItems());
+        h.subscription.setStatus("trialing");
+        h.subscription.setTrialEnd(h.endEpoch);
+        h.subscription.setLatestInvoice("in_pro_zero");
+        h.subscription.setMetadata(Map.of("clerk_user_id", "user_1",
+                "paid_annual_upgrade_start", String.valueOf(h.startEpoch), "manual_upgrade_order_no", h.order.getOrderNo()));
+        h.service.applySubscription(h.current, h.subscription, h.proPlan, false, false, null, null, LocalDateTime.now());
+        return h;
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "subscription_create,subscription_initial",
+            "subscription_cycle,subscription_renewal",
+            "subscription_update,subscription_renewal",
+            "subscription_update,subscription_upgrade"
+    })
+    void priorPaidInvoiceMustNotUndoAnnualSwitch(String reason, String orderType) throws Exception {
+        var h = activePaidAnnualSwitch();
+        var quotaStart = h.current.getQuotaPeriodStart().plusMonths(2);
+        h.current.setQuotaPeriodStart(quotaStart);
+        h.current.setQuotaPeriodEnd(quotaStart.plusMonths(1));
+        h.current.setCancelAtPeriodEnd(true);
+        h.subscription.setCancelAtPeriodEnd(true);
+        var invoice = reviewedRenewal(h, "completed", 86400L, orderType);
+        invoice.setBillingReason(reason);
+        invoice.setTotal(invoice.getAmountPaid());
+        invoice.setPeriodStart(h.startEpoch - 86400L);
+        invoice.setPeriodEnd(h.endEpoch - 86400L);
+        invokeHandleInvoicePaid(h.service, invoice, "sub_annual", h.startEpoch - 86400L);
+        assertEquals(h.periodStart, h.current.getCurrentPeriodStart());
+        assertEquals(h.periodEnd, h.current.getCurrentPeriodEnd());
+        assertEquals("Asia/Shanghai", h.current.getQuotaPeriodTimeZone());
+        assertEquals(quotaStart, h.current.getQuotaPeriodStart());
+        assertEquals(quotaStart.plusMonths(1), h.current.getQuotaPeriodEnd());
+        assertTrue(h.current.getCancelAtPeriodEnd());
+        verify(userSubscriptionMapper, never()).update(isNull(), any());
+        org.mockito.Mockito.verifyNoInteractions(h.billingQuotaGateway);
+    }
+
+    @Test
+    void priorInvoiceCanOnlyBackfillMissingPaymentReference() throws Exception {
+        var h = activePaidAnnualSwitch();
+        var invoice = reviewedRenewal(h, "completed", 86400L, "subscription_initial", null);
+        invoice.setBillingReason("subscription_create");
+        invoice.setLines(null);
+        invokeHandleInvoicePaid(h.service, invoice, "sub_annual", h.startEpoch + 300L);
+        assertTrue(h.updateValues.contains("pi_renewal"));
+        assertFalse(h.updateValues.contains("completed"));
+        verify(userSubscriptionMapper, never()).update(isNull(), any());
+        org.mockito.Mockito.verifyNoInteractions(h.billingQuotaGateway);
+    }
+
+    @Test
+    void unmatchedPriorInvoiceRequiresReviewBeforeGranting() throws Exception {
+        var h = activePaidAnnualSwitch();
+        var invoice = reviewedRenewal(h, "pending", 86400L, "subscription_initial");
+        invoice.setBillingReason("subscription_create");
+        var error = org.junit.jupiter.api.Assertions.assertThrows(java.lang.reflect.InvocationTargetException.class,
+                () -> invokeHandleInvoicePaid(h.service, invoice, "sub_annual", h.startEpoch + 300L));
+        assertEquals("ReviewRequiredException", error.getCause().getClass().getSimpleName());
+        verify(userSubscriptionMapper, never()).update(isNull(), any());
+        org.mockito.Mockito.verifyNoInteractions(h.billingQuotaGateway);
+    }
+
+    @Test
+    void firstRealAnnualRenewalWinsEvenWhenOldInitialPaymentArrivesLast() throws Exception {
+        var h = activePaidAnnualSwitch();
+        var end = h.periodEnd.plusYears(1);
+        h.subscription.setStatus("active");
+        h.subscription.setCurrentPeriodStart(h.endEpoch);
+        h.subscription.setCurrentPeriodEnd(end.toEpochSecond(ZoneOffset.UTC));
+        h.subscription.setLatestInvoice("in_next_year");
+        var old = reviewedRenewal(h, "completed", 86400L, "subscription_initial");
+        old.setBillingReason("subscription_create");
+        h.addInvoice("in_next_year", 226800L, 226800L, "hkd", "sub_annual", "ch_next");
+        var next = h.invoices.get("in_next_year");
+        next.setBillingReason("subscription_cycle");
+        next.setPeriodStart(h.endEpoch);
+        next.setPeriodEnd(h.subscription.getCurrentPeriodEnd());
+        var line = new com.stripe.model.InvoiceLineItem();
+        line.setPrice(h.subscription.getItems().getData().get(0).getPrice());
+        var period = new com.stripe.model.InvoiceLineItem.Period();
+        period.setStart(h.endEpoch);
+        period.setEnd(next.getPeriodEnd());
+        line.setPeriod(period);
+        next.setLines(new com.stripe.model.InvoiceLineItemCollection());
+        next.getLines().setData(List.of(line));
+
+        invokeHandleInvoicePaid(h.service, next, "sub_annual", h.endEpoch);
+        assertEquals(end, h.current.getCurrentPeriodEnd());
+        invokeHandleInvoicePaid(h.service, old, "sub_annual", h.endEpoch + 5);
+        assertEquals(h.periodEnd, h.current.getCurrentPeriodStart());
+        assertEquals(end, h.current.getCurrentPeriodEnd());
+        assertEquals("UTC", h.current.getQuotaPeriodTimeZone());
+        verify(h.billingQuotaGateway).resetFromPaidInvoice("user_1", "sub_annual", "pro_yearly",
+                Instant.ofEpochSecond(h.endEpoch), h.periodEnd.plusMonths(1).toInstant(ZoneOffset.UTC),
+                "in_next_year", "subscription_renewal");
+        verify(h.billingQuotaGateway, never()).resetFromPaidInvoice(any(), any(), any(), any(), any(), eq(old.getId()), any());
+    }
+
+    @Test
+    void paidReplayMustNotClearPartialRefundReview() throws Exception {
+        var h = new AnnualSwitchHarness();
+        h.subscription.setMetadata(Map.of("clerk_user_id", "user_1"));
+        h.subscription.setLatestInvoice("in_renewal");
+        var invoice = reviewedRenewal(h, "review_required", 0L);
+        invokeHandleInvoicePaid(h.service, invoice, "sub_annual", h.startEpoch);
+        assertFalse(h.updateValues.contains("completed"), "Late payment notification cleared the refund review");
+    }
+
+    private Invoice reviewedRenewal(AnnualSwitchHarness h, String status, long offset) {
+        return reviewedRenewal(h, status, offset, "subscription_renewal");
+    }
+
+    private Invoice reviewedRenewal(AnnualSwitchHarness h, String status, long offset, String orderType) {
+        return reviewedRenewal(h, status, offset, orderType, "pi_renewal");
+    }
+
+    private Invoice reviewedRenewal(AnnualSwitchHarness h, String status, long offset, String orderType, String knownIntent) {
+        h.addInvoice("in_renewal", 119900L, 119900L, "hkd", "sub_annual", "ch_renewal");
+        var invoice = h.invoices.get("in_renewal");
+        invoice.setBillingReason("subscription_cycle");
+        invoice.setPaymentIntent("pi_renewal");
+        var lines = new com.stripe.model.InvoiceLineItemCollection();
+        var line = new com.stripe.model.InvoiceLineItem();
+        line.setPrice(new Price());
+        line.getPrice().setId("price_plus_yearly");
+        var period = new com.stripe.model.InvoiceLineItem.Period();
+        period.setStart(h.startEpoch - offset);
+        period.setEnd(h.endEpoch - offset);
+        line.setPeriod(period);
+        lines.setData(List.of(line));
+        invoice.setLines(lines);
+        var row = new RechargeOrderEntity();
+        row.setId(90L);
+        row.setOrderType(orderType);
+        row.setPlanCode("plus_yearly");
+        row.setClerkUserId("user_1");
+        row.setStatus(status);
+        if ("review_required".equals(status)) row.setFailureReason("subscription_refund:ch_renewal");
+        row.setStripeInvoiceId(invoice.getId());
+        row.setStripePaymentIntentId(knownIntent);
+        row.setStripeSubscriptionId(invoice.getSubscription());
+        when(rechargeOrderMapper.selectOne(any())).thenAnswer(i -> {
+            LambdaQueryWrapper<?> q = i.getArgument(0);
+            q.getSqlSegment();
+            return q.getParamNameValuePairs().containsValue(invoice.getId()) ? row : null;
+        });
+        return invoice;
+    }
+
+    @Test
+    void laterCloverInvoiceMustNotEraseKnownPaymentIntent() throws Exception {
+        var f = downgradeFixture("month", "year", "subscription_update", 10999, true);
+        when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
+        // invoice_payment.paid was handled first via Invoice.retrieve on the SDK version.
+        var order = new RechargeOrderEntity();
+        order.setId(875L);
+        order.setClerkUserId("user_1");
+        order.setOrderType("subscription_renewal");
+        order.setStatus("completed");
+        order.setPlanCode("basic_yearly");
+        order.setStripeSubscriptionId("sub_due");
+        order.setStripeInvoiceId("in_due");
+        order.setStripePaymentIntentId("pi_875");
+        f.current().setTier("basic");
+        f.current().setPlanCode("basic_yearly");
+        f.current().setPendingPlanCode(null);
+        f.current().setPendingEffectiveAt(null);
+        when(rechargeOrderMapper.selectOne(any())).thenAnswer(call -> {
+            LambdaQueryWrapper<?> q = call.getArgument(0);
+            q.getSqlSegment();
+            return q.getParamNameValuePairs().containsValue("in_due") ? order : null;
+        });
+        invokeHandle(f.handler(), f.event());
+        var writes = ArgumentCaptor.forClass(LambdaUpdateWrapper.class);
+        verify(rechargeOrderMapper, org.mockito.Mockito.atLeast(0)).update(isNull(), writes.capture());
+        for (var write : writes.getAllValues()) {
+            String sql = write.getSqlSet();
+            assertTrue(!sql.contains("stripe_payment_intent_id") || write.getParamNameValuePairs().containsValue("pi_875"),
+                    "Missing payment_intent from a later invoice snapshot must not replace pi_875: " + sql);
+        }
+    }
+
+    @Test
+    void invoicePaidWaitingForUserLockMustNotUndoCancellation() throws Exception {
+        var f = downgradeFixture("month", "year", "subscription_update", 10999, true);
+        var current = f.current();
+        current.setPlanCode("basic_yearly");
+        current.setTier("basic");
+        current.setPendingPlanCode(null);
+        current.setPendingEffectiveAt(null);
+        current.setStripeScheduleId(null);
+        var locked = new AtomicBoolean();
+        when(userSubscriptionMapper.selectByStripeSubscriptionId("sub_due"))
+                .thenReturn(current);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenAnswer(call -> {
+            if (locked.compareAndSet(false, true)) current.setCancelAtPeriodEnd(true);
+            return current;
+        });
+        org.mockito.Mockito.doAnswer(call -> {
+            // The cancellation releases the schedule first, then updates Stripe before committing.
+            var remote = f.subscription();
+            remote.setSchedule(null);
+            remote.setCancelAtPeriodEnd(locked.get());
+            return remote;
+        }).when(f.handler()).retrieveStripeSubscription("sub_due");
+        var row = new RechargeOrderEntity();
+        row.setOrderType("subscription_renewal");
+        row.setStripeSubscriptionId("sub_due");
+        row.setStripeInvoiceId("in_due");
+        row.setStatus("completed");
+        row.setId(875L);
+        when(rechargeOrderMapper.selectOne(any())).thenReturn(row);
+        when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
+        invokeHandle(f.handler(), f.event());
+        assertTrue(locked.get());
+        assertEquals(Boolean.TRUE, current.getCancelAtPeriodEnd());
+    }
+
+    @Test
+    void releaseDuringDowngradeDraftMustNotTurnPaidInvoiceIntoUpgrade() throws Exception {
+        var f = downgradeFixture("month", "year", "subscription_update", 10999, true);
+        var current = f.current();
+        var remote = f.subscription();
+        // The new price is in effect but its invoice has not settled yet. The user cancels future renewal.
+        var released = new SubscriptionSchedule();
+        released.setId("sub_sched_due");
+        released.setReleasedSubscription("sub_due");
+        released.setStatus("released");
+        remote.setSchedule(null);
+        remote.setCancelAtPeriodEnd(true);
+        when(userSubscriptionMapper.selectByStripeSubscriptionIdForUpdate("sub_due")).thenReturn(current);
+        f.handler().handleSubscriptionScheduleEvent(released);
+        var target = new SubscriptionPlanEntity();
+        target.setPlanCode("basic_yearly");
+        target.setTier("basic");
+        target.setBillingInterval("year");
+        f.handler().applySubscription(current, remote, target, false, false, null, null, LocalDateTime.now());
+        when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
+        invokeHandle(f.handler(), f.event());
+        var order = ArgumentCaptor.forClass(RechargeOrderEntity.class);
+        verify(rechargeOrderMapper).insert(order.capture());
+        org.junit.jupiter.api.Assertions.assertAll(
+                () -> assertEquals("subscription_renewal", order.getValue().getOrderType()),
+                () -> verify(billingQuotaGateway, never()).addFullPlanForUpgrade(any(), any(), any(), any(), any(), any()));
+    }
+
+
+    @Test
+    void conflictingInvoicePaymentCannotReplaceConfirmedIntent() throws Exception {
+        var h = new AnnualSwitchHarness();
+        h.subscription.setMetadata(Map.of("clerk_user_id", "user_1"));
+        h.subscription.setLatestInvoice("in_renewal");
+        var invoice = reviewedRenewal(h, "completed", 0L);
+        invoice.setPaymentIntent("pi_other");
+        var error = org.junit.jupiter.api.Assertions.assertThrows(java.lang.reflect.InvocationTargetException.class,
+                () -> invokeHandleInvoicePaid(h.service, invoice, "sub_annual", h.startEpoch));
+        assertEquals("ReviewRequiredException", error.getCause().getClass().getSimpleName());
+        assertFalse(h.updateValues.contains("pi_other"));
     }
 }

@@ -1671,10 +1671,15 @@ public class StripeBillingWebhookService {
         return context.has(ANNUAL_START) ? context.get(ANNUAL_START).getAsLong() : null;
     }
 
-    // Metadata survives subscription.updated events. It stops applying when the paid year ends.
+    // Only the prepaid year uses the upgrade's quota anchor. Later years renew normally.
     private static Long annualQuotaStart(Subscription sub, SubscriptionPlanEntity plan, Long end) {
-        if (sub == null || sub.getMetadata() == null || !"year".equals(plan.getBillingInterval())
-                || end == null || !end.equals(sub.getTrialEnd())) return null;
+        return sub != null && end != null && end.equals(sub.getTrialEnd())
+                ? verifiedAnnualUpgradeStart(sub, plan) : null;
+    }
+
+    private static Long verifiedAnnualUpgradeStart(Subscription sub, SubscriptionPlanEntity plan) {
+        Long end = sub.getTrialEnd();
+        if (end == null || sub.getMetadata() == null || !"year".equals(plan.getBillingInterval())) return null;
         String value = sub.getMetadata().get(ANNUAL_START);
         if (value == null) return null;
         try {
@@ -1792,6 +1797,14 @@ public class StripeBillingWebhookService {
             log.info("Paid invoice has no subscription, ignored: invoice={}", invoice.getId());
             return;
         }
+        // Match subscription.updated: a cancellation can commit while we wait
+        // for the user row. Never project a pre-lock Stripe snapshot over it.
+        UserSubscriptionEntity bound = userSubscriptionMapper.selectByStripeSubscriptionId(subscriptionId);
+        UserSubscriptionEntity locked = null;
+        if (bound != null) {
+            locked = userSubscriptionMapper.selectByUserForUpdate(bound.getClerkUserId());
+            if (locked == null || !subscriptionId.equals(locked.getStripeSubscriptionId())) return;
+        }
         Subscription subscription;
         try {
             subscription = retrieveStripeSubscription(subscriptionId);
@@ -1800,8 +1813,10 @@ public class StripeBillingWebhookService {
         }
         if (syncStudyPassIfNeeded(subscription, invoice.getId())) return;
         String clerkUserId = resolveUserId(subscription);
-        UserSubscriptionEntity existing =
-                userSubscriptionMapper.selectByUserForUpdate(clerkUserId);
+        if (locked != null && !clerkUserId.equals(locked.getClerkUserId())) {
+            throw new ReviewRequiredException("Invoice subscription owner mismatch: " + subscriptionId);
+        }
+        UserSubscriptionEntity existing = locked != null ? locked : userSubscriptionMapper.selectByUserForUpdate(clerkUserId);
         if (shouldIgnorePaidInvoiceSync(existing, subscriptionId, eventCreatedEpoch)) {
             log.info("Ignore stale paid invoice sync: invoice={}, subscription={}, user={}",
                     invoice.getId(), subscriptionId, clerkUserId);
@@ -1834,7 +1849,10 @@ public class StripeBillingWebhookService {
                 new LambdaQueryWrapper<RechargeOrderEntity>()
                         .eq(RechargeOrderEntity::getStripeInvoiceId, invoice.getId())
                         .last("LIMIT 1"));
-        Long periodStartEpoch = resolvePeriodEpoch(resolveInvoicePeriodStart(invoice), subscription.getCurrentPeriodStart());
+        if (protectedInvoiceOrder(existingInvoiceOrder)) return;
+        verifyInvoiceIntent(existingInvoiceOrder, invoice);
+        Long invoiceStart = resolveInvoicePeriodStart(invoice);
+        Long periodStartEpoch = resolvePeriodEpoch(invoiceStart, subscription.getCurrentPeriodStart());
         // Replays arrive after syncSubscription clears the pending plan. Keep the original grant mode.
         boolean downgrade = existingInvoiceOrder == null && canDowngrade(existing, subscription, invoice)
                 && isLowerFormalTier(existing, plan);
@@ -1913,6 +1931,21 @@ public class StripeBillingWebhookService {
                         matchingManualUpgradeOrder.getOrderNo());
                 return;
             }
+        }
+
+        // Checkout already paid for the entire upgrade year. Even after renewal,
+        // a prior invoice cannot own that contract. Use the service period, not
+        // the delivery timestamp or billing_reason. Technical updates exit above.
+        if (verifiedAnnualUpgradeStart(subscription, plan) != null
+                && (invoiceStart == null || invoiceStart < subscription.getTrialEnd())) {
+            if (existingInvoiceOrder == null || !"completed".equals(existingInvoiceOrder.getStatus())
+                    || !hasText(invoice.getId()) || !invoice.getId().equals(existingInvoiceOrder.getStripeInvoiceId())
+                    || !subscriptionId.equals(existingInvoiceOrder.getStripeSubscriptionId())
+                    || !clerkUserId.equals(existingInvoiceOrder.getClerkUserId())) {
+                throw new ReviewRequiredException("Unmatched invoice for paid annual upgrade: " + invoice.getId());
+            }
+            backfillInvoiceIntent(existingInvoiceOrder, invoice);
+            return;
         }
 
         // Old technical updates belong to Checkout even when the live tier has since dropped.
@@ -2060,12 +2093,15 @@ public class StripeBillingWebhookService {
                             .orderByDesc(RechargeOrderEntity::getCreatedAt)
                             .last("LIMIT 1"));
         }
+        if (protectedInvoiceOrder(order) || (order != null && "completed".equals(order.getStatus()))) return;
         if (order != null) {
+            verifyInvoiceIntent(order, invoice);
             rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
                     .eq(RechargeOrderEntity::getId, order.getId())
+                    .notIn(RechargeOrderEntity::getStatus, "refunded", "partially_refunded", "review_required", "completed")
                     .set(RechargeOrderEntity::getStripeInvoiceId, invoice.getId())
                     .set(RechargeOrderEntity::getStripeSubscriptionId, subscriptionId)
-                    .set(RechargeOrderEntity::getStripePaymentIntentId, invoice.getPaymentIntent())
+                    .set(hasText(invoice.getPaymentIntent()), RechargeOrderEntity::getStripePaymentIntentId, invoice.getPaymentIntent())
                     .set(RechargeOrderEntity::getStatus,
                             "invoice.payment_action_required".equals(eventType) ? "pending" : "failed")
                     .set(RechargeOrderEntity::getFailureReason, eventType)
@@ -2402,7 +2438,25 @@ public class StripeBillingWebhookService {
             return;
         }
         LocalDateTime now = LocalDateTime.now();
-        applyScheduleState(existing, schedule, now);
+        boolean keepReservation = false;
+        if ("released".equals(schedule.getStatus()) && existing.getPendingEffectiveAt() != null
+                && hasText(existing.getPendingPlanCode())) {
+            try {
+                Subscription remote = retrieveStripeSubscription(subscriptionId);
+                if (remote == null || !subscriptionId.equals(remote.getId())
+                        || (hasText(existing.getStripeCustomerId()) && !existing.getStripeCustomerId().equals(remote.getCustomer()))) {
+                    throw new ReviewRequiredException("Cannot verify released schedule " + schedule.getId());
+                }
+                keepReservation = BillingDomainServiceImpl.awaitingPlanSettlement(existing, remote);
+            } catch (StripeException unavailable) {
+                throw new IllegalStateException("Cannot verify released schedule " + schedule.getId(), unavailable);
+            }
+        }
+        if (keepReservation) {
+            existing.setStripeScheduleId(null);
+        } else {
+            applyScheduleState(existing, schedule, now);
+        }
         userSubscriptionMapper.update(null, new LambdaUpdateWrapper<UserSubscriptionEntity>()
                 .eq(UserSubscriptionEntity::getId, existing.getId())
                 .set(UserSubscriptionEntity::getStripeScheduleId, existing.getStripeScheduleId())
@@ -2433,6 +2487,8 @@ public class StripeBillingWebhookService {
         boolean pendingPlanMatchesResolvedPlan = entity.getPendingPlanCode() != null
                 && resolvedPlanCode != null
                 && entity.getPendingPlanCode().equals(resolvedPlanCode);
+        boolean activatingPlan = activatePendingPlan && pendingPlanMatchesResolvedPlan;
+        String scheduleId = resolveMirroredScheduleId(entity, subscription, deleted, activatingPlan);
         boolean pendingActivationNotPaid = !deleted
                 && !activatePendingPlan
                 && pendingPlanMatchesResolvedPlan
@@ -2461,13 +2517,10 @@ public class StripeBillingWebhookService {
             entity.setCurrentPeriodEnd(fromEpoch(resolvePeriodEpoch(periodEndOverride, resolveSubscriptionPeriodEnd(subscription))));
             entity.setCurrentPeriodTimeZone("UTC");
         }
-        entity.setCancelAtPeriodEnd(!deleted && Boolean.TRUE.equals(subscription.getCancelAtPeriodEnd()));
-        entity.setStripeScheduleId(resolveMirroredScheduleId(
-                subscription.getSchedule(),
-                deleted,
-                activatePendingPlan,
-                pendingPlanMatchesResolvedPlan));
-        if ((activatePendingPlan && !deleted && pendingPlanMatchesResolvedPlan) || staleDeferredPlan) {
+        entity.setCancelAtPeriodEnd(!deleted && (Boolean.TRUE.equals(subscription.getCancelAtPeriodEnd())
+                || BillingDomainServiceImpl.endsWithTrial(subscription)));
+        entity.setStripeScheduleId(scheduleId);
+        if ((!deleted && activatingPlan) || staleDeferredPlan) {
             entity.setPendingPlanCode(null);
             entity.setPendingEffectiveAt(null);
         }
@@ -2600,17 +2653,18 @@ public class StripeBillingWebhookService {
     }
 
     static String resolveMirroredScheduleId(
-            String remoteScheduleId,
-            boolean deleted,
-            boolean activatePendingPlan,
-            boolean pendingPlanMatchesResolvedPlan) {
-        if (deleted) {
-            return null;
-        }
-        if (activatePendingPlan && pendingPlanMatchesResolvedPlan) {
-            return null;
-        }
-        return remoteScheduleId == null || remoteScheduleId.isBlank() ? null : remoteScheduleId;
+            UserSubscriptionEntity current, Subscription subscription, boolean deleted, boolean activatingPlan) {
+        String remoteId = subscription.getSchedule();
+        if (deleted || remoteId == null || remoteId.isBlank()) return null;
+        if (!activatingPlan) return remoteId;
+
+        // A paid conversion settles the reservation, but Stripe may still bind its
+        // final phase. Never adopt a different schedule as proof of ownership.
+        boolean convertingTrial = IntroTrialPlans.PHASE_INTRO.equals(current.getSubscriptionPhase())
+                || IntroTrialPlans.isIntroTrialPlanCode(current.getPlanCode());
+        return convertingTrial && subscription.getId() != null
+                && subscription.getId().equals(current.getStripeSubscriptionId())
+                && remoteId.equals(current.getStripeScheduleId()) ? remoteId : null;
     }
 
     private void updateSubscriptionEntity(UserSubscriptionEntity entity, boolean deleted) {
@@ -2960,7 +3014,31 @@ public class StripeBillingWebhookService {
         }
     }
 
+    private boolean protectedInvoiceOrder(RechargeOrderEntity order) {
+        return order != null && Set.of("refunded", "partially_refunded", "review_required")
+                .contains(Objects.toString(order.getStatus(), ""));
+    }
+
+    private void verifyInvoiceIntent(RechargeOrderEntity order, Invoice invoice) {
+        if (order != null && hasText(order.getStripePaymentIntentId()) && hasText(invoice.getPaymentIntent())
+                && !order.getStripePaymentIntentId().equals(invoice.getPaymentIntent())) {
+            throw new ReviewRequiredException("Conflicting payment for invoice " + invoice.getId());
+        }
+    }
+
+    private void backfillInvoiceIntent(RechargeOrderEntity order, Invoice invoice) {
+        if (hasText(order.getStripePaymentIntentId()) || !hasText(invoice.getPaymentIntent())) return;
+        rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getId, order.getId())
+                .eq(RechargeOrderEntity::getStripeInvoiceId, invoice.getId())
+                .isNull(RechargeOrderEntity::getStripePaymentIntentId)
+                .set(RechargeOrderEntity::getStripePaymentIntentId, invoice.getPaymentIntent())
+                .set(RechargeOrderEntity::getUpdatedAt, LocalDateTime.now()));
+    }
+
     private void completeSubscriptionOrder(RechargeOrderEntity order, Invoice invoice, String subscriptionId) {
+        if (protectedInvoiceOrder(order)) return;
+        verifyInvoiceIntent(order, invoice);
         if (order.getCurrency() != null && invoice.getCurrency() != null
                 && !order.getCurrency().equalsIgnoreCase(invoice.getCurrency()))
             throw new IllegalStateException("Invoice currency differs from the confirmed order: " + invoice.getId());
@@ -2975,15 +3053,20 @@ public class StripeBillingWebhookService {
                     invoice.getId(), existingInvoiceOrder.getOrderNo(), order.getOrderNo());
             return;
         }
+        if ("completed".equals(order.getStatus()) && invoice.getId().equals(order.getStripeInvoiceId())) {
+            backfillInvoiceIntent(order, invoice);
+            return;
+        }
         LocalDateTime now = LocalDateTime.now();
         rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
                 .eq(RechargeOrderEntity::getId, order.getId())
+                .notIn(RechargeOrderEntity::getStatus, "refunded", "partially_refunded", "review_required")
                 .set(RechargeOrderEntity::getStripeInvoiceId, invoice.getId())
                 .set(RechargeOrderEntity::getStripeSubscriptionId, subscriptionId)
                 .set(invoice.getCurrency() != null, RechargeOrderEntity::getCurrency, invoice.getCurrency())
                 .set(invoice.getAmountPaid() != null, RechargeOrderEntity::getPriceCents,
                         invoice.getAmountPaid() == null ? null : Math.toIntExact(invoice.getAmountPaid()))
-                .set(RechargeOrderEntity::getStripePaymentIntentId, invoice.getPaymentIntent())
+                .set(hasText(invoice.getPaymentIntent()), RechargeOrderEntity::getStripePaymentIntentId, invoice.getPaymentIntent())
                 .set(RechargeOrderEntity::getStatus, "completed")
                 .set(RechargeOrderEntity::getFailureReason, null)
                 .set(RechargeOrderEntity::getPaidAt, now)

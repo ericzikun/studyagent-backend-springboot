@@ -603,9 +603,7 @@ public class VideoTutorCloneAgentService {
         boolean opening = "START".equals(input.intent());
         String hint = opening ? input.styleNote() : switch (input.intent()) {
             case "CONTINUE" -> "若学生只要求继续，优先兑现上一轮预告；没有预告时从当前主题的断点接着讲一个新步骤，不重复已讲内容。若上一轮在等作答，先简要示范解法再推进。";
-            case "CORRECTION" -> "若学生要求纠正，核对后仅修改相关元素。";
             case "POINTING" -> "若问题针对所指元素，按原 ID 圈选并解释。";
-            case "CHECK_ANSWER" -> "若学生在作答，核对答案并简要说明理由。";
             default -> "根据本轮问题决定是否需要引用上文。";
         };
         String prompt = opening ? OPENING : COMMANDS + """

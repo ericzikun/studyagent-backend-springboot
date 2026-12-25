@@ -334,7 +334,7 @@ public class VerlaVideoTutorController {
         String transcript = ClonePlayback.context(before, req.getBoardContext());
         String intent = before.events().isEmpty() && before.messages().isEmpty() ? "START"
                 : switch (String.valueOf(req.getIntent())) {
-                    case "CONTINUE", "CORRECTION", "CHECK_ANSWER", "POINTING" -> req.getIntent();
+                    case "CONTINUE", "POINTING" -> req.getIntent();
                     default -> "FOLLOW_UP";
                 };
         VideoTutorCloneAgentService.TurnInput input = new VideoTutorCloneAgentService.TurnInput(

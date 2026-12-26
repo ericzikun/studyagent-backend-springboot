@@ -9,7 +9,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 /**
- * 基于 {@code verla_sessions} + {@code mq_outbox} 统计 in-flight capability run 数量。
+ * 按并发池读取已提交的名额占用，实际准入由派发事务负责。
  */
 @Slf4j
 @Component

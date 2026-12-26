@@ -14,7 +14,9 @@ import com.studyagent.service.domain.verla.state.SessionStateMachine;
 import com.studyagent.service.domain.verla.state.SessionStatus;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
+import com.studyagent.service.application.verla.VerlaTurnOrchestrator.UndeliveredNote;
 
 import java.time.LocalDateTime;
 import java.util.EnumSet;
@@ -60,6 +62,17 @@ public class NoteEventHandler implements VerlaEventHandler {
     private final VerlaSessionRepository sessionRepository;
     private final SessionStateMachine sessionStateMachine;
     private final VerlaQuotaService verlaQuotaService;
+
+    // A local cancellation/failure has no Python terminal event. Project it in the same transaction.
+    @EventListener
+    public void onUndelivered(UndeliveredNote event) {
+        String reason = event.cancelled() ? "cancelled" : "MQ_UNDELIVERED";
+        if (event.attemptId() != null) {
+            demoNoteService.markQuizAttemptFailed(event.conversationId(), event.attemptId(), reason);
+        } else {
+            demoNoteService.markFailed(event.conversationId(), reason);
+        }
+    }
 
     @Override
     public Set<VerlaAgentEventType> supportedTypes() {

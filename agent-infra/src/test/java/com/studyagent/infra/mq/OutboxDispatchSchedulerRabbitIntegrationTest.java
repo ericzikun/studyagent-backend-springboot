@@ -4,9 +4,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studyagent.service.application.verla.dispatch.AssignmentRunDispatchQueueEvents;
 import com.studyagent.service.application.verla.dispatch.CapabilityRunDispatchQueueEvents;
 import com.studyagent.service.domain.mq.MqOutbox;
-import com.studyagent.service.domain.mq.MqOutboxRepository;
-import com.studyagent.service.domain.verla.dispatch.AssignmentRunDispatchGate;
-import com.studyagent.service.domain.verla.dispatch.CapabilityRunDispatchGate;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -19,11 +16,10 @@ import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.amqp.support.converter.Jackson2JsonMessageConverter;
 
 import java.time.LocalDateTime;
-import java.util.Collections;
-import java.util.List;
+
 import java.util.UUID;
 
-import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.*;
 
 @EnabledIfSystemProperty(named = "rabbitmq.integration", matches = "true")
 class OutboxDispatchSchedulerRabbitIntegrationTest {
@@ -64,7 +60,8 @@ class OutboxDispatchSchedulerRabbitIntegrationTest {
 
     @Test
     void shouldRetryReturnedMessageFromRealRabbitMqBroker() {
-        FakeMqOutboxRepository repository = new FakeMqOutboxRepository();
+        var repository = mock(OutboxDispatchTransactions.class);
+        when(repository.admit(any())).thenReturn(OutboxDispatchTransactions.Admission.FIRST);
         RabbitTemplate rabbitTemplate = new RabbitTemplate(connectionFactory);
         rabbitTemplate.setMessageConverter(new Jackson2JsonMessageConverter());
         rabbitTemplate.setMandatory(true);
@@ -74,8 +71,6 @@ class OutboxDispatchSchedulerRabbitIntegrationTest {
                 repository,
                 rabbitTemplate,
                 new ObjectMapper(),
-                unlimitedAssignmentRunDispatchGate(),
-                unlimitedCapabilityRunDispatchGate(),
                 new AssignmentRunDispatchQueueEvents() {
                     @Override
                     public void notifyDeferred(MqOutbox message) {
@@ -97,13 +92,10 @@ class OutboxDispatchSchedulerRabbitIntegrationTest {
 
         scheduler.sendMessage(verlaCommand(exchangeName, "missing.routing.key"));
 
-        assertThat(repository.sentId).isNull();
-        assertThat(repository.retryId).isEqualTo(1001L);
-        assertThat(repository.retryError)
-                .contains("NO_ROUTE")
-                .contains("replyCode=312")
-                .contains("exchange=" + exchangeName)
-                .contains("routingKey=missing.routing.key");
+        verify(repository, never()).sent(any());
+        verify(repository).failed(argThat(m -> m.getId() == 1001L), argThat(error ->
+                error.contains("NO_ROUTE") && error.contains("replyCode=312")
+                && error.contains("exchange=" + exchangeName) && error.contains("routingKey=missing.routing.key")), eq(false));
     }
 
     private static MqOutbox verlaCommand(String exchange, String routingKey) {
@@ -128,144 +120,4 @@ class OutboxDispatchSchedulerRabbitIntegrationTest {
                 .build();
     }
 
-    private static class FakeMqOutboxRepository implements MqOutboxRepository {
-        Long sentId;
-        Long retryId;
-        String retryError;
-
-        @Override
-        public MqOutbox save(MqOutbox mqOutbox) {
-            return mqOutbox;
-        }
-
-        @Override
-        public MqOutbox findById(Long id) {
-            return null;
-        }
-
-        @Override
-        public MqOutbox findByEventId(String eventId) {
-            return null;
-        }
-
-        @Override
-        public List<MqOutbox> findPendingMessages(int limit, LocalDateTime currentTime) {
-            return Collections.emptyList();
-        }
-
-        @Override
-        public List<MqOutbox> claimPendingMessages(
-                int limit,
-                String workerId,
-                LocalDateTime currentTime,
-                LocalDateTime leaseUntil) {
-            return Collections.emptyList();
-        }
-
-        @Override
-        public MqOutbox claimMessage(
-                Long id,
-                String workerId,
-                LocalDateTime currentTime,
-                LocalDateTime leaseUntil) {
-            return null;
-        }
-
-        @Override
-        public void markAsSent(Long id) {
-            this.sentId = id;
-        }
-
-        @Override
-        public void markAsSent(Long id, String workerId) {
-            this.sentId = id;
-        }
-
-        @Override
-        public void markForRetry(Long id, String errorMessage, LocalDateTime nextRetryAt) {
-            this.retryId = id;
-            this.retryError = errorMessage;
-        }
-
-        @Override
-        public void markForRetry(Long id, String workerId, String errorMessage, LocalDateTime nextRetryAt) {
-            this.retryId = id;
-            this.retryError = errorMessage;
-        }
-
-        @Override
-        public void markAsFailed(Long id, String errorMessage) {
-        }
-
-        @Override
-        public void markAsFailed(Long id, String workerId, String errorMessage) {
-        }
-
-        @Override
-        public void releaseClaim(Long id, String workerId) {
-        }
-
-        @Override
-        public int countDeferredAssignmentRunAhead(Long id, LocalDateTime createdAt) {
-            return 0;
-        }
-
-        @Override
-        public int countDeferredCapabilityRunAhead(Long id, String action, LocalDateTime createdAt) {
-            return 0;
-        }
-
-        @Override
-        public Integer findLatestStatusBySessionIdAndActions(Long sessionId, List<String> actions) {
-            return null;
-        }
-    }
-
-    private static AssignmentRunDispatchGate unlimitedAssignmentRunDispatchGate() {
-        return new AssignmentRunDispatchGate() {
-            @Override
-            public boolean isEnabled() {
-                return false;
-            }
-
-            @Override
-            public int maxConcurrency() {
-                return 0;
-            }
-
-            @Override
-            public int activeCount() {
-                return 0;
-            }
-
-            @Override
-            public boolean canDispatchNow() {
-                return true;
-            }
-        };
-    }
-
-    private static CapabilityRunDispatchGate unlimitedCapabilityRunDispatchGate() {
-        return new CapabilityRunDispatchGate() {
-            @Override
-            public boolean isEnabled(String action) {
-                return false;
-            }
-
-            @Override
-            public int maxConcurrency(String action) {
-                return 0;
-            }
-
-            @Override
-            public int activeCount(String action) {
-                return 0;
-            }
-
-            @Override
-            public boolean canDispatchNow(String action) {
-                return true;
-            }
-        };
-    }
 }

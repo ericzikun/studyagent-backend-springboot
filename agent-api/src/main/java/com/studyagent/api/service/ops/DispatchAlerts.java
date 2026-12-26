@@ -15,6 +15,7 @@ import org.springframework.transaction.event.TransactionalEventListener;
 
 import java.time.Duration;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 
@@ -31,6 +32,10 @@ public class DispatchAlerts {
     @Value("${VERLA_DISPATCH_DETECTION_ALERT_MINUTES:60}") int detection;
     @Value("${VERLA_DISPATCH_HUMANIZER_ALERT_MINUTES:120}") int humanizer;
     @Value("${VERLA_DISPATCH_ALERT_REPEAT_MINUTES:60}") int repeat;
+
+    @Value("${VERLA_INBOX_GAP_ALERT_MINUTES:10}") int gapThreshold;
+    @Value("${VERLA_INBOX_GAP_REPEAT_MINUTES:60}") int gapRepeat;
+    @Value("${VERLA_INBOX_GAP_EXCLUSIONS:}") Set<String> excludedGaps = Set.of();
 
     public DispatchAlerts(JdbcTemplate db, VerlaSharedState shared, OpsAlertProperties ops,
                           RobotNotifyService robot, @Qualifier("opsAlertExecutor") Executor executor) {
@@ -85,17 +90,52 @@ public class DispatchAlerts {
             long age = ((Number) row.get("age_minutes")).longValue();
             if (age < threshold) continue;
             String key = "dispatch:long:" + ops.getEnv() + ":" + pool + ":" + row.get("session_id");
-            String owner = shared.claim(key, Duration.ofMinutes(repeat));
-            if (owner == null) continue;
-            try {
-                send(key + ":" + owner, "并发名额长期占用", pool + " Session " + row.get("session_id")
+            remind(key, repeat, "并发名额长期占用", pool + " Session " + row.get("session_id")
                         + " " + row.get("status") + "，已占用 " + age + " 分钟，阈值 " + threshold
                         + " 分钟，池占用 " + row.get("occupied") + "/" + row.get("max_concurrency")
                         + "。请核查 Python 执行状态及终态事件。");
-            } catch (RuntimeException ex) {
-                shared.release(key, owner);
-                log.warn("Long occupancy alert failed key={}", key, ex);
-            }
+        }
+    }
+
+    static final String GAP_SQL = """
+            SELECT g.*, COALESCE(NULLIF(s.feature_code,''),s.kind,'unknown') AS business
+            FROM (
+                SELECT i.session_id, c.next_expected_seq AS missing_seq,
+                       MIN(i.event_seq) AS first_seq, MAX(i.event_seq) AS last_seq, COUNT(*) AS backlog,
+                       TIMESTAMPDIFF(MINUTE,GREATEST(c.updated_at,MIN(i.received_at)),NOW()) AS age_minutes
+                FROM verla_event_inbox i
+                JOIN verla_event_cursor c ON c.session_id=i.session_id
+                WHERE i.status='READY' AND i.event_seq>c.next_expected_seq
+                  AND NOT EXISTS (SELECT 1 FROM verla_event_inbox e
+                                  WHERE e.session_id=i.session_id AND e.event_seq=c.next_expected_seq)
+                GROUP BY i.session_id,c.next_expected_seq,c.updated_at
+            ) g LEFT JOIN verla_sessions s ON s.id=g.session_id
+            """;
+
+    @Scheduled(fixedDelayString = "${VERLA_INBOX_GAP_SCAN_MINUTES:5}", timeUnit = TimeUnit.MINUTES)
+    public void scanGaps() {
+        if (!ops.isEnabled()) return;
+        for (var row : db.queryForList(GAP_SQL)) {
+            long age = ((Number) row.get("age_minutes")).longValue();
+            if (age < gapThreshold) continue;
+            String gap = ops.getEnv() + ":" + row.get("session_id") + ":" + row.get("missing_seq");
+            if (excludedGaps.contains(gap)) continue;
+            remind("inbox:gap:" + gap, gapRepeat, "事件序号缺口",
+                    row.get("business") + " Session " + row.get("session_id")
+                    + "，缺少序号 " + row.get("missing_seq") + "，READY " + row.get("first_seq")
+                    + "～" + row.get("last_seq") + " 共 " + row.get("backlog") + " 条，持续 " + age
+                    + " 分钟。请核查 Python Outbox、RabbitMQ 和 Java Inbox。");
+        }
+    }
+
+    private void remind(String key, int minutes, String title, String message) {
+        String owner = shared.claim(key, Duration.ofMinutes(minutes));
+        if (owner == null) return;
+        try {
+            send(key + ":" + owner, title, message);
+        } catch (RuntimeException ex) {
+            shared.release(key, owner);
+            log.warn("OPS reminder failed key={}", key, ex);
         }
     }
 

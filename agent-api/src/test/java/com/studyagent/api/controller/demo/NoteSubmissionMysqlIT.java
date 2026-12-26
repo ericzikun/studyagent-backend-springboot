@@ -22,6 +22,10 @@ import com.studyagent.infra.repository.demo.note.DemoNoteRepositoryImpl;
 import com.studyagent.infra.repository.mq.MqOutboxRepositoryImpl;
 import com.studyagent.infra.repository.verla.VerlaSessionRepositoryImpl;
 import com.studyagent.infra.repository.verla.VerlaTurnRepositoryImpl;
+import com.studyagent.common.verla.envelope.VerlaEventEnvelope;
+import com.studyagent.service.domain.verla.VerlaEventInbox;
+import com.studyagent.service.application.verla.handler.NoteEventHandler;
+import com.studyagent.service.application.demo.note.NoteBlogAudioPrefetchService;
 import com.studyagent.service.application.MqOutboxService;
 import com.studyagent.service.application.demo.*;
 import com.studyagent.service.application.demo.note.NoteBlogTtsService;
@@ -116,9 +120,11 @@ class NoteSubmissionMysqlIT {
             jdbc.update("insert into ledger(feature) values (?)", (String) call.getArgument(1));
             return new ConsumeResult(jdbc.queryForObject("select last_insert_id()", Long.class));
         });
+        doAnswer(call -> jdbc.update("UPDATE ledger SET refunded=1 WHERE id=? AND refunded=0",
+                call.getArgument(0, Long.class))).when(quota).refund(anyLong(), anyString());
         beans.registerSingleton("quota", quota);
         for (var type : List.of(VerlaConversationService.class, AnalyticsService.class, VerlaAttachmentRepository.class,
-                QuotaVipAccessService.class, UserRepository.class, NoteAccessService.class,
+                NoteBlogAudioPrefetchService.class, QuotaVipAccessService.class, UserRepository.class, NoteAccessService.class,
                 VerlaEditorPdfExportService.class, NoteBlogTtsService.class)) {
             beans.registerSingleton(type.getSimpleName(), mock(type));
         }
@@ -126,7 +132,7 @@ class NoteSubmissionMysqlIT {
         ctx.register(Transactions.class, OutboxImmediateDispatcher.class, SessionStateMachine.class, VerlaQuotaWordCounter.class,
                 DemoNoteRepositoryImpl.class, VerlaTurnRepositoryImpl.class, VerlaSessionRepositoryImpl.class,
                 MqOutboxRepositoryImpl.class, MqOutboxService.class, VerlaQuotaServiceImpl.class,
-                DemoNoteService.class, NoteVerlaCommandDispatcher.class, NoteSubmissionService.class, DemoNoteController.class);
+                NoteEventHandler.class, DemoNoteService.class, NoteVerlaCommandDispatcher.class, NoteSubmissionService.class, DemoNoteController.class);
         ctx.refresh();
         return ctx;
     }
@@ -148,7 +154,7 @@ class NoteSubmissionMysqlIT {
             }
             db.execute(ddl + ") engine=InnoDB");
         }
-        db.execute("create table ledger(id bigint auto_increment primary key, feature varchar(80)) engine=InnoDB");
+        db.execute("create table ledger(id bigint auto_increment primary key, feature varchar(80), refunded int default 0) engine=InnoDB");
         db.update("insert into demo_note_conversation(id,clerk_user_id,verla_conversation_id,status,note_md,quiz_json,note_version) "
                 + "values(1,'u',11,'completed','old',?,3)", QUIZ);
         db.update("update demo_note_conversation set attachment_object_id='previous', attachment_filename='old.pdf'");
@@ -315,5 +321,88 @@ class NoteSubmissionMysqlIT {
                 assertTrue(ex.getMessage().contains("正在生成"), ex.getMessage());
             }
         }
+    }
+
+    private void event(long session, String type, Map<String, Object> payload) {
+        context.getBean(NoteEventHandler.class).handle(
+                VerlaEventInbox.builder().sessionId(session).conversationId(11L).eventType(type).build(),
+                VerlaEventEnvelope.builder().eventType(type).payload(payload).build());
+    }
+
+    private String snapshot() {
+        return api.snapshot("u", "1").getData().getQuizAttemptJson();
+    }
+
+    private void lateGrade(long session, String oldId) {
+        event(session, "NOTE_EXTRAS_COMMIT", Map.of("attemptId", oldId, "quizAttemptJson",
+                "{\"attemptId\":\"" + oldId + "\",\"status\":\"GRADED\"}"));
+        event(session, "NOTE_EXTRAS_COMMIT", Map.of("quizAttemptJson", "{\"status\":\"GRADED\"}"));
+        event(session, "NOTE_FAILED", Map.of("mode", "quiz_grade", "attemptId", oldId));
+        event(session, "NOTE_CANCELLED", Map.of("mode", "quiz_grade", "attemptId", oldId));
+        event(session, "NOTE_CANCELLED", Map.of("mode", "quiz_grade"));
+    }
+
+    @Test
+    void previousGraderCannotOverwriteRedoOrSnapshot() throws Exception {
+        submit(api, "A");
+        var mapper = context.getBean(ObjectMapper.class);
+        String oldId = mapper.readTree(snapshot()).get("attemptId").asText();
+        api.clearQuizAttempt("u", "1");
+        lateGrade(1, oldId);
+        assertNull(snapshot());
+        submit(api, "B");
+        String current = snapshot();
+        String id = mapper.readTree(current).get("attemptId").asText();
+        assertNotEquals(oldId, id);
+        lateGrade(1, oldId);
+        assertEquals(current, snapshot());
+        String result = mapper.writeValueAsString(Map.of("attemptId", id, "status", "GRADED", "score", 92));
+        try (var other = start(schema)) {
+            var second = other.getBean(DemoNoteService.class);
+            var writer = java.util.concurrent.CompletableFuture.runAsync(() ->
+                    second.applyQuizAttemptResult(11L, result, id));
+            lateGrade(1, oldId);
+            writer.get(10, TimeUnit.SECONDS);
+        }
+        lateGrade(1, oldId);
+        assertEquals(mapper.readTree(result), mapper.readTree(snapshot()));
+        assertEquals(0, count("ledger"));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"note_infographic","exam_prep_infographic"})
+    void insufficientImageQuotaAllowsFirstNoteButRejectsRetry(String feature) {
+        var quota = context.getBean(QuotaDomainService.class);
+        when(quota.canConsume("u", feature, 1L)).thenReturn(false);
+        when(quota.getUserQuota("u", feature)).thenReturn(new com.studyagent.service.domain.quota.QuotaBalance(
+                feature, feature, "image", 0, 0, null, 0, null, 0, List.of(), 0, 0));
+        var req = first();
+        if (feature.equals("note_infographic")) req.setFeatures(List.of("infographic"));
+        api.generate("u", 1L, req);
+        assertEquals(1, count("demo_note_conversation WHERE infographic_status='QUOTA_EXHAUSTED'"));
+        db.update("UPDATE demo_note_conversation SET status='completed', note_md='text'");
+        assertThrows(com.studyagent.common.exception.InsufficientQuotaException.class,
+                () -> api.retryInfographic("u", "1", Map.of()));
+        commands(1);
+        assertEquals(0, count("ledger"));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"note_infographic","exam_prep_infographic"})
+    void imageRetryUsesOwnLedgerAndDelivery(String feature) {
+        db.update("UPDATE demo_note_conversation SET features=?, infographic_url='old', infographic_status='FAILED'",
+                feature.equals("note_infographic") ? "infographic" : "exam_prep,infographic");
+        api.retryInfographic("u", "1", Map.of("requestId", "img-a"));
+        assertEquals(1, count("demo_note_conversation WHERE infographic_url IS NULL"));
+        event(1, "NOTE_INFOGRAPHIC_STATUS", Map.of("status", "FAILED"));
+        event(1, "NOTE_FAILED", Map.of());
+        assertEquals(1, count("ledger WHERE refunded=1 AND feature='"+feature+"'"));
+        db.update("UPDATE demo_note_conversation SET status='completed'");
+        api.retryInfographic("u", "1", Map.of("requestId", "img-b"));
+        event(2, "NOTE_INFOGRAPHIC_STATUS", Map.of("status","READY","url","new"));
+        event(1, "NOTE_FAILED", Map.of());
+        assertEquals(1, count("demo_note_conversation WHERE infographic_url='new' AND infographic_status='READY'"));
+        assertEquals(1, count("verla_sessions s JOIN ledger l ON l.id=s.quota_ledger_id WHERE s.id=2 AND l.refunded=0 AND l.feature='"+feature+"'"));
+        assertEquals(1, count("ledger WHERE refunded=0"));
     }
 }

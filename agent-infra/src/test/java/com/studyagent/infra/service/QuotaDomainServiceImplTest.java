@@ -1520,12 +1520,14 @@ class QuotaDomainServiceImplTest {
         assertEquals(2L, compensationLedger.getAddonBalanceAfter());
     }
 
-    @Test
-    void refund_setsExactIdempotencyKey_onRefundLedger() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"task_create", "note_infographic", "exam_prep_infographic",
+            "ai_detection", "humanizer"})
+    void refund_setsExactIdempotencyKey_onRefundLedger(String feature) {
         QuotaLedgerEntity consumeLedger = new QuotaLedgerEntity();
         consumeLedger.setId(5L);
         consumeLedger.setClerkUserId("user_1");
-        consumeLedger.setFeatureCode("task_create");
+        consumeLedger.setFeatureCode(feature);
         consumeLedger.setLedgerType("consume");
         consumeLedger.setAmount(-1L);
         consumeLedger.setSourceType("verla_session");
@@ -1535,14 +1537,14 @@ class QuotaDomainServiceImplTest {
         UserAiQuotaEntity quota = new UserAiQuotaEntity();
         quota.setId(11L);
         quota.setClerkUserId("user_1");
-        quota.setFeatureCode("task_create");
+        quota.setFeatureCode(feature);
         quota.setFreeBalance(0L);
         quota.setPlanBalance(0L);
         quota.setPaidBalance(0L);
         quota.setVersion(1);
 
         when(quotaLedgerMapper.selectById(5L)).thenReturn(consumeLedger);
-        when(quotaLedgerMapper.selectOne(any(Wrapper.class))).thenReturn(null);
+        when(quotaLedgerMapper.selectOne(any(Wrapper.class))).thenReturn(null, new QuotaLedgerEntity());
         when(quotaLedgerAllocationMapper.selectList(any(Wrapper.class))).thenReturn(List.of());
         when(userAiQuotaMapper.selectOne(any(Wrapper.class))).thenReturn(quota);
         when(userAiQuotaMapper.updateById(any(UserAiQuotaEntity.class))).thenReturn(1);
@@ -1560,9 +1562,13 @@ class QuotaDomainServiceImplTest {
                 userSubscriptionMapper);
 
         service.refund(5L, "task_failed");
+        service.refund(5L, "repeated_failure");
+        verify(userAiQuotaMapper).updateById(any(UserAiQuotaEntity.class));
 
         ArgumentCaptor<QuotaLedgerEntity> ledgerCaptor = ArgumentCaptor.forClass(QuotaLedgerEntity.class);
         verify(quotaLedgerMapper).insert(ledgerCaptor.capture());
+        assertEquals(1L, ledgerCaptor.getValue().getFreeBalanceAfter());
+        assertEquals(feature, ledgerCaptor.getValue().getFeatureCode());
         assertEquals("refund:5", ledgerCaptor.getValue().getIdempotencyKey());
     }
 

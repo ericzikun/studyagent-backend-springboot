@@ -43,7 +43,11 @@ abstract class InboxFixture {
         }
         var beans = ctx.getBeanFactory();
         beans.registerSingleton("meters", new SimpleMeterRegistry());
-        beans.registerSingleton("progress", mock(AssignmentRuntimeProgressEstimator.class));
+        var progress = mock(AssignmentRuntimeProgressEstimator.class);
+        when(progress.enrichAssignmentRunPayload(any(), any(), any(), any()))
+                .thenAnswer(org.mockito.AdditionalAnswers.returnsSecondArg());
+        beans.registerSingleton("progress", progress);
+        beans.registerSingleton("sse", mock(com.studyagent.service.application.verla.sse.VerlaSsePublisher.class));
         var jdbc = beans.getBean(JdbcTemplate.class);
         // Record each call transactionally without a uniqueness constraint masking duplicate refunds.
         doAnswer(call -> jdbc.update("INSERT INTO refunds VALUES (?,?)", call.getArgument(0, Long.class),

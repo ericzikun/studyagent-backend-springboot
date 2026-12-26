@@ -863,6 +863,26 @@ class DemoNoteServiceTest {
     }
 
     @Test
+    void sameAttemptIsReusedUntilExplicitRedo() {
+        NoteConversation conv = draft();
+        conv.setQuizJson("{\"questions\":[{\"id\":\"q\",\"type\":\"short_answer\",\"question\":\"Q\"}]}");
+        when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(conv));
+        var first = service.submitQuizAttempt("user_1", NOTE_CONVERSATION_ID, Map.of("q", "first"), 10);
+        String saved = conv.getQuizAttemptJson();
+        var replay = service.submitQuizAttempt("user_1", NOTE_CONVERSATION_ID, Map.of("q", "second"), 20);
+        assertTrue(first.needsAiGrading());
+        assertFalse(replay.needsAiGrading());
+        assertEquals(first.attemptId(), replay.attemptId());
+        assertEquals(saved, conv.getQuizAttemptJson());
+        verify(repo).saveConversation(eq(conv), any());
+
+        service.clearQuizAttempt("user_1", NOTE_CONVERSATION_ID);
+        var next = service.submitQuizAttempt("user_1", NOTE_CONVERSATION_ID, Map.of("q", "second"), 20);
+        assertTrue(next.needsAiGrading());
+        assertFalse(first.attemptId().equals(next.attemptId()));
+    }
+
+    @Test
     void submit_objective_only_quiz_returns_graded_and_clear_resets_attempt() throws Exception {
         NoteConversation conv = draft();
         conv.setQuizJson("{\"questions\":["

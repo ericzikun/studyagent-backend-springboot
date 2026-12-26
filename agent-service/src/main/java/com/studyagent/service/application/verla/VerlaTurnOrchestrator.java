@@ -2149,7 +2149,13 @@ public class VerlaTurnOrchestrator {
         sessionRepository.save(s);
 
         TurnStatus curTurn = TurnStatus.valueOf(turn.getStatus());
-        if (curTurn == TurnStatus.CANCELLING) {
+        // Python can report cancellation before Java has received a cancel request.
+        boolean writing = "AI_DETECTION".equals(s.getFeatureCode()) || "AI_HUMANIZER".equals(s.getFeatureCode());
+        boolean ownsTurn = !writing || agentSessionId.equals(turn.getActiveSessionId());
+        if (ownsTurn && (curTurn == TurnStatus.CANCELLING || (writing && curTurn == TurnStatus.RUNNING_AGENT))) {
+            if (curTurn == TurnStatus.RUNNING_AGENT) {
+                curTurn = turnStateMachine.next(curTurn, TurnEvent.USER_CANCEL);
+            }
             TurnStatus nextTurn = turnStateMachine.next(curTurn, TurnEvent.CANCEL_CONFIRMED);
             turn.setStatus(nextTurn.name());
             turn.setEndedAt(LocalDateTime.now());

@@ -71,20 +71,26 @@ class DispatchMysqlIT {
         public void alert(OutboxDispatchTransactions.Exhausted event) { last = event; }
     }
 
-    private static DriverManagerDataSource source(String schema) {
+    static DriverManagerDataSource source(String schema) {
         return new DriverManagerDataSource("jdbc:mysql://127.0.0.1:" + System.getenv("DISPATCH_IT_PORT")
                 + "/" + schema + "?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC",
                 System.getenv().getOrDefault("DISPATCH_IT_USER", "root"), System.getenv().getOrDefault("DISPATCH_IT_PASSWORD", ""));
     }
 
     private static AnnotationConfigApplicationContext start(String schema, boolean initialize) throws Exception {
+        return start(schema, initialize, false);
+    }
+
+    static AnnotationConfigApplicationContext start(String schema, boolean initialize, boolean inbox) throws Exception {
         var ds = source(schema);
         var jdbc = new JdbcTemplate(ds);
         var config = new MybatisConfiguration();
         var factory = new MybatisSqlSessionFactoryBean();
         factory.setConfiguration(config);
         factory.setDataSource(ds);
-        var mappers = List.of(MqOutboxMapper.class, VerlaSessionMapper.class, VerlaTurnMapper.class);
+        var mappers = List.of(MqOutboxMapper.class, VerlaSessionMapper.class, VerlaTurnMapper.class,
+                com.studyagent.infra.mapper.verla.VerlaEventInboxMapper.class,
+                com.studyagent.infra.mapper.verla.VerlaEventCursorMapper.class);
         mappers.forEach(config::addMapper);
         var template = new SqlSessionTemplate(factory.getObject());
         var context = new AnnotationConfigApplicationContext();
@@ -125,6 +131,7 @@ class DispatchMysqlIT {
                 MqOutboxRepositoryImpl.class, SessionStateMachine.class, TurnStateMachine.class, MqOutboxService.class,
                 VerlaTurnOrchestrator.class, AssignmentRunDispatchGateImpl.class, CapabilityRunDispatchGateImpl.class,
                 NoteEventHandler.class, OutboxDispatchTransactions.class);
+        if (inbox) InboxFixture.configure(context, ds, initialize);
         context.refresh();
         return context;
     }

@@ -84,7 +84,7 @@ class InboxGapIT {
         a.scanGaps();
         String key = "verla:" + schema + ":inbox:gap:test:7:2";
         assertTrue(redis.getExpire(key) > 3500);
-        verify(robot).dispatch(eq(RobotNotifyRouteKind.OPS), anyString(), eq("dispatch"), eq("warning"),
+        verify(robot).dispatch(eq(RobotNotifyRouteKind.OPS), anyString(), eq("dispatch"), eq("warn"),
                 contains("[test]"), contains("AI_DETECTION Session 7，缺少序号 2，READY 3～53 共 51 条"), anyMap());
         assertEquals(51, db.queryForObject("SELECT COUNT(*) FROM verla_event_inbox WHERE status='READY'", Integer.class));
         assertEquals(2, db.queryForObject("SELECT next_expected_seq FROM verla_event_cursor", Integer.class));

@@ -145,6 +145,6 @@ public class DispatchAlerts {
             log.info("Dispatch alert dry-run {} {}", heading, message);
             return;
         }
-        robot.dispatch(RobotNotifyRouteKind.OPS, id, "dispatch", "warning", heading, message, Map.of("env", ops.getEnv()));
+        robot.dispatch(RobotNotifyRouteKind.OPS, id, "dispatch", "warn", heading, message, Map.of("env", ops.getEnv()));
     }
 }

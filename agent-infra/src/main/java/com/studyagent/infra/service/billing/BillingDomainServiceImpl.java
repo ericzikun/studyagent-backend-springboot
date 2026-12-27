@@ -879,8 +879,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                     "PAYMENT_RESOLUTION_REQUIRED",
                     "Resolve the existing subscription payment before changing plans");
         }
-        if (BLOCKING_SUBSCRIPTION_STATUSES.contains(userSubscription.getStatus())
-                && isRealStripeReference(userSubscription.getStripeSubscriptionId())) {
+        if (hasBlockingStripeSubscription(userSubscription)) {
             rejectUnsupportedPaidPlanTarget(userSubscription, plan);
             return createManualUpgradeCheckout(
                     clerkUserId,
@@ -2557,6 +2556,12 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 || isRealStripeReference(order.getStripeSubscriptionId());
     }
 
+    static boolean hasBlockingStripeSubscription(UserSubscriptionEntity current) {
+        return current != null && current.getStatus() != null
+                && BLOCKING_SUBSCRIPTION_STATUSES.contains(current.getStatus())
+                && isRealStripeReference(current.getStripeSubscriptionId());
+    }
+
     private static boolean isRealStripeReference(String value) {
         // manual_sub_ / manual_comp: / manual_cus_ 都是后台手动开通的占位 ID，不是 Stripe 对象。
         return hasText(value) && !value.startsWith("mock_") && !value.startsWith("manual_");
@@ -3140,11 +3145,15 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         if (current == null) {
             throw new BillingDomainException("SUBSCRIPTION_NOT_FOUND", "User subscription not found");
         }
-        // One-time Pro Trial never uses Subscription Schedule conversion.
-        if (IntroTrialPlans.isOneTimeProTrialPlanCode(current.getPlanCode())) {
+        // A delayed initial Checkout cannot schedule a different or already converted subscription.
+        if (!stripeSubscriptionId.equals(current.getStripeSubscriptionId())
+                || IntroTrialPlans.isOneTimeProTrialPlanCode(current.getPlanCode())
+                || IntroTrialPlans.PHASE_STANDARD.equals(current.getSubscriptionPhase())) {
             return;
         }
         markIntroTrialUsed(current, stripeCustomerId);
+        // The trial was consumed even if the customer canceled before Checkout arrived.
+        if (Boolean.TRUE.equals(current.getCancelAtPeriodEnd())) return;
         ensureIntroTrialConversionSchedule(current, stripeSubscriptionId);
     }
 

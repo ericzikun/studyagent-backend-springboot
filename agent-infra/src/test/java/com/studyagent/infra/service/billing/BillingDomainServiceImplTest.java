@@ -5314,6 +5314,45 @@ class BillingDomainServiceImplTest {
         field.set(service, value);
     }
 
+    @Test
+    void canceledTrialCheckoutRecordsUsageWithoutRebuildingConversion() {
+        var service = new TestBillingDomainService();
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "introTrialEnabled", true);
+        var current = new UserSubscriptionEntity();
+        current.setId(88L);
+        current.setClerkUserId("user_1");
+        current.setStripeSubscriptionId("sub_trial");
+        current.setStripeCustomerId("cus_trial");
+        current.setPlanCode("pro_trial_to_monthly");
+        current.setStatus("active");
+        current.setCancelAtPeriodEnd(true);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
+
+        service.fulfillIntroTrialSubscription("user_1", "cus_trial", "sub_trial");
+
+        assertNotNull(current.getIntroTrialUsedAt());
+        assertNotNull(service.lastCustomerUpdateParams);
+        assertEquals(0, service.createdSchedules);
+        assertEquals(0, service.updatedSchedules);
+        assertEquals(Boolean.TRUE, current.getCancelAtPeriodEnd());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"sub_new,intro", "sub_trial,standard"})
+    void oldTrialFulfillmentDoesNotTouchReplacementOrConvertedPlan(String subscription, String phase) {
+        var service = new TestBillingDomainService();
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "introTrialEnabled", true);
+        var current = new UserSubscriptionEntity();
+        current.setStripeSubscriptionId(subscription);
+        current.setSubscriptionPhase(phase);
+        current.setPlanCode("standard".equals(phase) ? "pro_monthly" : "pro_trial_to_monthly");
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
+        service.fulfillIntroTrialSubscription("user_1", "cus_trial", "sub_trial");
+        assertNull(service.lastCustomerUpdateParams);
+        assertEquals(0, service.createdSchedules);
+        assertEquals(0, service.updatedSchedules);
+    }
+
     private class TestBillingDomainService extends BillingDomainServiceImpl {
         private int checkoutAttempts;
         private int portalAttempts;

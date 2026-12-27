@@ -981,7 +981,8 @@ class StripeBillingWebhookServiceTest {
         current.setStripeSubscriptionId("sub_current");
         current.setStripeScheduleId("sched_new");
         current.setPendingPlanCode("plus_monthly");
-        when(userSubscriptionMapper.selectByStripeSubscriptionIdForUpdate("sub_current")).thenReturn(current);
+        when(userSubscriptionMapper.selectByStripeSubscriptionId("sub_current")).thenReturn(current);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
         var webhook = org.mockito.Mockito.spy(service());
         var remote = new Subscription();
         remote.setId("sub_current");
@@ -994,12 +995,43 @@ class StripeBillingWebhookServiceTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "active", "not_started", "released", "canceled", "aborted", "completed"})
+    void scheduleRechecksSubscriptionAfterWaitingForCancellation(String status) throws Exception {
+        var before = activeSubscription();
+        before.setStripeScheduleId("sched_old");
+        var after = activeSubscription();
+        after.setStripeSubscriptionId("sub_replacement");
+        after.setStripeScheduleId("sched_new");
+        after.setPendingPlanCode("plus_monthly");
+        when(userSubscriptionMapper.selectByStripeSubscriptionId("sub_active")).thenReturn(before);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(after);
+        var event = new SubscriptionSchedule();
+        event.setId("sched_old");
+        if ("released".equals(status)) event.setReleasedSubscription("sub_active");
+        else event.setSubscription("sub_active");
+        event.setStatus(status);
+
+        var webhook = org.mockito.Mockito.spy(service());
+        webhook.handleSubscriptionScheduleEvent(event);
+
+        var locks = org.mockito.Mockito.inOrder(userSubscriptionMapper);
+        locks.verify(userSubscriptionMapper).selectByStripeSubscriptionId("sub_active");
+        locks.verify(userSubscriptionMapper).selectByUserForUpdate("user_1");
+        verify(webhook, never()).retrieveStripeSubscription(any());
+        verify(userSubscriptionMapper, never()).update(isNull(), any());
+        assertEquals("sched_new", after.getStripeScheduleId());
+        assertEquals("plus_monthly", after.getPendingPlanCode());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"released", "canceled", "aborted", "completed"})
     void terminalScheduleCannotClearDifferentBinding(String status) {
         var current = activeSubscription();
         current.setStripeScheduleId("sched_new");
         current.setPendingPlanCode("basic_monthly");
-        when(userSubscriptionMapper.selectByStripeSubscriptionIdForUpdate("sub_active")).thenReturn(current);
+        when(userSubscriptionMapper.selectByStripeSubscriptionId("sub_active")).thenReturn(current);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
         var old = new SubscriptionSchedule();
         old.setId("sched_old");
         old.setStatus(status);
@@ -1021,7 +1053,8 @@ class StripeBillingWebhookServiceTest {
         var current = activeSubscription();
         current.setStripeScheduleId("sched_old");
         current.setPendingEffectiveAt(LocalDateTime.of(2026, 1, 1, 0, 0));
-        when(userSubscriptionMapper.selectByStripeSubscriptionIdForUpdate("sub_active")).thenReturn(current);
+        when(userSubscriptionMapper.selectByStripeSubscriptionId("sub_active")).thenReturn(current);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
         var webhook = org.mockito.Mockito.spy(service());
         var remote = new Subscription();
         remote.setId("sub_active");
@@ -1182,7 +1215,8 @@ class StripeBillingWebhookServiceTest {
         marker.setSubscription(null);
         marker.setReleasedSubscription("sub_current");
         webhook.handleSubscriptionScheduleEvent(marker);
-        verify(userSubscriptionMapper).selectByStripeSubscriptionIdForUpdate("sub_current");
+        verify(userSubscriptionMapper).selectByStripeSubscriptionId("sub_current");
+        verify(userSubscriptionMapper, never()).selectByUserForUpdate(any());
     }
 
     @Test
@@ -1495,14 +1529,21 @@ class StripeBillingWebhookServiceTest {
                 any(), any(), any());
     }
 
-    @Test
-    void scheduleReleaseCannotOverwriteCancellationCommittedWhileCallbackWaits() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "customer.subscription.updated,true,true",
+            "customer.subscription.created,true,true",
+            "customer.subscription.created,false,true",
+            "customer.subscription.created,false,false"
+    })
+    void subscriptionEventCannotOverwriteCancellationCommittedWhileCallbackWaits(
+            String type, boolean alreadyBound, boolean ownerInEvent) throws Exception {
         var current = activeSubscription();
         current.setStripeSubscriptionId("sub_active");
         current.setCancelAtPeriodEnd(false);
         var locked = new AtomicBoolean();
-        org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectByStripeSubscriptionId("sub_active"))
-                .thenReturn(current);
+        when(userSubscriptionMapper.selectByStripeSubscriptionId("sub_active"))
+                .thenReturn(alreadyBound ? current : null);
         when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenAnswer(call -> {
             // The cancel request holds this row from schedule release through Stripe confirmation.
             if (locked.compareAndSet(false, true)) current.setCancelAtPeriodEnd(true);
@@ -1525,13 +1566,64 @@ class StripeBillingWebhookServiceTest {
         }).when(handler).retrieveStripeSubscription("sub_active");
         var event = com.stripe.net.ApiResource.GSON.fromJson("""
                 {"id":"evt_release","object":"event","created":1781696510,"api_version":"2023-10-16",
-                 "type":"customer.subscription.updated","data":{"object":{"id":"sub_active",
-                 "object":"subscription","cancel_at_period_end":false,"metadata":{"clerk_user_id":"user_1"}}}}
-                """, Event.class);
+                 "type":"%s","data":{"object":{"id":"sub_active",
+                 "object":"subscription","cancel_at_period_end":false,"metadata":%s}}}
+                """.formatted(type, ownerInEvent ? "{\"clerk_user_id\":\"user_1\"}" : "{}"), Event.class);
         invokeHandle(handler, event);
         assertEquals(Boolean.TRUE, current.getCancelAtPeriodEnd());
         assertNull(current.getStripeScheduleId());
-        verify(handler).retrieveStripeSubscription("sub_active");
+        verify(handler, org.mockito.Mockito.times(alreadyBound || ownerInEvent ? 1 : 2))
+                .retrieveStripeSubscription("sub_active");
+    }
+
+    @Test
+    void firstCreatedEventCanBindAnUnsubscribedCustomer() throws Exception {
+        var current = new UserSubscriptionEntity();
+        current.setId(88L);
+        current.setClerkUserId("user_1");
+        current.setStatus("free");
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
+        var plan = new SubscriptionPlanEntity();
+        plan.setPlanCode("pro_monthly");
+        plan.setBillingInterval("month");
+        plan.setTier("pro");
+        when(subscriptionPlanMapper.selectOne(any())).thenReturn(plan);
+        var handler = org.mockito.Mockito.spy(service());
+        var event = com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"evt_first","object":"event","created":1781696510,"api_version":"2023-10-16",
+                 "type":"customer.subscription.created","data":{"object":{"id":"sub_new",
+                 "object":"subscription","metadata":{"clerk_user_id":"user_1"}}}}
+                """, Event.class);
+        var remote = com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"sub_new","status":"active","customer":"cus_new","currency":"sgd",
+                 "current_period_start":1781696510,"current_period_end":1784288510,
+                 "metadata":{"clerk_user_id":"user_1"},"items":{"data":[{"price":{"id":"price_pro"}}]}}
+                """, Subscription.class);
+        org.mockito.Mockito.doReturn(remote).when(handler).retrieveStripeSubscription("sub_new");
+        invokeHandle(handler, event);
+        assertEquals("sub_new", current.getStripeSubscriptionId());
+        assertEquals("pro_monthly", current.getPlanCode());
+        assertEquals("active", current.getStatus());
+    }
+
+    @Test
+    void lateCreatedEventCannotMoveTheNewSubscriptionsWatermark() throws Exception {
+        var current = activeSubscription();
+        current.setStripeScheduleId("sched_new");
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
+        var event = com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"evt_old","object":"event","created":1781696510,"api_version":"2023-10-16",
+                 "type":"customer.subscription.created","data":{"object":{"id":"sub_old",
+                 "object":"subscription","metadata":{"clerk_user_id":"user_1"}}}}
+                """, Event.class);
+        var handler = org.mockito.Mockito.spy(service());
+        org.mockito.Mockito.lenient().doThrow(new AssertionError("unrelated subscription"))
+                .when(handler).retrieveStripeSubscription("sub_old");
+        invokeHandle(handler, event);
+        verify(handler, never()).retrieveStripeSubscription(any());
+        verify(userSubscriptionMapper, never()).update(isNull(), any());
+        assertEquals("sub_active", current.getStripeSubscriptionId());
+        assertEquals("sched_new", current.getStripeScheduleId());
     }
 
     @Test
@@ -3757,8 +3849,151 @@ class StripeBillingWebhookServiceTest {
     }
 
     @Test
+    void originalPaidCheckoutCannotOverwriteLaterDowngradeDuringSettlement() throws Exception {
+        var f = downgradeFixture("month", "year", "subscription_update", 10999, true);
+        f.current().setStatus("active");
+        var session = new Session();
+        session.setId("cs_initial");
+        session.setSubscription("sub_due");
+        session.setCustomer("cus_due");
+        session.setPaymentStatus("paid");
+        session.setMetadata(Map.of("purchase_type", "subscription", "clerk_user_id", "user_1",
+                "plan_code", "pro_monthly"));
+        try (var stripe = org.mockito.Mockito.mockStatic(Subscription.class)) {
+            stripe.when(() -> Subscription.retrieve("sub_due")).thenReturn(f.subscription());
+            invokeHandleCheckoutCompleted(f.handler(), session);
+        }
+        verify(userSubscriptionMapper).update(isNull(), any());
+        assertEquals("pro_monthly", f.current().getPlanCode());
+        assertEquals("basic_yearly", f.current().getPendingPlanCode());
+        assertEquals("sub_sched_due", f.current().getStripeScheduleId());
+        org.junit.jupiter.api.Assertions.assertNotNull(f.current().getPendingEffectiveAt());
+    }
+
+    @Test
+    void paidTrialCheckoutAfterInvoiceStillFulfillsTrial() throws Exception {
+        var current = activeSubscription();
+        current.setId(88L);
+        current.setTier("pro");
+        current.setPlanCode(IntroTrialPlans.PRO_TRIAL_PLAN_CODE_MONTHLY);
+        current.setCancelAtPeriodEnd(false);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
+        var plan = new SubscriptionPlanEntity();
+        plan.setTier("pro");
+        plan.setPlanCode(current.getPlanCode());
+        plan.setStripePriceId("price_trial");
+        when(subscriptionPlanMapper.selectOne(any())).thenReturn(plan);
+        var billing = org.mockito.Mockito.mock(BillingDomainService.class);
+        when(billingDomainServiceProvider.getIfAvailable()).thenReturn(billing);
+        var remote = com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"sub_active","customer":"cus_trial","status":"active","currency":"sgd",
+                 "metadata":{"clerk_user_id":"user_1"},"current_period_start":1803643200,
+                 "current_period_end":1804248000,"items":{"data":[{"price":{"id":"price_trial",
+                 "recurring":{"interval":"week"}}}]}}
+                """, Subscription.class);
+        remote.setCancelAtPeriodEnd(false);
+        var session = new Session();
+        session.setId("cs_trial");
+        session.setSubscription("sub_active");
+        session.setCustomer("cus_trial");
+        session.setPaymentStatus("paid");
+        session.setMetadata(Map.of("purchase_type", IntroTrialPlans.PURCHASE_TYPE_INTRO_TRIAL,
+                "clerk_user_id", "user_1", "plan_code", current.getPlanCode()));
+        try (var stripe = org.mockito.Mockito.mockStatic(Subscription.class)) {
+            stripe.when(() -> Subscription.retrieve("sub_active")).thenReturn(remote);
+            invokeHandleCheckoutCompleted(service(), session);
+        }
+        verify(billing).fulfillIntroTrialSubscription("user_1", "cus_trial", "sub_active");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "paid,sub_old,active", "unpaid,sub_old,active", "unpaid,sub_active,active",
+            "unpaid,,active", "unpaid,sub_active,trialing", "paid,sub_old,past_due",
+            "paid,sub_old,incomplete", "unpaid,sub_active,paused", "paid,sub_old,unpaid"
+    })
+    void staleCheckoutCannotMutateMembershipOrRunFulfillment(
+            String payment, String subscription, String status) throws Exception {
+        var current = activeSubscription();
+        current.setId(88L);
+        current.setStripeCustomerId("cus_same");
+        current.setStatus(status);
+        current.setPlanCode("plus_yearly");
+        current.setStripeScheduleId("sched_current");
+        current.setPendingPlanCode("basic_yearly");
+        current.setPendingEffectiveAt(LocalDateTime.parse("2028-01-01T00:00:00"));
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
+        var session = new Session();
+        session.setId("cs_initial");
+        session.setCustomer("cus_same");
+        session.setSubscription(subscription);
+        session.setPaymentStatus(payment);
+        session.setMetadata(Map.of("purchase_type", "subscription", "clerk_user_id", "user_1",
+                "plan_code", "plus_yearly"));
+        try (var stripe = org.mockito.Mockito.mockStatic(Subscription.class)) {
+            invokeHandleCheckoutCompleted(service(), session);
+            stripe.verifyNoInteractions();
+        }
+        verify(userSubscriptionMapper, never()).update(isNull(), any());
+        verify(userSubscriptionMapper, never()).insert(any(UserSubscriptionEntity.class));
+        org.mockito.Mockito.verifyNoInteractions(billingDomainServiceProvider, billingQuotaGateway);
+        if (subscription == null) {
+            verify(rechargeOrderMapper, never()).update(isNull(), any());
+        } else {
+            var link = ArgumentCaptor.forClass(LambdaUpdateWrapper.class);
+            verify(rechargeOrderMapper).update(isNull(), link.capture());
+            String where = link.getValue().getSqlSegment();
+            assertTrue(where.contains("clerk_user_id") && where.contains("stripe_session_id"));
+            assertTrue(where.contains("stripe_subscription_id IS NULL"));
+            assertFalse(link.getValue().getSqlSet().contains("status"));
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "free,", "canceled,sub_old", "incomplete_expired,sub_old", "active,manual_sub_1",
+            "incomplete,sub_new"
+    })
+    void paidCheckoutLocksUserBeforeLinkingSubscriptionAndOrder(String status, String previousId) throws Exception {
+        var current = new UserSubscriptionEntity();
+        current.setId(88L);
+        current.setClerkUserId("user_1");
+        current.setStatus(status);
+        current.setStripeSubscriptionId(previousId);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
+        var plan = new SubscriptionPlanEntity();
+        plan.setPlanCode("pro_monthly");
+        plan.setTier("pro");
+        plan.setBillingInterval("month");
+        plan.setStripePriceId("price_pro");
+        when(subscriptionPlanMapper.selectOne(any())).thenReturn(plan);
+        var remote = com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"sub_new","customer":"cus_new","status":"active","currency":"sgd",
+                 "metadata":{"clerk_user_id":"user_1"},"current_period_start":1803643200,
+                 "current_period_end":1806062400,"items":{"data":[{"price":{"id":"price_pro"}}]}}
+                """, Subscription.class);
+        var session = new Session();
+        session.setId("cs_initial");
+        session.setSubscription("sub_new");
+        session.setCustomer("cus_new");
+        session.setPaymentStatus("paid");
+        session.setMetadata(Map.of("purchase_type", "subscription", "clerk_user_id", "user_1",
+                "plan_code", "pro_monthly"));
+        try (var stripe = org.mockito.Mockito.mockStatic(Subscription.class)) {
+            stripe.when(() -> Subscription.retrieve("sub_new")).thenReturn(remote);
+            invokeHandleCheckoutCompleted(service(), session);
+        }
+        var writes = org.mockito.Mockito.inOrder(userSubscriptionMapper, rechargeOrderMapper);
+        writes.verify(userSubscriptionMapper).selectByUserForUpdate("user_1");
+        writes.verify(userSubscriptionMapper).update(isNull(), any());
+        writes.verify(rechargeOrderMapper).update(isNull(), any());
+        verify(userSubscriptionMapper, never()).insert(any(UserSubscriptionEntity.class));
+        assertEquals("sub_new", current.getStripeSubscriptionId());
+    }
+
+    @Test
     void checkoutCompletedForUnpaidInitialSubscriptionDoesNotCreatePendingPlanForNewUser() throws Exception {
-        when(userSubscriptionMapper.selectOne(any())).thenReturn(null);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(null);
 
         Session session = new Session();
         session.setId("cs_test_unpaid");
@@ -4019,7 +4254,7 @@ class StripeBillingWebhookServiceTest {
         existing.setTier("free");
         existing.setStatus("free");
 
-        when(userSubscriptionMapper.selectOne(any())).thenReturn(existing);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(existing);
 
         Session session = new Session();
         session.setId("cs_test_unpaid_existing");
@@ -5213,7 +5448,7 @@ class StripeBillingWebhookServiceTest {
         released.setStatus("released");
         remote.setSchedule(null);
         remote.setCancelAtPeriodEnd(true);
-        when(userSubscriptionMapper.selectByStripeSubscriptionIdForUpdate("sub_due")).thenReturn(current);
+        when(userSubscriptionMapper.selectByStripeSubscriptionId("sub_due")).thenReturn(current);
         f.handler().handleSubscriptionScheduleEvent(released);
         var target = new SubscriptionPlanEntity();
         target.setPlanCode("basic_yearly");

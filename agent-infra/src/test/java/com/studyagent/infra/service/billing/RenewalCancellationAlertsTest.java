@@ -17,7 +17,7 @@ class RenewalCancellationAlertsTest {
     @BeforeEach void init() {
         db = new JdbcTemplate(new DriverManagerDataSource("jdbc:h2:mem:"+UUID.randomUUID()+";MODE=MySQL;DB_CLOSE_DELAY=-1"));
         db.execute("CREATE TABLE renewal_cancellation_tasks(invoice_id varchar(255) primary key, subscription_id varchar(255), clerk_user_id varchar(255), attempts int, next_run_at timestamp, last_error varchar(160), created_at timestamp, updated_at timestamp)");
-        db.execute("CREATE TABLE user_subscriptions(clerk_user_id varchar(255),stripe_subscription_id varchar(255), current_period_end timestamp,current_period_time_zone varchar(64))");
+        db.execute("CREATE TABLE user_subscriptions(clerk_user_id varchar_ignorecase(255),stripe_subscription_id varchar_ignorecase(255), current_period_end timestamp,current_period_time_zone varchar(64))");
         db.execute("CREATE TABLE renewal_cancellation_alerts(id bigint auto_increment primary key, invoice_id varchar(255), task_created_at timestamp, opened_at bigint, stage int default 0, urgent_sent boolean default false, failures int default 0, next_check bigint, lease_token varchar(36), last_error varchar(80), unique(invoice_id,task_created_at))");
         db.update("INSERT INTO renewal_cancellation_tasks VALUES ('in_a','sub_a','user_a',10,NULL,'BillingDomainException',?,?)",
                 java.sql.Timestamp.from(Instant.ofEpochSecond(start-600)),java.sql.Timestamp.from(Instant.ofEpochSecond(start)));
@@ -81,6 +81,18 @@ class RenewalCancellationAlertsTest {
         db.update("UPDATE user_subscriptions SET stripe_subscription_id='sub_new'");
         alerts.scan(start,n->{assertNull(n.periodEnd());messages.add(n.kind().name());return true;});
         assertEquals(List.of("URGENT"),messages);
+    }
+
+    @Test void caseInsensitiveUserTableCannotSupplyAnotherAccountsDeadline() {
+        db.update("UPDATE user_subscriptions SET clerk_user_id='user_A'");
+        scan(0);
+        assertEquals(List.of("URGENT"), messages);
+    }
+
+    @Test void caseInsensitiveUserTableCannotSupplyAnotherSubscriptionsDeadline() {
+        db.update("UPDATE user_subscriptions SET stripe_subscription_id='sub_A'");
+        scan(0);
+        assertEquals(List.of("URGENT"), messages);
     }
 
     @Test void oneUrgentAlertCoversACoincidentReminder() {

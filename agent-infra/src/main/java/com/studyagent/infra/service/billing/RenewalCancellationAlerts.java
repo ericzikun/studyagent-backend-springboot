@@ -27,8 +27,8 @@ public class RenewalCancellationAlerts {
 
     private record Alert(long id, String invoice, long opened, int stage, boolean urgentSent,
                          int failures, String user, String subscription, int attempts,
-                         boolean pending, Long periodEnd) {
-        Kind due(long now) {
+                         boolean pending) {
+        Kind due(long now, Long periodEnd) {
             if (subscription == null) return Kind.CLOSED;
             if (!pending) return null;
             if (stage < 3 && now >= opened + 86400) return Kind.ESCALATION;
@@ -73,29 +73,38 @@ public class RenewalCancellationAlerts {
         }
     }
 
+    // Legacy user tables and the task table can use different MySQL collations.
+    // Bind both identifiers as parameters, then require exact case even on case-insensitive columns.
+    private Long periodEnd(Alert alert) {
+        if (alert.subscription() == null || !alert.pending()) return null;
+        return jdbc.query("""
+                SELECT clerk_user_id, stripe_subscription_id, current_period_end, current_period_time_zone
+                FROM user_subscriptions WHERE clerk_user_id=? AND stripe_subscription_id=?
+                """, rs -> {
+            if (!rs.next() || !alert.user().equals(rs.getString("clerk_user_id"))
+                    || !alert.subscription().equals(rs.getString("stripe_subscription_id"))) return null;
+            LocalDateTime end = rs.getObject("current_period_end", LocalDateTime.class);
+            var zone = BillingPeriodTimes.zoneOrNull(rs.getString("current_period_time_zone"));
+            return end == null || zone == null ? null : BillingPeriodTimes.epoch(end, zone);
+        }, alert.user(), alert.subscription());
+    }
+
     private void dispatch(long id, String token, long now, Predicate<Notice> deliver) {
         var rows = jdbc.query("""
                 SELECT a.invoice_id,a.opened_at,a.stage,a.urgent_sent,a.failures,
-                       t.clerk_user_id,t.subscription_id,t.attempts,t.next_run_at,
-                       u.current_period_end,u.current_period_time_zone
+                       t.clerk_user_id,t.subscription_id,t.attempts,t.next_run_at
                 FROM renewal_cancellation_alerts a
                 LEFT JOIN renewal_cancellation_tasks t
                   ON a.invoice_id=t.invoice_id AND a.task_created_at=t.created_at
-                LEFT JOIN user_subscriptions u
-                  ON u.clerk_user_id=t.clerk_user_id AND u.stripe_subscription_id=t.subscription_id
                 WHERE a.id=? AND a.lease_token=?
-                """, (rs,n) -> {
-            LocalDateTime end = rs.getObject("current_period_end", LocalDateTime.class);
-            var zone = BillingPeriodTimes.zoneOrNull(rs.getString("current_period_time_zone"));
-            return new Alert(id, rs.getString("invoice_id"), rs.getLong("opened_at"), rs.getInt("stage"),
+                """, (rs,n) -> new Alert(id, rs.getString("invoice_id"), rs.getLong("opened_at"), rs.getInt("stage"),
                     rs.getBoolean("urgent_sent"), rs.getInt("failures"), rs.getString("clerk_user_id"),
                     rs.getString("subscription_id"), rs.getInt("attempts"),
-                    rs.getInt("attempts") >= 10 && rs.getTimestamp("next_run_at") == null,
-                    end == null || zone == null ? null : BillingPeriodTimes.epoch(end, zone));
-        }, id, token);
+                    rs.getInt("attempts") >= 10 && rs.getTimestamp("next_run_at") == null), id, token);
         if (rows.isEmpty()) return;
         Alert a = rows.get(0);
-        Kind kind = a.due(now);
+        Long periodEnd = periodEnd(a);
+        Kind kind = a.due(now, periodEnd);
         if (kind == null) {
             jdbc.update("UPDATE renewal_cancellation_alerts SET lease_token=NULL,next_check=? WHERE id=? AND lease_token=?",
                     now + 60, id, token);
@@ -104,7 +113,7 @@ public class RenewalCancellationAlerts {
 
         // Do not announce closure for a case the group never saw.
         if (kind != Kind.CLOSED || a.stage() > 0) {
-            Notice notice = new Notice(id, kind, a.user(), a.subscription(), a.invoice(), a.attempts(), a.periodEnd());
+            Notice notice = new Notice(id, kind, a.user(), a.subscription(), a.invoice(), a.attempts(), periodEnd);
             boolean accepted;
             try {
                 accepted = deliver.test(notice);

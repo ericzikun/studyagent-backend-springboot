@@ -5580,7 +5580,8 @@ class BillingDomainServiceImplTest {
         }
 
         @Override
-        Subscription updateStripeSubscription(Subscription subscription, SubscriptionUpdateParams params) {
+        Subscription updateStripeSubscription(Subscription subscription, SubscriptionUpdateParams params)
+                throws com.stripe.exception.StripeException {
             lastSubscriptionUpdateParams = params;
             if (params.getCancelAtPeriodEnd() != null) {
                 subscription.setCancelAtPeriodEnd((Boolean) params.getCancelAtPeriodEnd());
@@ -5951,7 +5952,8 @@ class BillingDomainServiceImplTest {
             }
 
             @Override
-            Subscription updateStripeSubscription(Subscription sub, SubscriptionUpdateParams params) {
+            Subscription updateStripeSubscription(Subscription sub, SubscriptionUpdateParams params)
+                    throws com.stripe.exception.StripeException {
                 return readTimeout ? super.updateStripeSubscription(sub, params) : sub;
             }
         };
@@ -6177,6 +6179,9 @@ class BillingDomainServiceImplTest {
         boolean paymentWins;
         boolean crossBoundary;
         boolean loseCancellationResponse;
+        int updates;
+        boolean losePreferenceResponse;
+        boolean unconfirmedPreference;
         final TestBillingDomainService service = new TestBillingDomainService() {
             @Override
             protected long resolveBusinessNowEpoch(Subscription sub) {
@@ -6184,9 +6189,18 @@ class BillingDomainServiceImplTest {
             }
 
             @Override
-            Subscription updateStripeSubscription(Subscription sub, SubscriptionUpdateParams params) {
+            Subscription updateStripeSubscription(Subscription sub, SubscriptionUpdateParams params)
+                    throws com.stripe.exception.StripeException {
+                updates++;
                 if (crossBoundary) sub.setLatestInvoice("in_due");
-                return super.updateStripeSubscription(sub, params);
+                if (unconfirmedPreference) {
+                    var reply = new Subscription();
+                    reply.setCancelAtPeriodEnd(true);
+                    return reply;
+                }
+                var updated = super.updateStripeSubscription(sub, params);
+                if (losePreferenceResponse) throw new com.stripe.exception.ApiConnectionException("preference response lost");
+                return updated;
             }
 
             @Override
@@ -6244,6 +6258,7 @@ class BillingDomainServiceImplTest {
 
         RenewalFixture(boolean scheduled) throws Exception {
             service.renewalTasks = org.mockito.Mockito.mock(RenewalCancellationTasks.class);
+            org.mockito.Mockito.lenient().when(service.renewalTasks.lockClaim(any())).thenReturn(true);
             setStripeSecretKey(service, "sk_test_123");
             current.setStripeCustomerId("cus_due");
             current.setCurrentPeriodTimeZone("UTC");
@@ -6490,6 +6505,172 @@ class BillingDomainServiceImplTest {
         assertEquals("free", f.current.getTier());
         assertNull(f.current.getPendingPlanCode());
         verify(f.service.renewalTasks).finished("user_1", "sub_due", "in_due");
+    }
+
+
+    /** Exercise the actual task row and transaction proxy, including a worker waiting on a user lock. */
+    private class PaidRace extends RenewalFixture {
+        final org.springframework.jdbc.core.JdbcTemplate db;
+        final RenewalCancellationTasks.Task task = new RenewalCancellationTasks.Task("user_1", "sub_due", "in_due", 0);
+
+        PaidRace() throws Exception {
+            super(false);
+            var ds = new org.springframework.jdbc.datasource.DriverManagerDataSource(
+                    "jdbc:h2:mem:" + java.util.UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
+            db = new org.springframework.jdbc.core.JdbcTemplate(ds);
+            db.execute("""
+                    CREATE TABLE renewal_cancellation_tasks (
+                        invoice_id VARCHAR(255) PRIMARY KEY, subscription_id VARCHAR(255) NOT NULL,
+                        clerk_user_id VARCHAR(255) NOT NULL, next_run_at TIMESTAMP,
+                        attempts INT NOT NULL DEFAULT 0, last_error VARCHAR(160))
+                    """);
+            var manager = new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds);
+            org.springframework.test.util.ReflectionTestUtils.setField(service, "transactionManager", manager);
+            org.springframework.beans.factory.ObjectProvider<BillingDomainServiceImpl> provider =
+                    org.mockito.Mockito.mock(org.springframework.beans.factory.ObjectProvider.class);
+            org.mockito.Mockito.lenient().when(provider.getObject()).thenReturn(service);
+            var factory = new org.springframework.aop.framework.ProxyFactory(new RenewalCancellationTasks(db, provider));
+            factory.addAdvice(new org.springframework.transaction.interceptor.TransactionInterceptor(manager,
+                    new org.springframework.transaction.annotation.AnnotationTransactionAttributeSource()));
+            service.renewalTasks = (RenewalCancellationTasks) factory.getProxy();
+            org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectByUser("user_1")).thenReturn(current);
+            org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
+            org.mockito.Mockito.lenient().when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
+            current.setCancelAtPeriodEnd(false);
+            invoice.setStatus("open");
+            invoice.setCurrency("usd");
+            invoice.getLines().getData().get(0).setCurrency("usd");
+            failAfterPause = true;
+            failPauseReadback = true;
+            assertThrows(BillingDomainException.class, () -> service.cancelAtPeriodEnd("user_1"));
+            assertEquals(1, tasks());
+            failPauseReadback = false;
+            invoice.setStatus("paid");
+            invoice.setPaid(true);
+            invoice.setAttempted(true);
+            invoice.setAttemptCount(1L);
+            invoice.setAmountPaid(invoice.getAmountDue());
+            invoice.setAmountRemaining(0L);
+            invoice.setCharge("ch_paid");
+        }
+
+        int tasks() {
+            return db.queryForObject("SELECT COUNT(*) FROM renewal_cancellation_tasks", Integer.class);
+        }
+
+        void runWorker() {
+            db.update("UPDATE renewal_cancellation_tasks SET next_run_at=NOW()");
+            service.renewalTasks.reconcile();
+        }
+    }
+
+    @Test
+    void paidBeforeWorkerStopsOnlyNextRenewalAndNeverRewritesEntitlements() throws Exception {
+        for (boolean marked : List.of(true, false)) {
+            var f = new PaidRace();
+            if (!marked) f.invoice.setMetadata(Map.of());
+            var oldEnd = f.current.getCurrentPeriodEnd();
+            f.runWorker();
+            f.runWorker();
+            assertEquals(0, f.tasks());
+            assertTrue(f.remote.getCancelAtPeriodEnd());
+            assertTrue(f.current.getCancelAtPeriodEnd());
+            assertEquals("active", f.remote.getStatus());
+            assertEquals("pro", f.current.getTier());
+            assertEquals(oldEnd, f.current.getCurrentPeriodEnd());
+            assertEquals(List.of("pause"), f.actions);
+            assertEquals(1, f.updates);
+        }
+    }
+
+    @Test
+    void paidCancellationUsesLiveReadbackAndRetriesOnlyIfUnconfirmed() throws Exception {
+        var f = new PaidRace();
+        f.unconfirmedPreference = true;
+        f.runWorker();
+        assertEquals(1, f.tasks());
+        assertFalse(f.current.getCancelAtPeriodEnd());
+        f.unconfirmedPreference = false;
+        f.losePreferenceResponse = true;
+        f.runWorker();
+        assertEquals(0, f.tasks());
+        assertTrue(f.current.getCancelAtPeriodEnd());
+        assertTrue(f.remote.getCancelAtPeriodEnd());
+        assertEquals(2, f.updates);
+    }
+
+    @Test
+    void paidCancellationAcceptsAlreadyConfirmedPeriodEndWithoutAnotherWrite() throws Exception {
+        var f = new PaidRace();
+        f.remote.setCancelAtPeriodEnd(true);
+        f.remote.setCancelAt(f.remote.getCurrentPeriodEnd());
+        f.runWorker();
+        assertEquals(0, f.tasks());
+        assertTrue(f.current.getCancelAtPeriodEnd());
+        assertEquals(0, f.updates);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"partial", "attempted", "invoice", "customer",
+            "schedule", "custom-end", "period", "price", "marker", "upgrade", "zero"})
+    void paidCancellationNeverGuessesOwnershipOrSettlement(String scenario) throws Exception {
+        var f = new PaidRace();
+        switch (scenario) {
+            case "partial" -> f.invoice.setAmountRemaining(1L);
+            case "attempted" -> { f.invoice.setPaid(false); f.invoice.setStatus("open"); }
+            case "invoice" -> f.remote.setLatestInvoice("in_later");
+            case "customer" -> f.invoice.setCustomer("cus_other");
+            case "schedule" -> f.remote.setSchedule("sched_later");
+            case "custom-end" -> f.remote.setCancelAt(f.remote.getCurrentPeriodEnd() - 60);
+            case "period" -> f.remote.setCurrentPeriodEnd(f.remote.getCurrentPeriodEnd() + 60);
+            case "price" -> f.invoice.getLines().getData().get(0).getPrice().setId("price_other");
+            case "marker" -> f.invoice.setMetadata(Map.of(UnattemptedRenewal.MARKER, "sub_other"));
+            case "upgrade" -> f.current.setPendingUpgradeOrderNo("order_later");
+            case "zero" -> { f.invoice.setAmountDue(0L); f.invoice.setAmountPaid(0L); }
+        }
+        f.runWorker();
+        assertEquals(1, f.tasks());
+        assertEquals(0, f.updates);
+        assertEquals("active", f.remote.getStatus());
+        assertFalse(f.current.getCancelAtPeriodEnd());
+        assertEquals(List.of("pause"), f.actions);
+    }
+
+    @Test
+    void acceptedResumeSurvivesLostResponseAndOuterRollback() throws Exception {
+        var f = new PaidRace();
+        f.remote.setCancelAtPeriodEnd(true);
+        f.current.setCancelAtPeriodEnd(true);
+        f.losePreferenceResponse = true;
+        assertThrows(BillingDomainException.class, () -> f.service.resumeSubscription("user_1"));
+        assertEquals(0, f.tasks());
+        f.runWorker();
+        assertFalse(f.remote.getCancelAtPeriodEnd());
+        assertEquals(1, f.updates);
+    }
+
+    @Test
+    void staleWorkerCannotOverrideExplicitResumeEvenIfRenewalWasAlreadyOn() throws Exception {
+        var f = new PaidRace();
+        f.db.update("UPDATE renewal_cancellation_tasks SET attempts=1");
+        f.service.resumeSubscription("user_1");
+        assertEquals(0, f.tasks());
+        f.service.reconcileRenewalCancellation(f.task);
+        assertFalse(f.remote.getCancelAtPeriodEnd());
+        assertFalse(f.current.getCancelAtPeriodEnd());
+        assertEquals(0, f.updates);
+    }
+
+    @Test
+    void successfulCancellationRetryRetiresEvenAnEscalatedTask() throws Exception {
+        var f = new PaidRace();
+        f.db.update("UPDATE renewal_cancellation_tasks SET attempts=10,next_run_at=NULL");
+        f.service.cancelAtPeriodEnd("user_1");
+        assertTrue(f.remote.getCancelAtPeriodEnd());
+        assertEquals(0, f.tasks());
+        f.service.resumeSubscription("user_1");
+        f.runWorker();
+        assertFalse(f.remote.getCancelAtPeriodEnd());
     }
 
     @Test

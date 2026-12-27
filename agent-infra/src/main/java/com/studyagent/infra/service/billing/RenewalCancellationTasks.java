@@ -37,6 +37,21 @@ public class RenewalCancellationTasks {
                 """, invoice, subscription, user);
     }
 
+    // The user lock serializes intent changes. A remote resume may succeed even if its response is lost.
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void supersede(String user, String subscription, String invoice) {
+        finished(user, subscription, invoice);
+    }
+
+    // A worker may have claimed this invoice before a newer preference acquired the user lock.
+    boolean lockClaim(Task task) {
+        return !jdbc.queryForList("""
+                SELECT invoice_id FROM renewal_cancellation_tasks
+                WHERE invoice_id = ? AND subscription_id = ? AND clerk_user_id = ?
+                  AND attempts = ? AND next_run_at IS NOT NULL FOR UPDATE
+                """, String.class, task.invoice(), task.subscription(), task.user(), task.attempts() + 1).isEmpty();
+    }
+
     @Scheduled(cron = "${billing.renewal-cancellation.cron:0 * * * * ?}")
     public void reconcile() {
         var due = jdbc.query("""
@@ -52,7 +67,10 @@ public class RenewalCancellationTasks {
             if (claimed != 1) continue;
             try {
                 billing.getObject().reconcileRenewalCancellation(task);
-                finished(task.user(), task.subscription(), task.invoice());
+                jdbc.update("""
+                        DELETE FROM renewal_cancellation_tasks
+                        WHERE invoice_id = ? AND subscription_id = ? AND clerk_user_id = ? AND attempts = ?
+                        """, task.invoice(), task.subscription(), task.user(), task.attempts() + 1);
             } catch (RuntimeException failure) {
                 int attempts = task.attempts() + 1;
                 String reason = failure.getClass().getSimpleName();

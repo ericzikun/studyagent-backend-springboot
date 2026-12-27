@@ -31,6 +31,7 @@ import java.security.MessageDigest;
 public class SubscriptionPaymentRecoveryService {
     @org.springframework.beans.factory.annotation.Autowired private SubscriptionContractMutationCoordinator contractMutations;
     @Autowired private ObjectProvider<BillingDomainServiceImpl> membership;
+    @Autowired private RenewalCancellationTasks renewalTasks;
     private final UserSubscriptionMapper users;
     private final SubscriptionPaymentRecoveryMapper recoveries;
     private final SubscriptionRecoveryActionMapper actions;
@@ -1888,6 +1889,10 @@ public class SubscriptionPaymentRecoveryService {
         Long actionId=locked(id,(u,r)->{
             if(!Objects.equals(u.getPaymentRecoveryId(),r.getId()) || !Objects.equals(u.getStripeSubscriptionId(),r.getStripeSubscriptionId()) || r.getAccountClosedAt()!=null)
                 throw new BillingDomainException("PAYMENT_PROCESSING","Subscription changed; refresh before continuing");
+            if (!cancel && renewalTasks != null && snapshot.subscription().getLatestInvoice() != null
+                    && Objects.equals(u.getStripeSubscriptionId(), snapshot.subscription().getId())) {
+                renewalTasks.supersede(userId, u.getStripeSubscriptionId(), snapshot.subscription().getLatestInvoice());
+            }
             var saved=r.getContractSnapshot()==null?new JsonObject():JsonParser.parseString(r.getContractSnapshot()).getAsJsonObject();
             var prior=saved.getAsJsonObject("cancellation_intent");
             if(prior!=null && prior.has("requested") && prior.get("requested").getAsBoolean()==cancel){

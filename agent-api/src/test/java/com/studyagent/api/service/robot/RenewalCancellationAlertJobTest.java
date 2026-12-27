@@ -44,12 +44,46 @@ class RenewalCancellationAlertJobTest {
         assertTrue(request.getContent().contains("in_a"));
     }
 
-    @Test void missingOrUnsafeMentionsNeverFallBackToEveryone() {
-        when(routes.hasTarget("default")).thenReturn(true);
-        for (String invalid:new String[]{"","all","ALL","<at id=all></at>","other@example.com","ou_tech"}) {
-            when(routes.getEndpoint("default")).thenReturn(new RobotWebhookConfigLoader.RobotEndpoint("fake",null,invalid,"ou_tech"));
-            assertFalse(job.send(notice));
+    @Test void paymentGroupWithoutOwnerIdsStillReceivesEveryStage() {
+        config.getRobotTarget().setAssignment("assignment");
+        config.setApiToken("test-token");
+        when(routes.hasTarget("assignment")).thenReturn(true);
+        when(routes.getEndpoint("assignment")).thenReturn(new RobotWebhookConfigLoader.RobotEndpoint("fake", null));
+        when(sender.dispatch(any(), eq("test-token"))).thenReturn(NotifyDispatchResult.builder().code(0)
+                .data(NotifyDispatchResult.NotifyDispatchData.builder().status("sent").build()).build());
+        job.check();
+        verify(alerts).scan(anyLong(), any());
+        for (Kind kind : Kind.values()) {
+            assertTrue(job.send(new Notice(1, kind, "user_a", "sub_a", "in_a", 10, null)));
         }
-        verifyNoInteractions(sender);
+        var captor = ArgumentCaptor.forClass(NotifyDispatchRequest.class);
+        verify(sender, times(Kind.values().length)).dispatch(captor.capture(), eq("test-token"));
+        for (var message : captor.getAllValues()) {
+            assertEquals("assignment", message.getTarget());
+            assertTrue(message.getContent().contains("in_a"));
+            assertFalse(message.getContent().contains("<at"));
+            assertFalse(message.getContent().contains("@"));
+        }
+    }
+
+    @Test void incompleteOrUnsafeIdsSendGroupOnly() {
+        when(routes.hasTarget("default")).thenReturn(true);
+        String[] invalidIds = {null, "", "all", "ALL", "<at id=all></at>", "other@example.com", "ou_tech"};
+        for (String invalid : invalidIds) {
+            when(routes.getEndpoint("default")).thenReturn(
+                    new RobotWebhookConfigLoader.RobotEndpoint("fake", null, invalid, "ou_tech"));
+            job.send(notice);
+        }
+        var captor = ArgumentCaptor.forClass(NotifyDispatchRequest.class);
+        verify(sender, times(invalidIds.length)).dispatch(captor.capture(), any());
+        for (var message : captor.getAllValues()) assertFalse(message.getContent().contains("<at"));
+    }
+
+    @Test void missingPaymentRouteDoesNotFallBackToAnyOtherGroup() {
+        config.getRobotTarget().setAssignment("assignment");
+        when(routes.hasTarget("default")).thenReturn(true);
+        job.check();
+        assertFalse(job.send(notice));
+        verifyNoInteractions(alerts, sender);
     }
 }

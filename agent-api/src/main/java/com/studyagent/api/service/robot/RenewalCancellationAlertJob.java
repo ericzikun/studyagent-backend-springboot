@@ -39,9 +39,9 @@ public class RenewalCancellationAlertJob {
     public void check() {
         if (!running.compareAndSet(false, true)) return;
         try {
-            if (owners() == null) {
+            if (!hasPaymentRoute()) {
                 if (missingConfig.compareAndSet(false, true))
-                    log.error("Cancellation alerts inactive: verify payment robot target and both review user IDs");
+                    log.error("Cancellation alerts inactive: verify payment robot target");
                 return;
             }
             missingConfig.set(false);
@@ -58,23 +58,27 @@ public class RenewalCancellationAlertJob {
         return config.getRobotTarget().getAssignment();
     }
 
+    private boolean hasPaymentRoute() {
+        String key = target();
+        return key != null && !key.isBlank() && routes.hasTarget(key);
+    }
+
     private static boolean validId(String id) {
         return id != null && !id.equalsIgnoreCase("all") && id.matches("[a-zA-Z0-9_-]{1,64}");
     }
 
-    private String owners() {
-        if (target() == null || target().isBlank() || !routes.hasTarget(target())) return null;
+    // Mentions are optional. Never send a partial pair or tag the entire group.
+    private String ownerMentions() {
         var endpoint = routes.getEndpoint(target());
         String business = endpoint.getReviewBusinessUserId();
         String tech = endpoint.getReviewTechnicalUserId();
-        if (!validId(business) || !validId(tech) || business.equalsIgnoreCase(tech)) return null;
-        return "业务 <at id=" + business + "></at>  技术 <at id=" + tech + "></at>";
+        if (!validId(business) || !validId(tech) || business.equalsIgnoreCase(tech)) return "";
+        return "业务 <at id=" + business + "></at>  技术 <at id=" + tech + "></at>\n";
     }
 
     // Use the same route and sender as payment broadcasts, but wait for the actual provider result.
     boolean send(Notice n) {
-        String mentions = owners();
-        if (mentions == null) return false;
+        if (!hasPaymentRoute()) return false;
         String title = switch (n.kind()) {
             case FIRST -> "订阅取消结果待核实";
             case URGENT -> "紧急核对 · 订阅取消结果待核实";
@@ -87,7 +91,7 @@ public class RenewalCancellationAlertJob {
         if (closed) {
             body += "原补偿任务已移除，停止提醒。最终续费状态以用户最新操作和 Stripe 为准。";
         } else {
-            body += mentions + "\n用户 " + safe(n.user()) + "  订阅 " + safe(n.subscription())
+            body += ownerMentions() + "用户 " + safe(n.user()) + "  订阅 " + safe(n.subscription())
                     + "\n已尝试 " + n.attempts() + " 次，系统仍无法确认取消结果。付款和续费状态待核实。"
                     + "\n本地周期截止（北京时间）" + (n.periodEnd() == null ? "未知" : BEIJING.format(Instant.ofEpochSecond(n.periodEnd())))
                     + "，实际扣款时间请查 Stripe。"

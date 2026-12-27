@@ -32,6 +32,7 @@ public class MqOutboxRepositoryImpl extends ServiceImpl<MqOutboxMapper, MqOutbox
                 .eq(MqOutboxEntity::getSessionId, sessionId)
                 .in(MqOutboxEntity::getAction, "cmd.assignment.run", "cmd.agent.control.retry",
                         "cmd.assignment.chat", "cmd.assignment.chat.control.retry",
+                        VerlaCommandAction.CMD_DETECTION_RUN.getCode(), VerlaCommandAction.CMD_HUMANIZER_RUN.getCode(),
                         "cmd.simulation.generate", "cmd.note.generate")
                 .last("FOR UPDATE"));
         if (commands.size() != 1 || baseMapper.revokeUnpublished(commands.get(0).getId()) != 1) return null;

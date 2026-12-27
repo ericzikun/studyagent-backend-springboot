@@ -58,6 +58,34 @@ class DemoNoteServiceTest {
     }
 
     @Test
+    void undeliveredInfographicOnlyFailsPendingImage() {
+        NoteConversation c = draft();
+        c.setStatus("completed");
+        c.setNoteMd("original");
+        c.setInfographicStatus("GENERATING");
+        when(repo.findByVerlaConversationId(VERLA_CONVERSATION_ID)).thenReturn(Optional.of(c));
+
+        service.markUndeliveredInfographic(VERLA_CONVERSATION_ID);
+        assertEquals("FAILED", c.getInfographicStatus());
+        assertEquals("completed", c.getStatus());
+        assertEquals("original", c.getNoteMd());
+        verify(repo).saveConversation(c, DemoNoteRepository.Change.INFOGRAPHIC_STATUS);
+    }
+
+    @Test
+    void undeliveredInfographicPreservesDeliveredImage() {
+        NoteConversation c = draft();
+        c.setInfographicStatus("READY");
+        c.setInfographicUrl("image-url");
+        when(repo.findByVerlaConversationId(VERLA_CONVERSATION_ID)).thenReturn(Optional.of(c));
+
+        service.markUndeliveredInfographic(VERLA_CONVERSATION_ID);
+        verify(repo, never()).saveConversation(any(), any());
+        assertEquals("READY", c.getInfographicStatus());
+        assertEquals("image-url", c.getInfographicUrl());
+    }
+
+    @Test
     void draft_creates_mainline_conversation_when_user_has_none() {
         when(repo.findLatestDraft("user_1")).thenReturn(Optional.empty());
         when(verlaConversationService.create(eq("user_1"), anyString(), anyString(), eq("NOTE_MAKER")))

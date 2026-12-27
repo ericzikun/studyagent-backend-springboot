@@ -1926,8 +1926,9 @@ public class VerlaTurnOrchestrator {
         boolean cancelled = status == SessionStatus.CANCELLING;
         if ("cmd.note.generate".equals(command.getAction())) {
             try {
-                String attempt = objectMapper.readTree(command.getPayload()).path("payload").path("attemptId").asText(null);
-                eventPublisher.publishEvent(new UndeliveredNote(session.getConversationId(), attempt, cancelled));
+                var payload = objectMapper.readTree(command.getPayload()).path("payload");
+                eventPublisher.publishEvent(new UndeliveredNote(session.getConversationId(),
+                        payload.path("mode").asText(null), payload.path("attemptId").asText(null), cancelled));
             } catch (java.io.IOException ex) {
                 throw new IllegalStateException("Cannot identify undelivered note", ex);
             }
@@ -1939,7 +1940,7 @@ public class VerlaTurnOrchestrator {
         }
     }
 
-    public record UndeliveredNote(Long conversationId, String attemptId, boolean cancelled) {}
+    public record UndeliveredNote(Long conversationId, String mode, String attemptId, boolean cancelled) {}
 
     @Transactional(propagation = Propagation.REQUIRED)
     public void onAgentFailed(Long agentSessionId, Map<String, Object> errorBlock) {

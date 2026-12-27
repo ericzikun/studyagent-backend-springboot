@@ -215,6 +215,27 @@ class DispatchMysqlIT {
     }
 
     @Test
+    void cancelUnpublishedWritingTasksRefundsOnceWithoutPython() {
+        add(1, "cmd.detection.run");
+        add(2, "cmd.humanizer.run");
+        db.update("UPDATE verla_turns SET status='RUNNING_AGENT', active_session_id=id");
+        db.update("UPDATE verla_sessions SET feature_code=IF(id=1,'AI_DETECTION','AI_HUMANIZER')");
+        var claimed = tx.claim(2, 60);
+        for (long id = 1; id <= 2; id++) {
+            orchestrator.cancelAssignmentRun(id);
+            orchestrator.cancelAssignmentRun(id);
+            verify(ctx.getBean(VerlaQuotaService.class)).refundBySessionId(id, "agent_cancelled");
+        }
+        assertEquals(2, count("verla_sessions where status='CANCELLED'"));
+        assertEquals(2, count("verla_turns where status='CANCELLED'"));
+        assertEquals(2, count("mq_outbox"));
+        assertEquals(2, count("mq_outbox where status=2"));
+        assertNull(tx.claim(1, 60));
+        assertEquals(SKIP, tx.admit(claimed));
+        assertEquals(0, count("verla_dispatch_occupancy"));
+    }
+
+    @Test
     void cancellationBeforeAndAfterPublishBoundary() {
         add(1,RUN);
         var claimed = tx.claim(1,60);
@@ -253,6 +274,32 @@ class DispatchMysqlIT {
         var quota = ctx.getBean(VerlaQuotaService.class);
         verify(quota).refundBySessionId(1L, "agent_cancelled");
         verifyNoMoreInteractions(quota);
+    }
+
+    @Test
+    void undeliveredNoteCommandsRespectMode() {
+        var notes = ctx.getBean(DemoNoteService.class);
+        var quota = ctx.getBean(VerlaQuotaService.class);
+        var payloads = List.of("{}", "{\"mode\":\"exam_prep\"}", "{\"mode\":\"infographic_only\"}",
+                "{\"mode\":\"extras_only\",\"feature\":\"podcast\"}", "{\"mode\":\"quiz_grade\",\"attemptId\":\"a1\"}");
+        for (int id = 1; id <= payloads.size(); id++) {
+            add(id, "cmd.note.generate");
+            db.update("UPDATE verla_sessions SET kind='NOTE' WHERE id=?", id);
+            db.update("UPDATE verla_turns SET status='CREATED' WHERE id=?", id);
+            db.update("UPDATE mq_outbox SET payload=?,max_retries=1 WHERE id=?",
+                    "{\"payload\":" + payloads.get(id - 1) + "}", id);
+            var row = tx.claim(id, 60);
+            assertEquals(FIRST, tx.admit(row));
+            tx.failed(row, "no route", false);
+            tx.failed(row, "duplicate", false);
+        }
+        assertEquals(payloads.size(), count("verla_sessions where status='FAILED'"));
+        assertEquals(payloads.size(), count("verla_turns where status='FAILED'"));
+        verify(notes, times(2)).markFailed(1L, "MQ_UNDELIVERED");
+        verify(notes).markUndeliveredInfographic(1L);
+        verify(notes).markQuizAttemptFailed(1L, "a1", "MQ_UNDELIVERED");
+        verifyNoMoreInteractions(notes);
+        verify(quota).refundBySessionId(3L, "agent_failed");
     }
 
     @Test

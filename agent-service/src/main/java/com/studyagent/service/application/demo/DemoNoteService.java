@@ -1876,6 +1876,17 @@ public class DemoNoteService {
         captureNoteAnalytics(c, AnalyticsEvents.NOTE_GENERATION_COMPLETED, props);
     }
 
+    /** 补图未投递时只结束待生成的图片，不改变正文或已交付的图片。 */
+    @Transactional
+    public void markUndeliveredInfographic(Long verlaConversationId) {
+        NoteConversation c = repo.findByVerlaConversationId(verlaConversationId).orElse(null);
+        if (c != null && INFOGRAPHIC_STATUS_GENERATING.equals(c.getInfographicStatus())
+                && (c.getInfographicUrl() == null || c.getInfographicUrl().isBlank())) {
+            c.setInfographicStatus(INFOGRAPHIC_STATUS_FAILED);
+            repo.saveConversation(c, Change.INFOGRAPHIC_STATUS);
+        }
+    }
+
     /** 失败态是 best-effort：只影响前端提示，不阻塞事件 drain。 */
     @Transactional
     public void markFailed(Long verlaConversationId) {

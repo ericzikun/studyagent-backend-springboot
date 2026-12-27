@@ -67,9 +67,11 @@ public class NoteEventHandler implements VerlaEventHandler {
     @EventListener
     public void onUndelivered(UndeliveredNote event) {
         String reason = event.cancelled() ? "cancelled" : "MQ_UNDELIVERED";
-        if (event.attemptId() != null) {
+        if ("quiz_grade".equals(event.mode()) || event.attemptId() != null) {
             demoNoteService.markQuizAttemptFailed(event.conversationId(), event.attemptId(), reason);
-        } else {
+        } else if ("infographic_only".equals(event.mode())) {
+            demoNoteService.markUndeliveredInfographic(event.conversationId());
+        } else if (!"extras_only".equals(event.mode())) {
             demoNoteService.markFailed(event.conversationId(), reason);
         }
     }

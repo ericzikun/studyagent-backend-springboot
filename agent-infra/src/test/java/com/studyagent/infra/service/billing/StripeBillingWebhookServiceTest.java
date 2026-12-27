@@ -4996,6 +4996,11 @@ class StripeBillingWebhookServiceTest {
 
     private DowngradeFixture downgradeFixture(String from, String to, String reason, long paid, boolean clover)
             throws Exception {
+        return invoiceFixture(from, to, reason, paid, clover, true);
+    }
+
+    private DowngradeFixture invoiceFixture(String from, String to, String reason, long paid, boolean clover,
+                                             boolean expectPlanLookup) throws Exception {
         var current = new UserSubscriptionEntity();
         current.setId(5L);
         current.setClerkUserId("user_1");
@@ -5012,7 +5017,7 @@ class StripeBillingWebhookServiceTest {
         target.setPlanCode(current.getPendingPlanCode());
         target.setBillingInterval(to);
         target.setStripePriceId("price_basic");
-        when(subscriptionPlanMapper.selectOne(any())).thenReturn(target);
+        if (expectPlanLookup) when(subscriptionPlanMapper.selectOne(any())).thenReturn(target);
         long end = "year".equals(to) ? 1835179200L : 1806062400L;
         var sub = com.stripe.net.ApiResource.GSON.fromJson("""
                 {"id":"sub_due","customer":"cus_due","status":"active","currency":"sgd",
@@ -5356,9 +5361,122 @@ class StripeBillingWebhookServiceTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"invoice.paid", "invoice.payment_succeeded", "invoice_payment.paid"})
-    void invoicePaidWaitingForUserLockMustNotUndoCancellation(String type) throws Exception {
-        var f = downgradeFixture("month", "year", "subscription_update", 10999, true);
+    @org.junit.jupiter.params.provider.CsvSource({
+            "paid,canceled", "unpaid,canceled", "paid,incomplete_expired", "unpaid,incomplete_expired"
+    })
+    void endedCheckoutCannotRebindFreeAccountBeforeRepurchase(String payment, String status) throws Exception {
+        var f = downgradeFixture("month", "month", "subscription_create", 2299, false);
+        var current = f.current();
+        StripeBillingWebhookService.normalizeDeletedSubscriptionState(current);
+        current.setStatus("canceled");
+        f.subscription().setSchedule(null);
+        var old = new Subscription();
+        old.setId("sub_old");
+        old.setCustomer("cus_due");
+        old.setStatus(status);
+        old.setItems(f.subscription().getItems());
+        old.setCurrentPeriodStart(1800964800L);
+        old.setCurrentPeriodEnd(1803643200L);
+        old.setCurrency("sgd");
+        old.setMetadata(Map.of("clerk_user_id", "user_1"));
+        var session = new Session();
+        session.setId("cs_old");
+        session.setSubscription(old.getId());
+        session.setCustomer(old.getCustomer());
+        session.setPaymentStatus(payment);
+        session.setMetadata(Map.of("purchase_type", "subscription", "clerk_user_id", "user_1",
+                "plan_code", "basic_monthly"));
+        try (var stripe = org.mockito.Mockito.mockStatic(Subscription.class)) {
+            stripe.when(() -> Subscription.retrieve("sub_old")).thenReturn(old);
+            invokeHandleCheckoutCompleted(f.handler(), session);
+        }
+        verify(userSubscriptionMapper, never()).update(isNull(), any());
+        verify(rechargeOrderMapper).update(isNull(), any());
+        org.mockito.Mockito.verifyNoInteractions(billingDomainServiceProvider, billingQuotaGateway);
+
+        when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
+        invokeHandle(f.handler(), f.event());
+        assertEquals("sub_due", current.getStripeSubscriptionId());
+        assertEquals("active", current.getStatus());
+        verify(billingQuotaGateway).resetFromPaidInvoice(eq("user_1"), eq("sub_due"), eq("basic_monthly"),
+                any(), any(), eq("in_due"), eq("subscription_initial"));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "customer.subscription.created,incomplete_expired", "customer.subscription.updated,canceled",
+            "customer.subscription.deleted,canceled", "invoice.paid,canceled", "invoice.paid,incomplete_expired"
+    })
+    void endedEventsCannotRebindOrMoveCancellationTimeAfterDetach(String type, String status) throws Exception {
+        var current = activeSubscription();
+        StripeBillingWebhookService.normalizeDeletedSubscriptionState(current);
+        current.setStatus("canceled");
+        var plan = new SubscriptionPlanEntity();
+        plan.setPlanCode("basic_monthly");
+        plan.setTier("basic");
+        plan.setBillingInterval("month");
+        org.mockito.Mockito.lenient().when(subscriptionPlanMapper.selectOne(any())).thenReturn(plan);
+        org.mockito.Mockito.lenient().when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
+        var handler = org.mockito.Mockito.spy(service());
+        var old = com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"sub_old","customer":"cus_old","status":"%s","currency":"sgd",
+                 "metadata":{"clerk_user_id":"user_1"},"current_period_start":1800964800,
+                 "current_period_end":1803643200,"items":{"data":[{"price":{"id":"price_old"}}]}}
+                """.formatted(status), Subscription.class);
+        org.mockito.Mockito.doReturn(old).when(handler).retrieveStripeSubscription("sub_old");
+        if ("invoice.paid".equals(type)) {
+            var invoice = new Invoice();
+            invoice.setId("in_old");
+            invoice.setAmountPaid(2299L);
+            invokeHandleInvoicePaid(handler, invoice, "sub_old", 1803643200L);
+        } else {
+            var event = com.stripe.net.ApiResource.GSON.fromJson("""
+                    {"id":"evt_old","object":"event","type":"%s","api_version":"2023-10-16","created":1803643200,
+                     "data":{"object":{"object":"subscription","id":"sub_old","metadata":{"clerk_user_id":"user_1"}}}}
+                    """.formatted(type), Event.class);
+            invokeHandle(handler, event);
+        }
+        verify(userSubscriptionMapper, never()).update(isNull(), any());
+        org.mockito.Mockito.verifyNoInteractions(billingQuotaGateway);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void conflictingLivePaymentRequiresReviewEvenIfBindingChangedWhileWaiting(boolean initiallyBound)
+            throws Exception {
+        var current = activeSubscription();
+        var remote = new Subscription();
+        remote.setId("sub_other");
+        remote.setMetadata(Map.of("clerk_user_id", "user_1"));
+        remote.setStatus("active");
+        var handler = org.mockito.Mockito.spy(service());
+        org.mockito.Mockito.doReturn(remote).when(handler).retrieveStripeSubscription("sub_other");
+        var prior = activeSubscription();
+        prior.setStripeSubscriptionId("sub_other");
+        when(userSubscriptionMapper.selectByStripeSubscriptionId("sub_other")).thenReturn(initiallyBound ? prior : null);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
+        var event = com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"evt_other","object":"event","type":"invoice.paid","api_version":"2023-10-16",
+                 "data":{"object":{"object":"invoice","id":"in_other","subscription":"sub_other",
+                 "billing_reason":"subscription_create","amount_paid":2299}}}
+                """, Event.class);
+        var states = prepareRoutedInbox(event);
+        when(transactionManager.getTransaction(any())).thenReturn(transactionStatus);
+        assertFalse(handler.process(event));
+        assertTrue(states.contains("review_required"));
+        verify(userSubscriptionMapper, never()).update(isNull(), any());
+        org.mockito.Mockito.verifyNoInteractions(billingQuotaGateway);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "invoice.paid,true", "invoice.payment_succeeded,true", "invoice_payment.paid,true",
+            "invoice.paid,false", "invoice.payment_succeeded,false", "invoice_payment.paid,false"
+    })
+    void invoicePaidWaitingForUserLockMustNotUndoCancellation(String type, boolean initiallyBound) throws Exception {
+        var f = downgradeFixture("month", "year", initiallyBound ? "subscription_update" : "subscription_create",
+                10999, true);
         var event = f.event();
         if ("invoice_payment.paid".equals(type)) {
             event = reversalEvent("evt_payment", type, "invoice_payment", "\"invoice\":\"in_due\"");
@@ -5370,6 +5488,7 @@ class StripeBillingWebhookServiceTest {
         var states = prepareRoutedInbox(event);
         when(transactionManager.getTransaction(any())).thenReturn(transactionStatus);
         var current = f.current();
+        current.setStatus("active");
         current.setPlanCode("basic_yearly");
         current.setTier("basic");
         current.setPendingPlanCode(null);
@@ -5377,7 +5496,7 @@ class StripeBillingWebhookServiceTest {
         current.setStripeScheduleId(null);
         var locked = new AtomicBoolean();
         when(userSubscriptionMapper.selectByStripeSubscriptionId("sub_due"))
-                .thenReturn(current);
+                .thenReturn(initiallyBound ? current : null);
         when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenAnswer(call -> {
             if (locked.compareAndSet(false, true)) current.setCancelAtPeriodEnd(true);
             return current;
@@ -5390,7 +5509,7 @@ class StripeBillingWebhookServiceTest {
             return remote;
         }).when(f.handler()).retrieveStripeSubscription("sub_due");
         var row = new RechargeOrderEntity();
-        row.setOrderType("subscription_renewal");
+        row.setOrderType(initiallyBound ? "subscription_renewal" : "subscription_initial");
         row.setStripeSubscriptionId("sub_due");
         row.setStripeInvoiceId("in_due");
         row.setStatus("completed");
@@ -5416,9 +5535,151 @@ class StripeBillingWebhookServiceTest {
         assertTrue(locked.get());
         assertEquals(Boolean.TRUE, current.getCancelAtPeriodEnd());
         verify(billingQuotaGateway).resetFromPaidInvoice(any(), any(), any(), any(), any(),
-                eq("in_due"), eq("subscription_renewal"));
+                eq("in_due"), eq(row.getOrderType()));
         verify(billingQuotaGateway, never()).addFullPlanForUpgrade(any(), any(), any(), any(), any(), any());
         verify(rechargeOrderMapper, never()).insert(any(RechargeOrderEntity.class));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "active", "incomplete", "recovery", "renewal", "older_than_both", "wrong_customer",
+            "not_latest", "wrong_price", "wrong_period", "no_order", "different_subscription"
+    })
+    void repurchaseDoesNotOverrideConflictingEvidence(String scenario) throws Exception {
+        boolean reachesOrders = "no_order".equals(scenario) || "different_subscription".equals(scenario);
+        var f = invoiceFixture("month", "month", "subscription_create", 2299, false, reachesOrders);
+        var user = f.current();
+        StripeBillingWebhookService.normalizeDeletedSubscriptionState(user);
+        user.setStatus("incomplete_expired");
+        user.setStripeSubscriptionId("sub_old");
+        f.subscription().setSchedule(null);
+        switch (scenario) {
+            case "active", "incomplete" -> user.setStatus(scenario);
+            case "recovery" -> user.setPaymentRecoveryId(12L);
+            case "renewal" -> f.invoice().setBillingReason("subscription_cycle");
+            case "older_than_both" -> {
+                user.setStatus("canceled");
+                user.setStripeSubscriptionId(null);
+                user.setLastSyncedAt(com.studyagent.common.datetime.DateTimeFormats.fromInstant(
+                        Instant.ofEpochSecond(f.event().getCreated() + 1)));
+            }
+            case "wrong_customer" -> user.setStripeCustomerId("cus_other");
+            case "not_latest" -> f.subscription().setLatestInvoice("in_newer");
+            case "wrong_price" -> f.invoice().getLines().getData().get(0).getPrice().setId("price_other");
+            case "wrong_period" -> f.invoice().getLines().getData().get(0).getPeriod().setEnd(1806062399L);
+            case "different_subscription" -> {
+                var other = new RechargeOrderEntity();
+                other.setStripeSubscriptionId("sub_other");
+                other.setStripeSessionId("cs_other");
+                other.setCurrency("sgd");
+                when(rechargeOrderMapper.selectOne(any())).thenAnswer(call -> {
+                    LambdaQueryWrapper<?> query = call.getArgument(0);
+                    query.getSqlSegment();
+                    return query.getParamNameValuePairs().containsValue("subscription_initial") ? other : null;
+                });
+            }
+        }
+        var failure = org.junit.jupiter.api.Assertions.assertThrows(java.lang.reflect.InvocationTargetException.class,
+                () -> invokeHandleInvoicePaid(f.handler(), f.invoice(), "sub_due", f.event().getCreated()));
+        assertEquals("ReviewRequiredException", failure.getCause().getClass().getSimpleName());
+        verify(userSubscriptionMapper, never()).update(isNull(), any());
+        verify(rechargeOrderMapper, never()).update(isNull(), any());
+        org.mockito.Mockito.verifyNoInteractions(billingQuotaGateway);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "canceled,false", "canceled,true", "incomplete_expired,false", "incomplete_expired,true"
+    })
+    void repurchaseSettlesBeforeCheckoutAcrossAllThreePaymentEvents(String previous, boolean clover)
+            throws Exception {
+        var f = downgradeFixture("month", "month", "subscription_create", 2299, clover);
+        var user = f.current();
+        StripeBillingWebhookService.normalizeDeletedSubscriptionState(user);
+        user.setStatus(previous);
+        if ("incomplete_expired".equals(previous)) user.setStripeSubscriptionId("sub_expired");
+        user.setLastSyncedAt(com.studyagent.common.datetime.DateTimeFormats.fromInstant(
+                Instant.ofEpochSecond(f.event().getCreated() - 300)));
+        f.subscription().setSchedule(null);
+        var order = new RechargeOrderEntity();
+        order.setId(987L);
+        order.setOrderType("subscription_initial");
+        order.setStatus("pending");
+        order.setClerkUserId("user_1");
+        order.setPlanCode("basic_monthly");
+        order.setStripeSessionId("cs_new");
+        order.setCurrency("sgd");
+        order.setPriceCents(2299);
+        when(rechargeOrderMapper.selectOne(any())).thenAnswer(call -> {
+            LambdaQueryWrapper<?> q = call.getArgument(0);
+            q.getSqlSegment();
+            var values = q.getParamNameValuePairs().values();
+            if (values.contains("in_due") && "in_due".equals(order.getStripeInvoiceId())) return order;
+            return values.contains("subscription_initial") && "pending".equals(order.getStatus()) ? order : null;
+        });
+        when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
+        invokeHandle(f.handler(), f.event());
+        assertEquals("sub_due", user.getStripeSubscriptionId());
+        assertEquals("active", user.getStatus());
+        var write = ArgumentCaptor.forClass(LambdaUpdateWrapper.class);
+        verify(rechargeOrderMapper).update(isNull(), write.capture());
+        write.getValue().getSqlSegment();
+        assertTrue(write.getValue().getParamNameValuePairs().values()
+                .containsAll(List.of(987L, "completed", "sub_due", "in_due")));
+        verify(billingQuotaGateway).resetFromPaidInvoice(eq("user_1"), eq("sub_due"), eq("basic_monthly"),
+                any(), any(), eq("in_due"), eq("subscription_initial"));
+
+        // Project the confirmed write for subsequent events, even when the first succeeded.
+        order.setStatus("completed");
+        order.setStripeSubscriptionId("sub_due");
+        order.setStripeInvoiceId("in_due");
+        f.event().setType("invoice.payment_succeeded");
+        f.event().setId("evt_second");
+        invokeHandle(f.handler(), f.event());
+        var paid = reversalEvent("evt_third", "invoice_payment.paid", "invoice_payment", "\"invoice\":\"in_due\"");
+        f.invoice().setSubscription("sub_due");
+        f.invoice().setPaymentIntent("pi_due");
+        try (var stripe = org.mockito.Mockito.mockStatic(Invoice.class)) {
+            stripe.when(() -> Invoice.retrieve("in_due")).thenReturn(f.invoice());
+            invokeHandle(f.handler(), paid);
+        }
+        var checkout = new Session();
+        checkout.setId("cs_new");
+        checkout.setSubscription("sub_due");
+        checkout.setCustomer("cus_due");
+        checkout.setPaymentStatus("paid");
+        checkout.setMetadata(Map.of("purchase_type", "subscription", "clerk_user_id", "user_1",
+                "plan_code", "basic_monthly"));
+        invokeHandleCheckoutCompleted(f.handler(), checkout);
+        assertEquals("sub_due", user.getStripeSubscriptionId());
+        assertEquals("basic_monthly", user.getPlanCode());
+        assertNull(user.getPendingPlanCode());
+        verify(rechargeOrderMapper, never()).insert(any(RechargeOrderEntity.class));
+        verify(billingQuotaGateway, org.mockito.Mockito.times(3)).resetFromPaidInvoice(
+                eq("user_1"), eq("sub_due"), eq("basic_monthly"), any(), any(), eq("in_due"), eq("subscription_initial"));
+        verify(billingQuotaGateway, never()).addFullPlanForUpgrade(any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void firstPaymentCannotFallBackToPreLockSnapshotWhenRefreshFails() throws Exception {
+        var event = reversalEvent("evt_initial", "invoice.paid", "invoice",
+                "\"subscription\":\"sub_due\",\"billing_reason\":\"subscription_create\",\"amount_paid\":2299");
+        var probe = new Subscription();
+        probe.setId("sub_due");
+        probe.setStatus("active");
+        probe.setMetadata(Map.of("clerk_user_id", "user_1"));
+        var handler = org.mockito.Mockito.spy(service());
+        var states = prepareRoutedInbox(event);
+        when(transactionManager.getTransaction(any())).thenReturn(transactionStatus);
+        org.mockito.Mockito.doReturn(probe).doThrow(new IllegalStateException("Stripe timeout"))
+                .when(handler).retrieveStripeSubscription("sub_due");
+        var failure = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> handler.process(event));
+        assertEquals("Stripe timeout", failure.getMessage());
+        verify(transactionManager).rollback(transactionStatus);
+        assertTrue(states.contains("failed"));
+        verify(userSubscriptionMapper, never()).update(isNull(), any());
+        org.mockito.Mockito.verifyNoInteractions(billingQuotaGateway);
     }
 
     @Test

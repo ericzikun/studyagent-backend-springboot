@@ -1469,6 +1469,7 @@ class SubscriptionPaymentRecoveryServiceTest {
     @org.junit.jupiter.params.provider.ValueSource(strings={"reconcile","customer.subscription.deleted","customer.subscription.updated"})
     void canceledPaidCycleExpiresAccountOnlyOnceAndKeepsItsReceipt(String entry) {
         var f=paidCancellationFixture(true,true);String admission=f.root().getContractSnapshot();
+        Instant before = Instant.now();
         var end=f.root().getEntitlementEndAt();
         for(int i=0;i<2;i++){
             if("reconcile".equals(entry))service.reconcile(1L);
@@ -1481,6 +1482,10 @@ class SubscriptionPaymentRecoveryServiceTest {
         assertEquals("PAID",f.root().getStatus());assertEquals("GRANTED",f.root().getGrantState());assertEquals("in_old",f.root().getEntitlementInvoiceId());
         assertEquals(admission,f.root().getContractSnapshot());assertEquals(end,f.root().getEntitlementEndAt());
         assertNotNull(f.root().getAccountClosedAt());assertEquals("PAID_PERIOD_ENDED",f.root().getCloseReason());assertNull(f.root().getNextReconcileAt());
+        assertFalse(StripeBillingWebhookService.shouldIgnorePaidInvoiceSync(
+                f.user(), "sub_new", before.plusSeconds(300).getEpochSecond()));
+        assertTrue(StripeBillingWebhookService.shouldIgnorePaidInvoiceSync(
+                f.user(), "sub_old", before.minusSeconds(60).getEpochSecond()));
         verify(f.quota(),times(1)).clearPlanQuotaAt("user","sub_old","pro_monthly","recovery:1:paid-period-ended",f.snapshot().businessNow());
         verify(f.quota(),times(1)).pauseAddonsAt("user","sub_old","recovery:1:paid-period-ended:addons",f.snapshot().businessNow());
         // A late receipt must remain historical, not become a second grant or a false double-payment hold.

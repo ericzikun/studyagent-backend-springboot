@@ -864,7 +864,7 @@ public class SubscriptionPaymentRecoveryService {
         quota.clearPlanQuotaAt(user.getClerkUserId(),root.getStripeSubscriptionId(),root.getPlanCode(),key,business);
         quota.pauseAddonsAt(user.getClerkUserId(),root.getStripeSubscriptionId(),key+":addons",business);
         StripeBillingWebhookService.normalizeDeletedSubscriptionState(user);
-        user.setStatus("canceled");user.setPaymentRecoveryId(null);user.setLastSyncedAt(DateTimeFormats.now());
+        user.setStatus("canceled");user.setPaymentRecoveryId(null);
         saveRecoveryUser(user,true);
         // PAID/GRANTED and the original entitlement/admission remain immutable historical facts.
         root.setAccountClosedAt(DateTimeFormats.now());root.setCloseReason("PAID_PERIOD_ENDED");root.setNextReconcileAt(null);
@@ -1111,7 +1111,9 @@ public class SubscriptionPaymentRecoveryService {
             if(Objects.equals(user.getStripeSubscriptionId(),root.getStripeSubscriptionId())&&Objects.equals(user.getPaymentRecoveryId(),root.getId())){
                 var quota=quotaProvider==null?null:quotaProvider.getIfAvailable();if(quota==null)throw new IllegalStateException("BillingQuotaGateway unavailable");
                 quota.clearPlanQuotaAt(user.getClerkUserId(),root.getStripeSubscriptionId(),root.getPlanCode(),"recovery:"+root.getId()+":closed",requiredBusinessTime(snapshot));
-                user.setTier("free");user.setPlanCode("free");user.setStatus("canceled");user.setStripeSubscriptionId(null);user.setGraceEndAt(null);saveRecoveryUser(user);
+                user.setTier("free");user.setPlanCode("free");user.setStatus("canceled");user.setStripeSubscriptionId(null);user.setGraceEndAt(null);
+                user.setLastSyncedAt(LocalDateTime.now(ZoneOffset.UTC));
+                saveRecoveryUser(user);
             }
         }
     }

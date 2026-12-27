@@ -909,10 +909,9 @@ public class StripeBillingWebhookService {
         if ("subscription".equals(purchaseType)
                 || IntroTrialPlans.PURCHASE_TYPE_INTRO_TRIAL.equals(purchaseType)) {
             boolean paymentSettled = "paid".equals(session.getPaymentStatus());
-            if (!updateCheckoutSubscriptionLink(session, clerkUserId, metadata.get("plan_code"), paymentSettled)) {
-                return;
-            }
-            if (paymentSettled && session.getSubscription() != null) {
+            Subscription subscription = updateCheckoutSubscriptionLink(
+                    session, clerkUserId, metadata.get("plan_code"), paymentSettled);
+            if (subscription != null) {
                 capturePaymentSucceeded(
                         clerkUserId,
                         session,
@@ -926,21 +925,16 @@ public class StripeBillingWebhookService {
                 consumeStudyPassUpgradeCredit(metadata);
                 BillingDomainService passBilling = billingDomainServiceProvider.getIfAvailable();
                 if (passBilling != null) passBilling.supersedeStudyPasses(clerkUserId);
-                try {
-                    Subscription subscription = Subscription.retrieve(session.getSubscription());
-                    syncSubscription(subscription, false, false);
-                    if (IntroTrialPlans.PURCHASE_TYPE_INTRO_TRIAL.equals(purchaseType)
-                            || IntroTrialPlans.isIntroTrialPlanCode(metadata.get("plan_code"))) {
-                        BillingDomainService billingDomainService = billingDomainServiceProvider.getIfAvailable();
-                        if (billingDomainService != null) {
-                            billingDomainService.fulfillIntroTrialSubscription(
-                                    clerkUserId,
-                                    session.getCustomer(),
-                                    session.getSubscription());
-                        }
+                syncSubscription(subscription, false, false);
+                if (IntroTrialPlans.PURCHASE_TYPE_INTRO_TRIAL.equals(purchaseType)
+                        || IntroTrialPlans.isIntroTrialPlanCode(metadata.get("plan_code"))) {
+                    BillingDomainService billingDomainService = billingDomainServiceProvider.getIfAvailable();
+                    if (billingDomainService != null) {
+                        billingDomainService.fulfillIntroTrialSubscription(
+                                clerkUserId,
+                                session.getCustomer(),
+                                session.getSubscription());
                     }
-                } catch (StripeException e) {
-                    throw new IllegalStateException("Retrieve subscription failed: " + session.getSubscription(), e);
                 }
             }
             return;
@@ -1001,6 +995,18 @@ public class StripeBillingWebhookService {
 
     Subscription retrieveStripeSubscription(String subscriptionId) throws StripeException {
         return Subscription.retrieve(subscriptionId);
+    }
+
+    private Subscription readMembershipSubscription(String subscriptionId) {
+        try {
+            Subscription remote = retrieveStripeSubscription(subscriptionId);
+            if (remote == null || !subscriptionId.equals(remote.getId())) {
+                throw new IllegalStateException("Cannot verify subscription: " + subscriptionId);
+            }
+            return remote;
+        } catch (StripeException e) {
+            throw new IllegalStateException("Retrieve subscription failed: " + subscriptionId, e);
+        }
     }
 
     Subscription cancelStripeSubscription(Subscription subscription) throws StripeException {
@@ -1808,24 +1814,38 @@ public class StripeBillingWebhookService {
         // Match subscription.updated: a cancellation can commit while we wait
         // for the user row. Never project a pre-lock Stripe snapshot over it.
         UserSubscriptionEntity bound = userSubscriptionMapper.selectByStripeSubscriptionId(subscriptionId);
-        UserSubscriptionEntity locked = null;
-        if (bound != null) {
-            locked = userSubscriptionMapper.selectByUserForUpdate(bound.getClerkUserId());
-            if (locked == null || !subscriptionId.equals(locked.getStripeSubscriptionId())) return;
+        String clerkUserId;
+        if (bound == null) {
+            // An initial binding may still be uncommitted. Discover the owner only;
+            // the checkout and a cancellation can both complete before we get the lock.
+            Subscription probe = readMembershipSubscription(subscriptionId);
+            if (syncStudyPassIfNeeded(probe, invoice.getId())) return;
+            clerkUserId = resolveUserId(probe);
+        } else {
+            clerkUserId = bound.getClerkUserId();
         }
-        Subscription subscription;
-        try {
-            subscription = retrieveStripeSubscription(subscriptionId);
-        } catch (StripeException e) {
-            throw new IllegalStateException("Retrieve invoice subscription failed: " + subscriptionId, e);
+        UserSubscriptionEntity existing = userSubscriptionMapper.selectByUserForUpdate(clerkUserId);
+        Subscription subscription = readMembershipSubscription(subscriptionId);
+        if (bound != null && syncStudyPassIfNeeded(subscription, invoice.getId())) return;
+        if (!hasText(subscription.getStatus())) {
+            throw new IllegalStateException("Missing invoice subscription status: " + subscriptionId);
         }
-        if (syncStudyPassIfNeeded(subscription, invoice.getId())) return;
-        String clerkUserId = resolveUserId(subscription);
-        if (locked != null && !clerkUserId.equals(locked.getClerkUserId())) {
+        if (!clerkUserId.equals(resolveUserId(subscription))
+                || (hasText(invoice.getCustomer()) && !invoice.getCustomer().equals(subscription.getCustomer()))) {
             throw new ReviewRequiredException("Invoice subscription owner mismatch: " + subscriptionId);
         }
-        UserSubscriptionEntity existing = locked != null ? locked : userSubscriptionMapper.selectByUserForUpdate(clerkUserId);
-        if (shouldIgnorePaidInvoiceSync(existing, subscriptionId, eventCreatedEpoch)) {
+        boolean sameBinding = existing != null && subscriptionId.equals(existing.getStripeSubscriptionId());
+        if (!sameBinding && isEndedSubscription(subscription)) return;
+        boolean conflict = (bound != null && !sameBinding)
+                || shouldIgnorePaidInvoiceSync(existing, subscriptionId, eventCreatedEpoch);
+        boolean repurchase = conflict && bound == null && !sameBinding
+                && isRepurchaseInvoice(existing, subscription, invoice, rawInvoice, eventCreatedEpoch);
+        if (conflict && !repurchase) {
+            // A paid, non-terminal contract in conflict with our row is not proof of a replay.
+            if (!isEndedSubscription(subscription) && invoice.getAmountPaid() != null && invoice.getAmountPaid() > 0) {
+                throw new ReviewRequiredException("Conflicting paid invoice: " + invoice.getId()
+                        + ", subscription=" + subscriptionId);
+            }
             log.info("Ignore stale paid invoice sync: invoice={}, subscription={}, user={}",
                     invoice.getId(), subscriptionId, clerkUserId);
             return;
@@ -1868,7 +1888,7 @@ public class StripeBillingWebhookService {
                 ? isOrderType(existingInvoiceOrder, "subscription_renewal")
                 : downgrade || (isSubscriptionUpdateBillingReason(invoice)
                     && isScheduledMonthlyToAnnual(existing, plan, subscriptionId, periodStartEpoch));
-        RechargeOrderEntity pendingUpgrade = scheduledRenewal ? null : rechargeOrderMapper.selectOne(
+        RechargeOrderEntity pendingUpgrade = scheduledRenewal || repurchase ? null : rechargeOrderMapper.selectOne(
                 new LambdaQueryWrapper<RechargeOrderEntity>()
                         .eq(RechargeOrderEntity::getClerkUserId, clerkUserId)
                         .eq(RechargeOrderEntity::getOrderType, "subscription_upgrade")
@@ -1898,6 +1918,13 @@ public class StripeBillingWebhookService {
                         : null,
                 pendingInitial,
                 subscriptionId);
+        if (repurchase && (existingInvoiceOrder != null || selectedInitialOrder == null
+                || !hasText(selectedInitialOrder.getStripeSessionId())
+                || hasText(selectedInitialOrder.getStripeInvoiceId())
+                || !hasText(invoice.getCurrency())
+                || !invoice.getCurrency().equalsIgnoreCase(selectedInitialOrder.getCurrency()))) {
+            throw new ReviewRequiredException("Cannot verify new Checkout for invoice: " + invoice.getId());
+        }
         boolean upgrade = !scheduledRenewal && (isSubscriptionUpgradeInvoice(invoice, firstNonNull(selectedUpgradeOrder, existingInvoiceOrder))
                 || isPendingPlanActivationUpgrade(
                 existing,
@@ -2240,6 +2267,10 @@ public class StripeBillingWebhookService {
             throw new ReviewRequiredException("Subscription owner mismatch: " + subscription.getId());
         }
         UserSubscriptionEntity existing = locked != null ? locked : userSubscriptionMapper.selectByUserForUpdate(clerkUserId);
+        // An ended contract can clean up its own binding, never recreate one or
+        // move the cancellation timestamp past a new purchase on a detached row.
+        if ((authoritativeDeleted || isEndedSubscription(subscription))
+                && (existing == null || !subscription.getId().equals(existing.getStripeSubscriptionId()))) return;
         if (isStaleSubscriptionEvent(existing, event.getCreated(), event.getId())) {
             log.info("Ignore stale Stripe subscription event: event={}, subscription={}, user={}",
                     event.getId(), subscription.getId(), clerkUserId);
@@ -2600,7 +2631,7 @@ public class StripeBillingWebhookService {
             entity.setQuotaPeriodEnd(null);
             entity.setSubscriptionPhase(null);
         }
-        entity.setLastSyncedAt(now);
+        if (!deleted) entity.setLastSyncedAt(now);
         entity.setUpdatedAt(now);
     }
 
@@ -2661,6 +2692,9 @@ public class StripeBillingWebhookService {
     }
 
     static void normalizeDeletedSubscriptionState(UserSubscriptionEntity entity) {
+        // The canceled-row cutoff is compared to Stripe event.created as UTC.
+        // Keep it independent of the JVM zone and Recovery's Beijing entitlement dates.
+        entity.setLastSyncedAt(LocalDateTime.now(ZoneOffset.UTC));
         entity.setTier("free");
         entity.setPlanCode(null);
         entity.setStripeSubscriptionId(null);
@@ -2740,8 +2774,12 @@ public class StripeBillingWebhookService {
         userSubscriptionMapper.update(null, update);
     }
 
-    /** False means the session may supply an order reference only, never membership fulfillment. */
-    private boolean updateCheckoutSubscriptionLink(
+    private static boolean isEndedSubscription(Subscription subscription) {
+        return "canceled".equals(subscription.getStatus()) || "incomplete_expired".equals(subscription.getStatus());
+    }
+
+    /** Only return a verified paid subscription for fulfillment. */
+    private Subscription updateCheckoutSubscriptionLink(
             Session session,
             String clerkUserId,
             String planCode,
@@ -2749,18 +2787,35 @@ public class StripeBillingWebhookService {
         // Invoice and subscription events lock by user first. Updating by primary key
         // before taking that lock in syncSubscription can deadlock with either event.
         UserSubscriptionEntity existing = userSubscriptionMapper.selectByUserForUpdate(clerkUserId);
-        if (BillingDomainServiceImpl.hasBlockingStripeSubscription(existing)) {
-            boolean sameSubscription = existing.getStripeSubscriptionId().equals(session.getSubscription());
-            if (!sameSubscription || !paymentSettled) {
-                linkInitialOrderIfMissing(session, clerkUserId);
-                return false;
+        boolean bound = BillingDomainServiceImpl.hasBlockingStripeSubscription(existing);
+        String subscriptionId = session.getSubscription();
+        if (bound && (!existing.getStripeSubscriptionId().equals(subscriptionId) || !paymentSettled)) {
+            linkInitialOrderIfMissing(session, clerkUserId);
+            return null;
+        }
+        // A deleted subscription leaves a free row with no ID. A late session (even
+        // an unpaid one) must not reclaim that row before the next paid invoice.
+        Subscription remote = null;
+        if (hasText(subscriptionId)) {
+            remote = readMembershipSubscription(subscriptionId);
+            if (!hasText(remote.getStatus())) {
+                throw new IllegalStateException("Missing Checkout subscription status: " + subscriptionId);
             }
-            // invoice.paid can finish before Checkout. Keep the current plan and any
-            // later reservation, while still allowing paid trial setup for this subscription.
-            if (!"incomplete".equals(existing.getStatus())) {
-                linkInitialOrderIfMissing(session, clerkUserId);
-                return true;
+            String owner = subscriptionUserMetadata(remote);
+            if ((hasText(owner) && !owner.equals(clerkUserId))
+                    || (hasText(session.getCustomer()) && !session.getCustomer().equals(remote.getCustomer()))) {
+                throw new ReviewRequiredException("Checkout subscription owner mismatch: " + subscriptionId);
             }
+            if (isEndedSubscription(remote)) {
+                linkInitialOrderIfMissing(session, clerkUserId);
+                return null;
+            }
+        }
+        // invoice.paid can finish before Checkout. Keep subsequent reservations
+        // while still allowing paid trial setup for the same subscription.
+        if (bound && !"incomplete".equals(existing.getStatus())) {
+            linkInitialOrderIfMissing(session, clerkUserId);
+            return remote;
         }
         LocalDateTime now = LocalDateTime.now();
         // For intro trial, pending must be the conversion target (basic_*), never the trial SKU.
@@ -2789,7 +2844,7 @@ public class StripeBillingWebhookService {
                     .set(UserSubscriptionEntity::getUpdatedAt, now));
         }
         linkInitialOrderIfMissing(session, clerkUserId);
-        return true;
+        return paymentSettled ? remote : null;
     }
 
     private void linkInitialOrderIfMissing(Session session, String clerkUserId) {
@@ -2977,21 +3032,46 @@ public class StripeBillingWebhookService {
                 || current.getPendingEffectiveAt() == null
                 || (hasText(current.getStripeScheduleId()) && !current.getStripeScheduleId().equals(subscription.getSchedule()))
                 || (hasText(current.getStripeCustomerId()) && !current.getStripeCustomerId().equals(subscription.getCustomer()))
-                || invoice.getLines() == null || invoice.getLines().getData() == null
-                || invoice.getLines().getData().size() != 1 || Boolean.TRUE.equals(invoice.getLines().getHasMore())
-                || subscription.getItems().getData().size() != 1
-                || !matchesDowngradeLine(invoice, rawInvoice, subscription, current.getPendingEffectiveAt())) {
+                || !matchesContractLine(invoice, rawInvoice, subscription,
+                        current.getPendingEffectiveAt().toEpochSecond(ZoneOffset.UTC))) {
             throw new ReviewRequiredException("Cannot verify scheduled downgrade invoice " + invoice.getId());
         }
     }
 
-    private boolean matchesDowngradeLine(Invoice invoice, JsonObject raw, Subscription subscription, LocalDateTime effectiveAt) {
+    private boolean isRepurchaseInvoice(UserSubscriptionEntity current, Subscription subscription,
+                                        Invoice invoice, JsonObject raw, Long eventCreated) {
+        if (current == null || current.getPaymentRecoveryId() != null
+                || !("canceled".equals(current.getStatus()) || "incomplete_expired".equals(current.getStatus()))
+                || !"subscription_create".equals(invoice.getBillingReason())
+                || !BillingEntitlementPolicy.allowsPlanRefresh(subscription.getStatus())
+                || invoice.getAmountPaid() == null || invoice.getAmountPaid() <= 0
+                || !hasText(invoice.getId()) || !invoice.getId().equals(subscription.getLatestInvoice())
+                || !hasText(invoice.getCustomer()) || !invoice.getCustomer().equals(current.getStripeCustomerId())
+                || !hasText(current.getClerkUserId()) || !current.getClerkUserId().equals(subscriptionUserMetadata(subscription))) {
+            return false;
+        }
+        // Legacy cancellation mirrors can contain either UTC or Beijing wall time.
+        // Reject events older than both interpretations. An ambiguous timestamp
+        // alone never authorizes a grant: verify the live line and pending Checkout.
+        if ("canceled".equals(current.getStatus()) && current.getLastSyncedAt() != null
+                && (eventCreated == null || eventCreated < DateTimeFormats.toEpochSecond(current.getLastSyncedAt()))) {
+            return false;
+        }
+        return matchesContractLine(invoice, raw, subscription, resolveSubscriptionPeriodStart(subscription));
+    }
+
+    private boolean matchesContractLine(Invoice invoice, JsonObject raw, Subscription subscription, Long effectiveAt) {
+        if (effectiveAt == null || invoice.getLines() == null || invoice.getLines().getData() == null
+                || invoice.getLines().getData().size() != 1 || Boolean.TRUE.equals(invoice.getLines().getHasMore())
+                || subscription.getItems() == null || subscription.getItems().getData() == null
+                || subscription.getItems().getData().size() != 1) return false;
         InvoiceLineItem line = invoice.getLines().getData().get(0);
         SubscriptionItem item = subscription.getItems().getData().get(0);
+        if (line == null || item == null || item.getPrice() == null) return false;
         // A fully discounted renewal can still have a positive subtotal.
         boolean billed = (invoice.getSubtotal() != null && invoice.getSubtotal() > 0)
                 || (invoice.getAmountPaid() != null && invoice.getAmountPaid() > 0);
-        if (line.getPeriod() == null || !Objects.equals(line.getPeriod().getStart(), effectiveAt.toEpochSecond(ZoneOffset.UTC))
+        if (line.getPeriod() == null || !Objects.equals(line.getPeriod().getStart(), effectiveAt)
                 || !Objects.equals(line.getPeriod().getStart(), resolveSubscriptionPeriodStart(subscription))
                 || line.getPeriod().getEnd() == null || !line.getPeriod().getEnd().equals(resolveSubscriptionPeriodEnd(subscription))
                 || !Objects.equals(1L, line.getQuantity()) || !Objects.equals(1L, item.getQuantity())

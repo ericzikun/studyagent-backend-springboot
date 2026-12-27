@@ -909,7 +909,9 @@ public class StripeBillingWebhookService {
         if ("subscription".equals(purchaseType)
                 || IntroTrialPlans.PURCHASE_TYPE_INTRO_TRIAL.equals(purchaseType)) {
             boolean paymentSettled = "paid".equals(session.getPaymentStatus());
-            updateCheckoutSubscriptionLink(session, clerkUserId, metadata.get("plan_code"), paymentSettled);
+            if (!updateCheckoutSubscriptionLink(session, clerkUserId, metadata.get("plan_code"), paymentSettled)) {
+                return;
+            }
             if (paymentSettled && session.getSubscription() != null) {
                 capturePaymentSucceeded(
                         clerkUserId,
@@ -2205,16 +2207,21 @@ public class StripeBillingWebhookService {
         // Reading Stripe before waiting for it can persist the intermediate renewal flag.
         // Probe without a gap lock for new subscriptions that are not yet bound.
         UserSubscriptionEntity locked = null;
-        if ("customer.subscription.updated".equals(event.getType())) {
-            UserSubscriptionEntity bound = userSubscriptionMapper.selectByStripeSubscriptionId(eventSubscription.getId());
-            if (bound != null) {
-                locked = userSubscriptionMapper.selectByUserForUpdate(bound.getClerkUserId());
-                if (locked == null || !eventSubscription.getId().equals(locked.getStripeSubscriptionId())) return;
-            }
-        }
         Subscription subscription = eventSubscription;
         boolean authoritativeDeleted = deleted;
         try {
+            if (!deleted) {
+                String id = eventSubscription.getId();
+                UserSubscriptionEntity bound = userSubscriptionMapper.selectByStripeSubscriptionId(id);
+                String owner = bound != null ? bound.getClerkUserId() : subscriptionUserMetadata(eventSubscription);
+                // With no visible binding or metadata the first read is for discovery only.
+                // A concurrent first purchase and cancellation may commit while we wait.
+                if (!hasText(owner)) owner = resolveUserId(retrieveStripeSubscription(id));
+                locked = userSubscriptionMapper.selectByUserForUpdate(owner);
+                if (bound != null && locked == null) return;
+                if ((bound != null || BillingDomainServiceImpl.hasBlockingStripeSubscription(locked))
+                        && !id.equals(locked.getStripeSubscriptionId())) return;
+            }
             Subscription remote = retrieveStripeSubscription(eventSubscription.getId());
             if (remote != null) {
                 subscription = remote;
@@ -2425,7 +2432,11 @@ public class StripeBillingWebhookService {
             log.info("Ignore schedule event without subscription binding: schedule={}", schedule == null ? null : schedule.getId());
             return;
         }
-        UserSubscriptionEntity existing = userSubscriptionMapper.selectByStripeSubscriptionIdForUpdate(subscriptionId);
+        // The cancellation path already holds the user row when it clears the unique
+        // subscription index. Only discover the owner here, then lock in the same order.
+        UserSubscriptionEntity owner = userSubscriptionMapper.selectByStripeSubscriptionId(subscriptionId);
+        if (owner == null || !hasText(owner.getClerkUserId())) return;
+        UserSubscriptionEntity existing = userSubscriptionMapper.selectByUserForUpdate(owner.getClerkUserId());
         if (existing == null || !subscriptionId.equals(existing.getStripeSubscriptionId()) || !hasText(schedule.getId())) return;
         if ("active".equals(schedule.getStatus()) || "not_started".equals(schedule.getStatus())) {
             // Even the same schedule ID can have multiple revisions. Never project an
@@ -2729,12 +2740,28 @@ public class StripeBillingWebhookService {
         userSubscriptionMapper.update(null, update);
     }
 
-    private void updateCheckoutSubscriptionLink(
+    /** False means the session may supply an order reference only, never membership fulfillment. */
+    private boolean updateCheckoutSubscriptionLink(
             Session session,
             String clerkUserId,
             String planCode,
             boolean paymentSettled) {
-        UserSubscriptionEntity existing = findByUser(clerkUserId);
+        // Invoice and subscription events lock by user first. Updating by primary key
+        // before taking that lock in syncSubscription can deadlock with either event.
+        UserSubscriptionEntity existing = userSubscriptionMapper.selectByUserForUpdate(clerkUserId);
+        if (BillingDomainServiceImpl.hasBlockingStripeSubscription(existing)) {
+            boolean sameSubscription = existing.getStripeSubscriptionId().equals(session.getSubscription());
+            if (!sameSubscription || !paymentSettled) {
+                linkInitialOrderIfMissing(session, clerkUserId);
+                return false;
+            }
+            // invoice.paid can finish before Checkout. Keep the current plan and any
+            // later reservation, while still allowing paid trial setup for this subscription.
+            if (!"incomplete".equals(existing.getStatus())) {
+                linkInitialOrderIfMissing(session, clerkUserId);
+                return true;
+            }
+        }
         LocalDateTime now = LocalDateTime.now();
         // For intro trial, pending must be the conversion target (basic_*), never the trial SKU.
         String pendingPlanCode = paymentSettled ? resolveCheckoutPendingPlanCode(planCode) : null;
@@ -2761,10 +2788,18 @@ public class StripeBillingWebhookService {
                     .set(!paymentSettled, UserSubscriptionEntity::getPendingEffectiveAt, null)
                     .set(UserSubscriptionEntity::getUpdatedAt, now));
         }
+        linkInitialOrderIfMissing(session, clerkUserId);
+        return true;
+    }
+
+    private void linkInitialOrderIfMissing(Session session, String clerkUserId) {
+        if (!hasText(clerkUserId) || !hasText(session.getId()) || !hasText(session.getSubscription())) return;
         rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getClerkUserId, clerkUserId)
                 .eq(RechargeOrderEntity::getStripeSessionId, session.getId())
+                .isNull(RechargeOrderEntity::getStripeSubscriptionId)
                 .set(RechargeOrderEntity::getStripeSubscriptionId, session.getSubscription())
-                .set(RechargeOrderEntity::getUpdatedAt, now));
+                .set(RechargeOrderEntity::getUpdatedAt, LocalDateTime.now()));
     }
 
     private String resolveCheckoutPendingPlanCode(String planCode) {
@@ -3644,10 +3679,14 @@ public class StripeBillingWebhookService {
                 .set(RechargeOrderEntity::getUpdatedAt, now));
     }
 
-    private String resolveUserId(Subscription subscription) {
-        String fromMetadata = subscription.getMetadata() == null
+    private static String subscriptionUserMetadata(Subscription subscription) {
+        return subscription.getMetadata() == null
                 ? null
                 : subscription.getMetadata().get("clerk_user_id");
+    }
+
+    private String resolveUserId(Subscription subscription) {
+        String fromMetadata = subscriptionUserMetadata(subscription);
         if (fromMetadata != null && !fromMetadata.isBlank()) {
             return fromMetadata;
         }
@@ -3666,13 +3705,6 @@ public class StripeBillingWebhookService {
             return byCustomer.getClerkUserId();
         }
         throw new IllegalStateException("Cannot resolve user for subscription: " + subscription.getId());
-    }
-
-    private UserSubscriptionEntity findByUser(String clerkUserId) {
-        return userSubscriptionMapper.selectOne(
-                new LambdaQueryWrapper<UserSubscriptionEntity>()
-                        .eq(UserSubscriptionEntity::getClerkUserId, clerkUserId)
-                        .last("LIMIT 1"));
     }
 
     private BillingRobotNotifyGateway billingRobotNotifyGateway() {

@@ -62,7 +62,12 @@ final class UpgradeCreditBasisResolver {
             String subscriptionLatestInvoiceId,
             String currency,
             LocalDateTime periodStart,
-            LocalDateTime periodEnd) {
+            LocalDateTime periodEnd,
+            int carriedCreditCents) {
+        Basis(int net, String invoice, String type, String order, String intent, String latest,
+              String currency, LocalDateTime start, LocalDateTime end) {
+            this(net, invoice, type, order, intent, latest, currency, start, end, 0);
+        }
         static Basis zero(String sourceType, String sourceInvoiceId, String currency,
                           LocalDateTime periodStart, LocalDateTime periodEnd) {
             return new Basis(0, sourceInvoiceId, sourceType, null, null, sourceInvoiceId,
@@ -88,11 +93,18 @@ final class UpgradeCreditBasisResolver {
     private final RechargeOrderMapper rechargeOrderMapper;
     private final SubscriptionPaymentRecoveryMapper recoveryMapper;
     private final Gateway gateway;
+    private final boolean transferPolicy;
 
     UpgradeCreditBasisResolver(
             RechargeOrderMapper rechargeOrderMapper,
             SubscriptionPaymentRecoveryMapper recoveryMapper,
             Gateway gateway) {
+        this(rechargeOrderMapper, recoveryMapper, gateway, UpgradeChargeCalculator.TRANSFER_VERSION);
+    }
+
+    UpgradeCreditBasisResolver(RechargeOrderMapper rechargeOrderMapper,
+            SubscriptionPaymentRecoveryMapper recoveryMapper, Gateway gateway, int snapshotVersion) {
+        this.transferPolicy = snapshotVersion >= UpgradeChargeCalculator.TRANSFER_VERSION;
         this.rechargeOrderMapper = rechargeOrderMapper;
         this.recoveryMapper = recoveryMapper;
         this.gateway = gateway;
@@ -210,7 +222,128 @@ final class UpgradeCreditBasisResolver {
             }
             throw unavailable("The settled source payment is unavailable");
         }
-        return uniqueByInvoice.values().iterator().next();
+        Basis basis = uniqueByInvoice.values().iterator().next();
+        if (!transferPolicy) return basis;
+        if (hasText(basis.sourceInvoiceId()) && rechargeOrderMapper.countOtherTransfers(userId,
+                current.getStripeSubscriptionId(), excludeOrderNo == null ? "" : excludeOrderNo,
+                basis.sourceInvoiceId()) != 0) {
+            throw unavailable("The source payment has already been credited");
+        }
+        if (manual == null || basis != manual.basis()) return basis;
+        int carried = verifiedTransfer(manual.order(), basis, current, customerId, new java.util.HashSet<>());
+        return new Basis(basis.netPaidCents(), basis.sourceInvoiceId(), basis.sourceType(), basis.sourceOrderNo(),
+                basis.sourcePaymentIntentId(), latestInvoiceId, planCurrency, periodStart, periodEnd, carried);
+    }
+
+    // Only the credit actually applied to this checkout is added. Ancestors prove that
+    // transfer and must never be summed again. V2 credited cash only, even on a longer chain.
+    private int verifiedTransfer(RechargeOrderEntity order, Basis paid, UserSubscriptionEntity current,
+                                 String customer, java.util.Set<String> seen) throws StripeException {
+        if (!seen.add(paid.sourceInvoiceId())) throw unavailable("Invalid upgrade chain");
+        JsonObject ctx = parseObject(order.getBizContext());
+        if (ctx == null || !ctx.has("credit_cents")) {
+            if (hasText(order.getBizContext()) && ctx == null
+                    || "annual_diff".equals(order.getUpgradeChargeType()) && hasText(order.getPlanCode())
+                    && order.getPlanCode().endsWith("_yearly")) throw unavailable("Missing annual transfer evidence");
+            return 0;
+        }
+        int credit = cents(ctx, "credit_cents");
+        if (credit == 0) return 0;
+        int version = cents(ctx, "snapshot_version");
+        int months = cents(ctx, "remaining_annual_months_excluding_current");
+        int cash = cents(ctx, "current_net_paid_cents");
+        int previous = version == 2 ? 0 : cents(ctx, "carried_credit_cents");
+        Integer quoted = order.getQuotedAmountCents();
+        String source = readString(ctx, "source_invoice_id");
+        String type = readString(ctx, "source_type");
+        if ((version != 2 && version != UpgradeChargeCalculator.TRANSFER_VERSION)
+                || !"annual_diff".equals(order.getUpgradeChargeType())
+                || !"year".equals(readString(ctx, "current_interval")) || !"year".equals(readString(ctx, "target_interval"))
+                || !hasText(source) || "null".equals(source) || seen.contains(source)
+                || quoted == null || quoted < paid.netPaidCents() || (long) quoted + credit > Integer.MAX_VALUE
+                || version >= 3 && cents(ctx, "target_price_cents") != quoted + credit
+                || credit != UpgradeChargeCalculator.annualCredit(cash, previous, months, quoted + credit)
+                || rechargeOrderMapper.countOtherTransfers(order.getClerkUserId(), order.getStripeSubscriptionId(),
+                        order.getOrderNo(), source) != 0) {
+            throw unavailable("Invalid or duplicate annual transfer");
+        }
+        var zone = BillingPeriodTimes.zoneOrNull(readString(ctx, "old_period_time_zone"));
+        var start = parseTime(readString(ctx, "old_period_start"));
+        var end = parseTime(readString(ctx, "old_period_end"));
+        if (zone == null || start == null || end == null || !start.isBefore(end))
+            throw unavailable("Missing previous contract period");
+        long from = BillingPeriodTimes.epoch(start, zone);
+        long until = BillingPeriodTimes.epoch(end, zone);
+        String intent = readString(ctx, "source_payment_intent_id");
+        if ("manual_upgrade".equals(type)) {
+            String number = readString(ctx, "source_order_no");
+            if (!hasText(number) || !hasText(intent) || intent.equals(paid.sourcePaymentIntentId()))
+                throw unavailable("Missing previous upgrade reference");
+            var prior = rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                    .eq(RechargeOrderEntity::getOrderNo, number)
+                    .eq(RechargeOrderEntity::getClerkUserId, order.getClerkUserId())
+                    .eq(RechargeOrderEntity::getStripeSubscriptionId, order.getStripeSubscriptionId()));
+            if (prior == null || !"completed".equals(prior.getStatus())
+                    || !"subscription_upgrade_manual".equals(prior.getOrderType()) || !number.equals(prior.getOrderNo())
+                    || !order.getClerkUserId().equals(prior.getClerkUserId())
+                    || !order.getStripeSubscriptionId().equals(prior.getStripeSubscriptionId())
+                    || !hasText(order.getPlanCode()) || !order.getPlanCode().equals(prior.getTargetPlanCode())
+                    || !matchesCurrentEntitlementPeriod(prior, fromEpoch(from), fromEpoch(until))
+                    || !paid.currency().equals(normalize(prior.getCurrency()))) throw unavailable("Invalid previous upgrade");
+            var priorPaid = resolveManualUpgradePayment(prior, order.getClerkUserId(), current,
+                    customer, paid.currency(), fromEpoch(from), fromEpoch(until), null);
+            if (!source.equals(priorPaid.sourceInvoiceId()) || !intent.equals(priorPaid.sourcePaymentIntentId())
+                    || cash != priorPaid.netPaidCents()
+                    || version >= 3 && previous != verifiedTransfer(prior, priorPaid, current, customer, seen)) {
+                throw unavailable("Previous upgrade value changed");
+            }
+        } else {
+            if (previous != 0 || !("renewal_invoice".equals(type) || "recovery_invoice".equals(type)))
+                throw unavailable("Invalid annual credit origin");
+            Invoice invoice = gateway.retrieveInvoice(source);
+            validateInvoiceBasics(invoice, paid.currency(), customer);
+            if (!source.equals(invoice.getId()) || !customer.equals(invoice.getCustomer())
+                    || !order.getStripeSubscriptionId().equals(invoice.getSubscription())
+                    || !paid.currency().equals(normalize(invoice.getCurrency())) || invoice.getAmountPaid() == null
+                    || invoice.getAmountPaid() <= 0
+                    || hasText(intent) && !intent.equals(invoice.getPaymentIntent())) throw unavailable("Wrong source invoice");
+            if ("renewal_invoice".equals(type)) {
+                var original = new SubscriptionPlanEntity();
+                original.setStripePriceId(readString(ctx, "old_price_id"));
+                validateRenewalInvoiceCycle(invoice, original, paid.currency(), from, until);
+            } else {
+                var recovery = recoveryMapper == null ? null : recoveryMapper.selectByInvoice(source);
+                if (recovery == null || !source.equals(recovery.getEntitlementInvoiceId())
+                        || !order.getClerkUserId().equals(recovery.getClerkUserId())
+                        || !order.getStripeSubscriptionId().equals(recovery.getStripeSubscriptionId())
+                        || !"GRANTED".equals(recovery.getGrantState()) || !"PAID".equals(recovery.getStatus())
+                        || !DateTimeFormats.fromInstant(Instant.ofEpochSecond(from)).equals(recovery.getEntitlementStartAt())
+                        || !DateTimeFormats.fromInstant(Instant.ofEpochSecond(until)).equals(recovery.getEntitlementEndAt()))
+                    throw unavailable("Missing recovery entitlement evidence");
+            }
+            PaymentIntent pi = null;
+            if (hasText(invoice.getPaymentIntent())) {
+                pi = gateway.retrievePaymentIntent(invoice.getPaymentIntent());
+                validatePaymentIntent(pi, invoice.getPaymentIntent(), paid.currency(), customer);
+                validatePaymentIntentAmount(pi, invoice.getAmountPaid());
+            }
+            if (netPaidCents(invoice, resolveCharge(invoice, pi, customer)) != cash)
+                throw unavailable("Transferred invoice value changed");
+        }
+        return credit;
+    }
+
+    private static int cents(JsonObject ctx, String key) {
+        try {
+            var value = ctx.get(key);
+            if (value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber()) {
+                int n = value.getAsBigDecimal().intValueExact();
+                if (n >= 0) return n;
+            }
+        } catch (ArithmeticException | NumberFormatException invalid) {
+            throw unavailable("Invalid transfer value: " + key);
+        }
+        throw unavailable("Missing or negative transfer value: " + key);
     }
 
     private Basis resolveRecoverySource(
@@ -334,7 +467,7 @@ final class UpgradeCreditBasisResolver {
             throw unavailable("Multiple manual upgrade orders match the current entitlement");
         }
         RechargeOrderEntity order = matching.get(0);
-        Basis paid = resolveManualUpgradePayment(order, userId, current, currentPlan, customerId,
+        Basis paid = resolveManualUpgradePayment(order, userId, current, customerId,
                 currency, periodStart, periodEnd, latestInvoiceId);
         return new ManualSource(paid, order);
     }
@@ -353,7 +486,8 @@ final class UpgradeCreditBasisResolver {
                 throw unavailable("upgrade_source_legacy_snapshot: missing subscription invoice");
             }
             if (!invoice.getId().equals(latest)) return false;
-            if ("annual_full".equals(order.getUpgradeChargeType())) {
+            if ("annual_full".equals(order.getUpgradeChargeType())
+                    || ("annual_diff".equals(order.getUpgradeChargeType()) && context.has("paid_annual_upgrade_start"))) {
                 // The switch reset the anchor. The old invoice must match the pre-switch
                 // price and period, not the newly purchased year.
                 var zone = BillingPeriodTimes.zoneOrNull(readString(context, "old_period_time_zone"));
@@ -419,7 +553,6 @@ final class UpgradeCreditBasisResolver {
             RechargeOrderEntity order,
             String userId,
             UserSubscriptionEntity current,
-            SubscriptionPlanEntity currentPlan,
             String customerId,
             String currency,
             LocalDateTime periodStart,
@@ -441,7 +574,7 @@ final class UpgradeCreditBasisResolver {
             if (session == null) {
                 throw unavailable("Manual upgrade checkout session is unavailable");
             }
-            validateManualUpgradeSession(session, order, userId, current, currentPlan, customerId, currency);
+            validateManualUpgradeSession(session, order, userId, current, customerId, currency);
         }
         String paymentIntentId = firstNonBlank(
                 order.getStripePaymentIntentId(),
@@ -514,7 +647,6 @@ final class UpgradeCreditBasisResolver {
             RechargeOrderEntity order,
             String userId,
             UserSubscriptionEntity current,
-            SubscriptionPlanEntity currentPlan,
             String customerId,
             String currency) {
         if (!"paid".equalsIgnoreCase(session.getPaymentStatus())) {
@@ -548,7 +680,7 @@ final class UpgradeCreditBasisResolver {
                 throw unavailable("Manual upgrade checkout subscription mismatch");
             }
             if (hasText(metadata.get("target_plan_code"))
-                    && !metadata.get("target_plan_code").equals(currentPlan.getPlanCode())) {
+                    && !metadata.get("target_plan_code").equals(order.getTargetPlanCode())) {
                 throw unavailable("Manual upgrade checkout target mismatch");
             }
         }
@@ -764,6 +896,9 @@ final class UpgradeCreditBasisResolver {
         if (Boolean.TRUE.equals(charge.getDisputed())) {
             throw unavailable("Settled payment is under dispute");
         }
+        if (transferPolicy && (Boolean.TRUE.equals(charge.getRefunded()) || !Long.valueOf(0).equals(charge.getAmountRefunded()))) {
+            throw unavailable("Refund status requires review before transferring credit");
+        }
         if (!Boolean.TRUE.equals(charge.getPaid())
                 || !"succeeded".equalsIgnoreCase(charge.getStatus())) {
             throw unavailable("Settled payment charge is not successful");
@@ -799,6 +934,9 @@ final class UpgradeCreditBasisResolver {
 
     private long netBeforeRefundCents(Invoice invoice) {
         long amountPaid = invoice.getAmountPaid() == null ? 0L : invoice.getAmountPaid();
+        if (transferPolicy && invoice.getTotalExcludingTax() != null) {
+            amountPaid = Math.min(amountPaid, Math.max(0L, invoice.getTotalExcludingTax()));
+        }
         Long subtotal = invoice.getSubtotalExcludingTax() != null
                 ? invoice.getSubtotalExcludingTax()
                 : invoice.getSubtotal();

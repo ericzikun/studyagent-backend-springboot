@@ -1469,6 +1469,7 @@ class SubscriptionPaymentRecoveryServiceTest {
     @org.junit.jupiter.params.provider.ValueSource(strings={"reconcile","customer.subscription.deleted","customer.subscription.updated"})
     void canceledPaidCycleExpiresAccountOnlyOnceAndKeepsItsReceipt(String entry) {
         var f=paidCancellationFixture(true,true);String admission=f.root().getContractSnapshot();
+        Instant before = Instant.now();
         var end=f.root().getEntitlementEndAt();
         for(int i=0;i<2;i++){
             if("reconcile".equals(entry))service.reconcile(1L);
@@ -1481,6 +1482,10 @@ class SubscriptionPaymentRecoveryServiceTest {
         assertEquals("PAID",f.root().getStatus());assertEquals("GRANTED",f.root().getGrantState());assertEquals("in_old",f.root().getEntitlementInvoiceId());
         assertEquals(admission,f.root().getContractSnapshot());assertEquals(end,f.root().getEntitlementEndAt());
         assertNotNull(f.root().getAccountClosedAt());assertEquals("PAID_PERIOD_ENDED",f.root().getCloseReason());assertNull(f.root().getNextReconcileAt());
+        assertFalse(StripeBillingWebhookService.shouldIgnorePaidInvoiceSync(
+                f.user(), "sub_new", before.plusSeconds(300).getEpochSecond()));
+        assertTrue(StripeBillingWebhookService.shouldIgnorePaidInvoiceSync(
+                f.user(), "sub_old", before.minusSeconds(60).getEpochSecond()));
         verify(f.quota(),times(1)).clearPlanQuotaAt("user","sub_old","pro_monthly","recovery:1:paid-period-ended",f.snapshot().businessNow());
         verify(f.quota(),times(1)).pauseAddonsAt("user","sub_old","recovery:1:paid-period-ended:addons",f.snapshot().businessNow());
         // A late receipt must remain historical, not become a second grant or a false double-payment hold.
@@ -2105,6 +2110,38 @@ class SubscriptionPaymentRecoveryServiceTest {
         assertEquals("SET_CANCEL_PREFERENCE",capture.getValue().getActionType());assertTrue(capture.getValue().getPayloadJson().contains("cancel_at_period_end"));
         assertEquals("GRANTED",root.getGrantState());assertNotNull(root.getEntitlementEndAt());verify(stripe,never()).execute(any());
     }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"week", "unknown"})
+    void recoveryMustNotResumeUnverifiedPriceWithMissingMetadata(String interval) {
+        var snap = snapshot();
+        var root = existingRoot();
+        snap.subscription().setMetadata(Map.of());
+        var price = snap.subscription().getItems().getData().get(0).getPrice();
+        if ("week".equals(interval)) price.getRecurring().setInterval("week");
+        else price.setRecurring(null);
+        snap.subscription().setCancelAtPeriodEnd(true);
+        ownedFixture(root, snap);
+        assertEquals("PAYMENT_PROCESSING", assertThrows(BillingDomainException.class,
+                () -> service.setCancellationPreference("user", 1L, false)).getCode());
+        verify(actions, never()).insert(any(SubscriptionRecoveryActionEntity.class));
+        verify(stripe, never()).execute(any());
+    }
+
+    @Test void recoveryCannotResumeWeeklyTrialWithoutConversion() {
+        var snap = snapshot();
+        var root = existingRoot();
+        snap.subscription().setMetadata(Map.of("plan_code", "pro_trial_to_monthly"));
+        var weekly = snap.lines().get(0).getPrice();
+        weekly.getRecurring().setInterval("week");
+        snap.subscription().getItems().getData().get(0).setPrice(weekly);
+        snap.subscription().setCancelAtPeriodEnd(true);
+        ownedFixture(root, snap);
+        assertEquals("PAYMENT_PROCESSING", assertThrows(BillingDomainException.class,
+                () -> service.setCancellationPreference("user", 1L, false)).getCode());
+        verify(actions, never()).insert(any(SubscriptionRecoveryActionEntity.class));
+        verify(stripe, never()).execute(any());
+    }
+
     @Test void resumeWhileAnOlderCancellationIsInFlightMustPersistTheOppositeIntent() {
         var snap=snapshot();var root=existingRoot();root.setContractSnapshot("{\"cancellation_intent\":{\"action_key\":\"old_cancel\",\"requested\":true}}");ownedFixture(root,snap);
         var previous=new SubscriptionRecoveryActionEntity();previous.setId(98L);previous.setActionKey("old_cancel");previous.setActionType("SET_CANCEL_PREFERENCE");previous.setStatus("DISPATCHING");when(actions.selectByKey("old_cancel")).thenReturn(previous);when(actions.selectByRecovery(1L)).thenReturn(List.of(previous));
@@ -2112,6 +2149,22 @@ class SubscriptionPaymentRecoveryServiceTest {
         assertEquals("PAYMENT_PROCESSING",assertThrows(BillingDomainException.class,()->service.setCancellationPreference("user",1L,false)).getCode());
         var capture=org.mockito.ArgumentCaptor.forClass(SubscriptionRecoveryActionEntity.class);verify(actions).insert(capture.capture());assertTrue(capture.getValue().getPayloadJson().contains("false"));
     }
+    @Test
+    void queuedResumeMustRecheckPriceAtDispatch() {
+        var snap = snapshot();
+        var root = existingRoot();
+        root.setContractSnapshot("{\"cancellation_intent\":{\"action_key\":\"resume\",\"requested\":false}}");
+        snap.subscription().setCancelAtPeriodEnd(true);
+        snap.subscription().getItems().getData().get(0).getPrice().getRecurring().setInterval("week");
+        ownedFixture(root, snap);
+        var action = readyAction("SET_CANCEL_PREFERENCE", "sub_old");
+        action.setActionKey("resume");
+        action.setPayloadJson("{\"cancel_at_period_end\":false}");
+        service.runDueAction(10L);
+        assertEquals("SKIPPED", action.getStatus());
+        verify(stripe, never()).execute(any());
+    }
+
     @Test void supersededCancellationIntentNeverDispatchesAnOlderPreference() {
         var snap=snapshot();var root=existingRoot();root.setContractSnapshot("{\"cancellation_intent\":{\"action_key\":\"new_intent\"}}");ownedFixture(root,snap);
         var action=readyAction("SET_CANCEL_PREFERENCE","sub_old");action.setActionKey("old_intent");action.setPayloadJson("{\"cancel_at_period_end\":true}");
@@ -2399,6 +2452,9 @@ class SubscriptionPaymentRecoveryServiceTest {
              "livemode":false,"auto_advance":true,"payment_intent":"pi_old"}
             """,Invoice.class);
         Subscription sub=ApiResource.GSON.fromJson("{\"id\":\"sub_old\",\"customer\":\"cus_old\",\"status\":\"past_due\",\"cancel_at_period_end\":false,\"items\":{\"data\":[{\"price\":{\"id\":\"price_old\"},\"quantity\":1}]}}",Subscription.class);
+        var recurring = new com.stripe.model.Price.Recurring();
+        recurring.setInterval("month");
+        sub.getItems().getData().get(0).getPrice().setRecurring(recurring);
         InvoiceLineItem line=ApiResource.GSON.fromJson("""
             {"id":"il_old","type":"subscription","subscription":"sub_old","subscription_item":"si_old","proration":false,"currency":"usd",
              "price":{"id":"price_old","type":"recurring","currency":"usd","recurring":{"interval":"month","interval_count":1}},
@@ -2730,6 +2786,79 @@ class SubscriptionPaymentRecoveryServiceTest {
                 ApiResource.GSON.fromJson(rawSchedule,SubscriptionSchedule.class),snapshot.lines(),snapshot.paymentIntent(),snapshot.charge(),snapshot.businessNow());
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"cancel_first","paid_first","overlap","shift_in_flight",
+            "changed_terms","wrong_date","untracked","wrong_target","failed_cancel"})
+    void paidShiftHonorsOnlyVerifiedPeriodEndCancellation(String order) {
+        var f=postAdmissionContractFixture(false);
+        var sub=f.remote().get().subscription();
+        long end=SubscriptionRecoveryPolicy.paidPeriodEnd(now,"month",1).getEpochSecond();
+        sub.setCurrentPeriodEnd(end-6*86400);
+        sub.setCurrency("usd");
+        sub.getItems().getData().get(0).getPrice().setUnitAmount(2900L);
+        var saved=com.google.gson.JsonParser.parseString(f.root().getContractSnapshot()).getAsJsonObject();
+        saved.getAsJsonObject("recovery_admission").addProperty("scheduleClass","NO_SCHEDULE");
+        saved.getAsJsonObject("recovery_admission").addProperty("contractHash",
+                RecoveryContractClassifier.classify(sub,null,true,"price_old",1L).contractHash());
+        f.root().setContractSnapshot(saved.toString());
+        when(stripe.execute(any())).thenAnswer(call->{
+            SubscriptionRecoveryActionEntity action=call.getArgument(0);
+            if("SET_CANCEL_PREFERENCE".equals(action.getActionType())){
+                sub.setCancelAtPeriodEnd(true);
+                sub.setCancelAt(sub.getCurrentPeriodEnd());
+                if("overlap".equals(order)){
+                    var pending=f.ledger().stream().filter(a->"SHIFT_RENEWAL".equals(a.getActionType())).findFirst().orElseThrow();
+                    service.runDueAction(pending.getId());
+                    assertEquals("READY",pending.getStatus());
+                }
+            }else{
+                assertEquals("SHIFT_RENEWAL",action.getActionType());
+                if("shift_in_flight".equals(order))service.setCancellationPreference("user",1L,true);
+                assertEquals(end,((Number)SubscriptionRecoveryStripeGateway.thaw(action.getPayloadJson()).get("trial_end")).longValue());
+                assertTrue(sub.getCancelAtPeriodEnd());
+                sub.setTrialEnd(end);sub.setCurrentPeriodEnd(end);sub.setCancelAt(end);sub.setPauseCollection(null);
+            }
+            return new SubscriptionRecoveryStripeGateway.WriteResult("SUCCEEDED","req_test",null,sub);
+        });
+        if("cancel_first".equals(order)){
+            var paid=f.remote().get();
+            var unpaid=snapshot();
+            unpaid.invoice().setAutoAdvance(false);
+            f.remote().set(new SubscriptionRecoveryStripeGateway.Snapshot(unpaid.invoice(),sub,null,
+                    unpaid.lines(),unpaid.paymentIntent(),unpaid.charge(),now));
+            service.setCancellationPreference("user",1L,true);
+            assertTrue(f.history().isEmpty());
+            f.remote().set(paid);
+            service.reconcile(1L);
+        }else{
+            service.reconcile(1L);
+            if("untracked".equals(order)){
+                sub.setCancelAtPeriodEnd(true);sub.setCancelAt(sub.getCurrentPeriodEnd());
+            }else if(!"shift_in_flight".equals(order))service.setCancellationPreference("user",1L,true);
+        }
+        if(Set.of("wrong_target","failed_cancel").contains(order)){
+            var cancel=f.ledger().stream().filter(a->"SET_CANCEL_PREFERENCE".equals(a.getActionType())).findFirst().orElseThrow();
+            if("wrong_target".equals(order))cancel.setTargetId("sub_other");
+            else cancel.setStatus("FAILED");
+        }
+        if("changed_terms".equals(order))sub.setCollectionMethod("send_invoice");
+        if("wrong_date".equals(order))sub.setCancelAt(sub.getCurrentPeriodEnd()-1);
+        var shift=f.ledger().stream().filter(a->"SHIFT_RENEWAL".equals(a.getActionType())).findFirst()
+                .orElseThrow(()->new AssertionError(f.root().getReviewReason()));
+        service.runDueAction(shift.getId());
+        service.runDueAction(shift.getId());
+        assertOriginalCashPeriodAndOneGrant(f);
+        if(Set.of("changed_terms","wrong_date","untracked","wrong_target","failed_cancel").contains(order)){
+            assertEquals("SKIPPED_CONTRACT_CHANGED",shift.getSkipReason());
+            verify(stripe,never()).execute(argThat(a->"SHIFT_RENEWAL".equals(a.getActionType())));
+            return;
+        }
+        assertEquals("SUCCEEDED",shift.getStatus(),f.root().getReviewReason());
+        assertEquals("CONFIRMED",f.root().getAnchorSyncState(),f.root().getReviewReason());
+        assertEquals(end,sub.getCancelAt());assertTrue(f.user().getCancelAtPeriodEnd());
+        verify(stripe,times(2)).execute(any());verify(stripe,never()).preview(anyString());
+    }
+
     private record PostAdmissionContractFixture(SubscriptionPaymentRecoveryEntity root,
             java.util.concurrent.atomic.AtomicReference<SubscriptionRecoveryStripeGateway.Snapshot> remote,
             List<SubscriptionRecoveryActionEntity> ledger,List<RechargeOrderEntity> history,
@@ -3056,4 +3185,198 @@ class SubscriptionPaymentRecoveryServiceTest {
         return a;
     }
 
+
+    @Test void onlyASeparateVerifiedNextBillCanLeavePaidRecoveryForCancellation() {
+        var root = existingRoot();
+        ownedFixture(root, snapshot());
+        assertNull(service.followingRenewal("user", 1L));
+        verify(stripe, never()).readSubscription(anyString());
+        root.setStatus("PAID");
+        root.setGrantState("GRANTED");
+        root.setProtectionState("RELEASED");
+        root.setAnchorSyncState("CONFIRMED");
+        root.setEntitlementEndAt(com.studyagent.common.datetime.DateTimeFormats.fromInstant(now));
+        var base = snapshot();
+        var next = new SubscriptionRecoveryStripeGateway.Snapshot(base.invoice(), base.subscription(),
+                null, base.lines(), null, null, now);
+        next.subscription().setStatus("active");
+        next.subscription().setLatestInvoice("in_old");
+        when(stripe.readSubscription("sub_old")).thenReturn(next.subscription());
+        assertNull(service.followingRenewal("user", 1L));
+        next.subscription().setLatestInvoice("in_next");
+        next.invoice().setId("in_next");
+        next.invoice().setStatus("draft");
+        next.invoice().setAttempted(false);
+        next.invoice().setPaymentIntent(null);
+        next.invoice().setCreated(now.getEpochSecond());
+        next.lines().get(0).getPeriod().setStart(now.minusSeconds(10).getEpochSecond());
+        when(stripe.readInvoice("in_next")).thenReturn(next);
+        assertNull(service.followingRenewal("user", 1L));
+        next.lines().get(0).getPeriod().setStart(now.getEpochSecond());
+        assertSame(next, service.followingRenewal("user", 1L));
+        var user = users.selectByUserForUpdate("user");
+        assertEquals(1L, user.getPaymentRecoveryId());
+        service.releasePaidCycle(user, next);
+        assertNotNull(root.getAccountClosedAt());
+        assertEquals("PAID_PERIOD_ENDED", root.getCloseReason());
+        assertNull(user.getPaymentRecoveryId());
+        assertEquals("PAID", root.getStatus());
+        assertEquals("GRANTED", root.getGrantState());
+    }
+
+    @Test void paidRecoveryCannotConfirmOnlyNextPeriodWhenTheNewDraftAppearsBeforeDispatch() {
+        var f = paidPreferenceFixture("month");
+        var sub = f.snapshot().subscription();
+        sub.setLatestInvoice("in_old");
+        when(stripe.readSubscription("sub_old")).thenReturn(sub);
+        // Same two calls as BillingDomainServiceImpl when the first read sees no successor.
+        assertNull(service.followingRenewal("user", 1L));
+
+        long start = sub.getCurrentPeriodEnd();
+        var after = Instant.ofEpochSecond(start + 1);
+        long end = SubscriptionRecoveryPolicy.paidPeriodEnd(Instant.ofEpochSecond(start), "month", 1).getEpochSecond();
+        sub.setStatus("active");
+        sub.setCurrentPeriodStart(start);
+        sub.setCurrentPeriodEnd(end);
+        sub.setLatestInvoice("in_next");
+        var next = snapshot();
+        var bill = next.invoice();
+        bill.setId("in_next");
+        bill.setStatus("draft");
+        bill.setAttempted(false);
+        bill.setAttemptCount(0L);
+        bill.setPaid(false);
+        bill.setStartingBalance(0L);
+        bill.setPaymentIntent(null);
+        bill.setCreated(start);
+        next.lines().get(0).getPeriod().setStart(start);
+        next.lines().get(0).getPeriod().setEnd(end);
+        var current = new SubscriptionRecoveryStripeGateway.Snapshot(bill, sub, null, next.lines(), null, null, after);
+        var old = f.snapshot();
+        when(stripe.readInvoice("in_next")).thenReturn(current);
+        when(stripe.readInvoice("in_old")).thenReturn(new SubscriptionRecoveryStripeGateway.Snapshot(
+                old.invoice(), sub, null, old.lines(), old.paymentIntent(), old.charge(), after));
+        when(stripe.listInvoices("sub_old")).thenReturn(List.of(bill, old.invoice()));
+        when(stripe.execute(any())).thenAnswer(call -> {
+            SubscriptionRecoveryActionEntity action = call.getArgument(0);
+            if ("SET_CANCEL_PREFERENCE".equals(action.getActionType())) {
+                sub.setCancelAtPeriodEnd(true);
+                sub.setCancelAt(end);
+            }
+            return new SubscriptionRecoveryStripeGateway.WriteResult("SUCCEEDED","req_cancel",null,sub);
+        });
+        try {
+            service.setCancellationPreference("user", 1L, true);
+        } catch (BillingDomainException pending) {
+            assertEquals("PAYMENT_PROCESSING", pending.getCode());
+            return;
+        }
+        assertFalse(Boolean.TRUE.equals(bill.getAutoAdvance()) && Boolean.FALSE.equals(bill.getAttempted())
+                && "draft".equals(bill.getStatus()) && Boolean.TRUE.equals(sub.getCancelAtPeriodEnd()),
+                "Cancellation succeeded for the next period only. The new unattempted draft can still collect.");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"initial", "dispatch", "reply", "unknown"})
+    void newBillDuringCancellationRoutesToTheSameImmediateStop(String stage) {
+        var f = paidPreferenceFixture("month");
+        var old = f.snapshot();
+        var sub = old.subscription();
+        sub.setLatestInvoice("in_old");
+        long start = sub.getCurrentPeriodEnd();
+        var after = Instant.ofEpochSecond(start + 1);
+        var next = snapshot();
+        var bill = next.invoice();
+        bill.setId("in_next");
+        bill.setStatus("draft");
+        bill.setAttempted(false);
+        bill.setPaymentIntent(null);
+        bill.setCreated(start);
+        next.lines().get(0).getPeriod().setStart(start);
+        var renewal = new SubscriptionRecoveryStripeGateway.Snapshot(
+                bill, sub, null, next.lines(), null, null, after);
+        when(stripe.readInvoice("in_next")).thenReturn(renewal);
+        Runnable advance = () -> {
+            sub.setCurrentPeriodStart(start);
+            sub.setCurrentPeriodEnd(start + 30 * 86400);
+            sub.setStatus("active");
+            sub.setLatestInvoice("in_next");
+        };
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        when(stripe.readInvoice("in_old")).thenAnswer(call -> {
+            if (reads.incrementAndGet() == ("initial".equals(stage) ? 1 : "dispatch".equals(stage) ? 2 : -1))
+                advance.run();
+            return old;
+        });
+        when(stripe.execute(any())).thenAnswer(call -> {
+            assertTrue("reply".equals(stage) || "unknown".equals(stage));
+            advance.run();
+            sub.setCancelAtPeriodEnd(true);
+            return "unknown".equals(stage)
+                    ? new SubscriptionRecoveryStripeGateway.WriteResult("UNKNOWN", null, "timeout", null)
+                    : new SubscriptionRecoveryStripeGateway.WriteResult("SUCCEEDED", "req", null, sub);
+        });
+        var billing = mock(BillingDomainServiceImpl.class);
+        org.springframework.beans.factory.ObjectProvider<BillingDomainServiceImpl> provider =
+                mock(org.springframework.beans.factory.ObjectProvider.class);
+        when(provider.getIfAvailable()).thenReturn(billing);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "membership", provider);
+        when(billing.cancelAfterPaidRecovery(eq("user"), eq(1L), same(renewal), eq(true), any())).thenAnswer(call -> {
+            if (!"initial".equals(stage)) service.requireCurrentCancellation(1L, call.getArgument(4));
+            bill.setAutoAdvance(false);
+            sub.setStatus("canceled");
+            users.selectByUserForUpdate("user").setPaymentRecoveryId(null);
+            return SubscriptionResult.builder().status("free").build();
+        });
+        if ("unknown".equals(stage)) {
+            assertThrows(BillingDomainException.class, () -> service.setCancellationPreference("user", 1L, true));
+            var pending = f.ledger().stream().filter(a -> "SET_CANCEL_PREFERENCE".equals(a.getActionType())).findFirst().orElseThrow();
+            service.runDueAction(pending.getId());
+            assertEquals("SUCCEEDED", pending.getStatus());
+        } else {
+            service.setCancellationPreference("user", 1L, true);
+        }
+        assertFalse(bill.getAutoAdvance());
+        assertEquals("canceled", sub.getStatus());
+        assertEquals("GRANTED", f.root().getGrantState());
+        verify(stripe, times("reply".equals(stage) || "unknown".equals(stage) ? 1 : 0)).execute(any());
+    }
+
+    @Test void alreadyRenewingRecoveryResumeSupersedesThePendingInvoiceTask() {
+        var f = paidPreferenceFixture("month");
+        f.snapshot().subscription().setLatestInvoice("in_next");
+        var tasks = mock(RenewalCancellationTasks.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "renewalTasks", tasks);
+        service.setCancellationPreference("user", 1L, false);
+        verify(tasks).supersede("user", "sub_old", "in_next");
+        verify(stripe, never()).execute(any());
+    }
+
+    @Test void supersededRecoveryCancellationCannotEndTheNextPeriod() {
+        var f = paidPreferenceFixture("month");
+        var saved = com.google.gson.JsonParser.parseString(f.root().getContractSnapshot()).getAsJsonObject();
+        var intent = new com.google.gson.JsonObject();
+        intent.addProperty("action_key", "newer-resume");
+        intent.addProperty("requested", false);
+        saved.add("cancellation_intent", intent);
+        f.root().setContractSnapshot(saved.toString());
+        for (String key : List.of("older-cancel", "newer-resume")) {
+            assertEquals("PAYMENT_PROCESSING", assertThrows(BillingDomainException.class,
+                    () -> service.requireCurrentCancellation(1L, key)).getCode());
+        }
+        verify(stripe, never()).execute(any());
+        assertEquals("GRANTED", f.root().getGrantState());
+    }
+
+    @Test void newPeriodWithoutAnIdentifiableInvoiceCannotReportCancellationSuccess() {
+        var f = paidPreferenceFixture("month");
+        var sub = f.snapshot().subscription();
+        sub.setLatestInvoice("in_old");
+        sub.setCurrentPeriodStart(sub.getCurrentPeriodEnd());
+        sub.setCurrentPeriodEnd(sub.getCurrentPeriodStart() + 30 * 86400);
+        assertEquals("PAYMENT_PROCESSING", assertThrows(BillingDomainException.class,
+                () -> service.setCancellationPreference("user", 1L, true)).getCode());
+        verify(stripe, never()).execute(any());
+        assertEquals("GRANTED", f.root().getGrantState());
+    }
 }

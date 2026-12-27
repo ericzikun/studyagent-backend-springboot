@@ -5,6 +5,8 @@
       "secret": "REPLACE_WITH_DEFAULT_FEISHU_SECRET"
     },
     "assignment": {
+      "review_business_user_id": "",
+      "review_technical_user_id": "",
       "webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/REPLACE_ASSIGNMENT_FEISHU_TOKEN",
       "secret": "REPLACE_ASSIGNMENT_FEISHU_SECRET"
     },

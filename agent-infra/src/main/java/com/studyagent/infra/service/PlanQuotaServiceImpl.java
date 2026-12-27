@@ -219,10 +219,7 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
         List<UserAiQuotaEntity> quotas = userAiQuotaMapper.selectList(
                 new LambdaQueryWrapper<UserAiQuotaEntity>()
                         .eq(UserAiQuotaEntity::getClerkUserId, clerkUserId)
-                        .in(UserAiQuotaEntity::getFeatureCode, List.of(
-                                FeatureCode.TASK_CREATE.getCode(),
-                                FeatureCode.AI_DETECTION.getCode(),
-                                FeatureCode.HUMANIZER.getCode())));
+                        .in(UserAiQuotaEntity::getFeatureCode, PLAN_FEATURE_CODES));
         UserSubscriptionEntity subscription = findSubscriptionForPlanLifecycle(clerkUserId, subscriptionId);
         String effectivePlanCode = resolveLifecyclePlanCode(planCode, subscription);
         for (UserAiQuotaEntity quota : quotas) {

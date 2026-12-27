@@ -97,6 +97,64 @@ class UpgradeCreditBasisResolverTest {
     }
 
     @Test
+    void creditUsesWholeMonthsAndNeverExceedsTargetPrice() {
+        assertEquals(109908, UpgradeChargeCalculator.annualCredit(63159, 56741, 11, 226800));
+        assertEquals(49958, UpgradeChargeCalculator.annualCredit(78634, 41266, 5, 226800));
+        assertEquals(0, UpgradeChargeCalculator.annualCredit(63159, 56741, 0, 226800));
+        assertEquals(1000, UpgradeChargeCalculator.annualCredit(63159, 56741, 11, 1000));
+        assertThrows(BillingDomainException.class, () -> UpgradeChargeCalculator.annualCredit(1, 1, 12, 1000));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"valid","refund","dispute","duplicate","reused_current",
+            "foreign","cycle","wrong_period","wrong_amount","wrong_price","unknown","discount","wrong_owner"})
+    void annualTransferRechecksOriginalCheckout(String scenario) throws Exception {
+        addManualOrder("basic",61900,61900,"hkd","cs_basic","pi_basic","in_basic");
+        var basic = manualOrder("basic",61900,61900,"hkd","cs_basic","pi_basic","in_basic");
+        basic.setUpgradeChargeType("annual_full");
+        addManualOrder("plus",63159,63159,"hkd","cs_plus","pi_plus","in_plus");
+        var plus = manualOrder("plus",63159,63159,"hkd","cs_plus","pi_plus","in_plus");
+        plus.setPlanCode("basic_yearly");
+        plus.setTargetPlanCode("plus_yearly");
+        sessions.get("cs_plus").setMetadata(Map.of("upgrade_order_no","plus","target_plan_code","plus_yearly"));
+        current.setPlanCode("plus_yearly");
+        plan.setPlanCode("plus_yearly");
+        plan.setPriceCents(119900);
+        addInvoice("in_technical_zero",0,0,"hkd","sub_annual","cus_123",null);
+        when(orders.selectList(any())).thenReturn(List.of(plus));
+        when(orders.selectOne(any())).thenReturn(basic);
+        String snapshot = """
+                {"snapshot_version":3,"source_type":"manual_upgrade","source_invoice_id":"in_basic",
+                 "source_order_no":"basic","source_payment_intent_id":"pi_basic","current_interval":"year",
+                 "target_interval":"year","current_net_paid_cents":61900,"target_price_cents":119900,
+                 "carried_credit_cents":0,"remaining_annual_months_excluding_current":11,"credit_cents":56741,
+                 "old_period_start":"%s","old_period_end":"%s","old_period_time_zone":"UTC"}
+                """.formatted(periodStart, periodEnd);
+        switch (scenario) {
+            case "refund" -> charges.get("ch_in_basic").setAmountRefunded(1L);
+            case "dispute" -> charges.get("ch_in_basic").setDisputed(true);
+            case "duplicate" -> when(orders.countOtherTransfers("user_1","sub_annual","plus","in_basic")).thenReturn(1);
+            case "reused_current" -> when(orders.countOtherTransfers("user_1","sub_annual","","in_plus")).thenReturn(1);
+            case "foreign" -> basic.setStripeSubscriptionId("sub_other");
+            case "wrong_owner" -> basic.setClerkUserId("other");
+            case "cycle" -> snapshot = snapshot.replace("in_basic","in_plus");
+            case "wrong_period" -> basic.setUpgradeEffectiveAt(periodStart.minusYears(1));
+            case "wrong_amount" -> snapshot = snapshot.replace("56741","56742");
+            case "wrong_price" -> snapshot = snapshot.replace("119900","119901");
+            case "unknown" -> snapshot = null;
+            case "discount" -> invoices.get("in_plus").setTotalExcludingTax(50000L);
+        }
+        plus.setBizContext(snapshot);
+        if (!List.of("valid","discount").contains(scenario)) {
+            assertThrows(BillingDomainException.class, () -> resolver().resolve("user_1",current,plan,null));
+            return;
+        }
+        var basis = resolver().resolve("user_1",current,plan,null);
+        assertEquals("discount".equals(scenario) ? 50000 : 63159, basis.netPaidCents());
+        assertEquals(56741,basis.carriedCreditCents());
+    }
+
+    @Test
     void manualUpgradeSourceIgnoresTechnicalZeroLatestInvoice() throws Exception {
         addManualOrder("RO_BASIC", 61900, 61900, "hkd", "cs_basic", "pi_basic", "in_basic_paid");
         addInvoice("in_technical_zero", 0, 0, "hkd", "sub_annual", "cus_123", null);
@@ -148,7 +206,8 @@ class UpgradeCreditBasisResolverTest {
         addCharge("ch_renewal", 50000, 10000, false, "hkd");
         subscriptions.get("sub_annual").setLatestInvoice("in_renewal");
 
-        UpgradeCreditBasisResolver.Basis basis = resolver().resolve("user_1", current, plan, null);
+        assertThrows(BillingDomainException.class, () -> resolver().resolve("user_1", current, plan, null));
+        UpgradeCreditBasisResolver.Basis basis = resolver(2).resolve("user_1", current, plan, null);
 
         assertEquals(40000, basis.netPaidCents());
         assertEquals("renewal_invoice", basis.sourceType());
@@ -163,7 +222,8 @@ class UpgradeCreditBasisResolverTest {
         addCharge("ch_renewal", 61900, 61900, false, "hkd");
         subscriptions.get("sub_annual").setLatestInvoice("in_renewal");
 
-        UpgradeCreditBasisResolver.Basis basis = resolver().resolve("user_1", current, plan, null);
+        assertThrows(BillingDomainException.class, () -> resolver().resolve("user_1", current, plan, null));
+        UpgradeCreditBasisResolver.Basis basis = resolver(2).resolve("user_1", current, plan, null);
 
         assertEquals(0, basis.netPaidCents());
         assertEquals("renewal_invoice", basis.sourceType());
@@ -311,7 +371,7 @@ class UpgradeCreditBasisResolverTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings={"chain","foreign","resetYear","resetMonth","wrongOldPeriod","self","legacy"})
+    @org.junit.jupiter.params.provider.ValueSource(strings={"chain","foreign","resetYear","resetMonth","resetCredit","wrongOldPeriod","self","legacy"})
     void verifiesHistoryBeforeIgnoringStaleSubscriptionInvoice(String scenario) throws Exception {
         addManualOrder("new",12017,12017,"hkd","cs_new","pi_new","in_new");
         var order=manualOrder("new",12017,12017,"hkd","cs_new","pi_new","in_new");
@@ -321,7 +381,7 @@ class UpgradeCreditBasisResolverTest {
         var line=invoices.get("in_first").getLines().getData().get(0);
         line.getPrice().setId("price_first");
         if(scenario.startsWith("reset") || "wrongOldPeriod".equals(scenario)){
-            order.setUpgradeChargeType("annual_full");
+            order.setUpgradeChargeType("resetCredit".equals(scenario) ? "annual_diff" : "annual_full");
             var start="resetMonth".equals(scenario)?periodStart.minusDays(12):periodStart.minusMonths(11);
             var end=start.plusMonths("resetMonth".equals(scenario)?1:12);
             line.getPeriod().setStart(start.toEpochSecond(ZoneOffset.UTC));
@@ -330,6 +390,11 @@ class UpgradeCreditBasisResolverTest {
                     {"subscription_latest_invoice_id":"in_first","old_price_id":"price_first",
                      "old_period_start":"%s","old_period_end":"%s","old_period_time_zone":"UTC"}
                     """.formatted(start,"wrongOldPeriod".equals(scenario)?end.plusDays(1):end));
+            if ("resetCredit".equals(scenario)) {
+                var context = com.google.gson.JsonParser.parseString(order.getBizContext()).getAsJsonObject();
+                context.addProperty("paid_annual_upgrade_start", periodStart.toEpochSecond(ZoneOffset.UTC));
+                order.setBizContext(context.toString());
+            }
         }else if(!"legacy".equals(scenario)){
             order.setBizContext("""
                     {"source_type":"manual_upgrade","source_order_no":"prev","source_payment_intent_id":"pi_prev",
@@ -505,7 +570,9 @@ class UpgradeCreditBasisResolverTest {
         assertEquals("UPGRADE_QUOTE_UNAVAILABLE", error.getCode());
     }
 
-    private UpgradeCreditBasisResolver resolver() {
+    private UpgradeCreditBasisResolver resolver() { return resolver(3); }
+
+    private UpgradeCreditBasisResolver resolver(int version) {
         return new UpgradeCreditBasisResolver(orders, recoveries, new UpgradeCreditBasisResolver.Gateway() {
             @Override
             public Subscription retrieveSubscription(String subscriptionId) {
@@ -536,7 +603,7 @@ class UpgradeCreditBasisResolverTest {
             public List<Invoice> listCustomerInvoices(String customerId) {
                 return List.copyOf(invoices.values());
             }
-        });
+        }, version);
     }
 
     private void addInvoice(String id, long amountPaid, long subtotal, String currency,

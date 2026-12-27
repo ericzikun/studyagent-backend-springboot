@@ -81,7 +81,7 @@ final class UnattemptedRenewal {
         Invoice paused = stripe.retrieveStripeInvoice(bill.getId());
         verifyOwner(current, live, paused);
         if (hasMoneyMovement(paused) || Boolean.TRUE.equals(paused.getAttempted())) {
-            stripe.renewalTasks.finished(current.getClerkUserId(), sub.getId(), bill.getId());
+            // Keep the intent until the caller confirms the next renewal really stopped.
             return false;
         }
         verifyPeriod(current, live, paused, stripe.resolveBusinessNowEpoch(live));
@@ -141,6 +141,25 @@ final class UnattemptedRenewal {
                 || !("draft".equals(bill.getStatus()) || "void".equals(bill.getStatus()))) throw unconfirmed();
     }
 
+    /** A claimed cancellation can survive a lost pause write, so the paid invoice may lack MARKER. */
+    static void verifyPaidSuccessor(UserSubscriptionEntity current, Subscription sub, Invoice bill, long now) {
+        if (sub == null || sub.getId() == null || sub.getLatestInvoice() == null
+                || !"active".equals(sub.getStatus()) || sub.getCancelAtPeriodEnd() == null
+                || sub.getCancelAt() != null && !sub.getCancelAt().equals(sub.getCurrentPeriodEnd())
+                || sub.getSchedule() != null || sub.getPauseCollection() != null
+                || current.getStripeScheduleId() != null || current.getPendingPlanCode() != null
+                || current.getPendingUpgradeOrderNo() != null || current.getPaymentRecoveryId() != null)
+            throw unconfirmed();
+        verifyOwner(current, sub, bill);
+        if (!"paid".equals(bill.getStatus()) || !Boolean.TRUE.equals(bill.getPaid())
+                || bill.getAmountDue() == null || bill.getAmountDue() <= 0
+                || !bill.getAmountDue().equals(bill.getAmountPaid()) || !Long.valueOf(0).equals(bill.getAmountRemaining())
+                || bill.getCurrency() == null || !bill.getCurrency().equals(sub.getCurrency())
+                || bill.getMetadata() != null && bill.getMetadata().containsKey(MARKER) && !marked(bill, sub))
+            throw unconfirmed();
+        verifyPeriod(current, sub, bill, now);
+    }
+
     private static void verifyOwner(UserSubscriptionEntity current, Subscription sub, Invoice bill) {
         if (bill == null || !sub.getId().equals(current.getStripeSubscriptionId())
                 || !sub.getId().equals(bill.getSubscription()) || !sub.getLatestInvoice().equals(bill.getId())
@@ -155,6 +174,7 @@ final class UnattemptedRenewal {
                 || !Long.valueOf(0).equals(bill.getStartingBalance())
                 || !atRenewalBoundary(current, start, end)
                 || ("subscription_update".equals(bill.getBillingReason())
+                    && !("paid".equals(bill.getStatus()) && BillingPeriodTimes.matchesUserPeriod(current, start, end))
                     && (current.getPendingPlanCode() == null || current.getPendingEffectiveAt() == null
                         || current.getPendingEffectiveAt().toEpochSecond(ZoneOffset.UTC) != start))
                 || bill.getLines() == null || !Boolean.FALSE.equals(bill.getLines().getHasMore())

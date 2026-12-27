@@ -3342,6 +3342,16 @@ class SubscriptionPaymentRecoveryServiceTest {
         verify(stripe, times("reply".equals(stage) || "unknown".equals(stage) ? 1 : 0)).execute(any());
     }
 
+    @Test void alreadyRenewingRecoveryResumeSupersedesThePendingInvoiceTask() {
+        var f = paidPreferenceFixture("month");
+        f.snapshot().subscription().setLatestInvoice("in_next");
+        var tasks = mock(RenewalCancellationTasks.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "renewalTasks", tasks);
+        service.setCancellationPreference("user", 1L, false);
+        verify(tasks).supersede("user", "sub_old", "in_next");
+        verify(stripe, never()).execute(any());
+    }
+
     @Test void supersededRecoveryCancellationCannotEndTheNextPeriod() {
         var f = paidPreferenceFixture("month");
         var saved = com.google.gson.JsonParser.parseString(f.root().getContractSnapshot()).getAsJsonObject();

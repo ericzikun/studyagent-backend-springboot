@@ -35,7 +35,7 @@ public class DispatchAlerts {
 
     @Value("${VERLA_INBOX_GAP_ALERT_MINUTES:10}") int gapThreshold;
     @Value("${VERLA_INBOX_GAP_REPEAT_MINUTES:60}") int gapRepeat;
-    @Value("${VERLA_INBOX_GAP_EXCLUSIONS:}") Set<String> excludedGaps = Set.of();
+    @Value("${VERLA_EVENT_INBOX_GAP_ALERT_EXCLUSIONS:}") Set<String> excludedGaps = Set.of();
 
     public DispatchAlerts(JdbcTemplate db, VerlaSharedState shared, OpsAlertProperties ops,
                           RobotNotifyService robot, @Qualifier("opsAlertExecutor") Executor executor) {

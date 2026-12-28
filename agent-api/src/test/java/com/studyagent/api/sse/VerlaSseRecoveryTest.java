@@ -164,4 +164,40 @@ class VerlaSseRecoveryTest {
         clearInvocations(leases);
         verify(leases, after(100).never()).renew(any(), any(), any());
     }
+
+    @Test
+    void blockedFirstTabDoesNotDelayRenewalOfSecondTab() {
+        openTabs();
+        var tabs = (java.util.Map<?, ?>) ReflectionTestUtils.getField(gateway, "emitters");
+        var first = ((List<?>) tabs.get(42L)).get(0);
+        var lock = ReflectionTestUtils.getField(first, "deliveryLock");
+        config.setHeartbeatIntervalMs(25);
+        try {
+            synchronized (lock) {
+                gateway.start();
+                verify(leases, timeout(2000).atLeast(2)).renew("user", 42L, "b");
+            }
+        } finally {
+            gateway.closeAll();
+        }
+    }
+
+    @Test
+    void stalledWriteIsRetiredWithoutClosingTheHealthyTab() {
+        openTabs();
+        var tabs = (java.util.Map<?, ?>) ReflectionTestUtils.getField(gateway, "emitters");
+        var first = ((List<?>) tabs.get(42L)).get(0);
+        ReflectionTestUtils.setField(first, "writeStartedNanos", System.nanoTime() - Duration.ofSeconds(62).toNanos());
+        try {
+            synchronized (ReflectionTestUtils.getField(first, "deliveryLock")) {
+                gateway.start();
+                verify(leases, timeout(2000)).renew("user", 42L, "b");
+                verify(leases).close("user", 42L, "a");
+                verify(leases, never()).renew("user", 42L, "a");
+                verify(leases, never()).close("user", 42L, "b");
+            }
+        } finally {
+            gateway.closeAll();
+        }
+    }
 }

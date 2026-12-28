@@ -172,6 +172,15 @@ public class SubscriptionRecoveryStripeGateway {
         }catch(StripeException e){throw readFailure(chargeId==null?paymentIntentId:chargeId,e);}
     }
     public WriteResult execute(SubscriptionRecoveryActionEntity action){
+        return execute(action, null);
+    }
+    WriteResult expireReplacement(SubscriptionRecoveryActionEntity action, Session page) {
+        if (!"EXPIRE_CHECKOUT".equals(action.getActionType()) || page == null || page.getId() == null
+                || !page.getId().equals(action.getTargetId()) || !"open".equals(page.getStatus())
+                || !"unpaid".equals(page.getPaymentStatus())) throw new IllegalArgumentException("Unverified checkout expiry");
+        return execute(action, page);
+    }
+    private WriteResult execute(SubscriptionRecoveryActionEntity action, Session expiryPage) {
         outsideTransaction();
         if(testClockSupport!=null)testClockSupport.safeRuntime();
         if(!"DISPATCHING".equals(action.getStatus())||action.getProviderIdempotencyKey()==null||action.getPayloadJson()==null)
@@ -191,7 +200,7 @@ public class SubscriptionRecoveryStripeGateway {
                 case "RELEASE_SCHEDULE" -> SubscriptionSchedule.retrieve(target).release(params,options);
                 case "CREATE_CHECKOUT" -> Session.create(params,options);
                 case "CREATE_PORTAL" -> com.stripe.model.billingportal.Session.create(params,options);
-                case "EXPIRE_CHECKOUT" -> Session.retrieve(target).expire(params,options);
+                case "EXPIRE_CHECKOUT" -> (expiryPage != null ? expiryPage : Session.retrieve(target)).expire(params,options);
                 case "UPDATE_METHOD" -> {
                     String resource=Objects.toString(params.remove("resource"),"");
                     String method=Objects.toString(params.get("default_payment_method"),"");

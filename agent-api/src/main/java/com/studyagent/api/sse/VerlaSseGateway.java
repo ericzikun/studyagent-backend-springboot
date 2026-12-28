@@ -15,6 +15,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -52,7 +53,19 @@ public class VerlaSseGateway {
     private final AtomicLong idleClosedTotal = new AtomicLong();
     private final AtomicLong userLimitRejectedTotal = new AtomicLong();
 
+    // Private to this gateway so Boot still configures the shared @Scheduled executor.
+    private final ThreadPoolTaskScheduler heartbeatScheduler = new ThreadPoolTaskScheduler();
+
     @PostConstruct
+    void start() {
+        registerGauge();
+        heartbeatScheduler.setThreadNamePrefix("verla-sse-heartbeat-");
+        heartbeatScheduler.setAwaitTerminationSeconds(5);
+        heartbeatScheduler.initialize();
+        heartbeatScheduler.scheduleWithFixedDelay(this::heartbeat,
+                java.time.Duration.ofMillis(sseProperties.getHeartbeatIntervalMs()));
+    }
+
     void registerGauge() {
         meterRegistry.gauge("verla.sse.connections.total", Tags.empty(), this,
                 g -> g.emitters.values().stream().mapToInt(List::size).sum());
@@ -68,6 +81,7 @@ public class VerlaSseGateway {
 
     @PreDestroy
     void closeAll() {
+        heartbeatScheduler.shutdown();
         emitters.forEach((cid, list) -> {
             for (EmitterRegistration reg : list) {
                 completeQuietly(reg.emitter);
@@ -178,7 +192,6 @@ public class VerlaSseGateway {
         }
     }
 
-    @Scheduled(fixedDelayString = "${verla.sse.heartbeat-interval-ms:15000}")
     public void heartbeat() {
         if (emitters.isEmpty()) {
             return;

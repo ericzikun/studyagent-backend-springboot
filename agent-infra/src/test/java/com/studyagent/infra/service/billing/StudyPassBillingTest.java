@@ -59,6 +59,11 @@ class StudyPassBillingTest {
     private static final String PASS_CODE = "study_pass_30d";
     private static final String USER = "user_study_pass";
 
+    @org.junit.jupiter.api.BeforeEach
+    void successfulOrderInsert() {
+        org.mockito.Mockito.lenient().when(rechargeOrderMapper.insert(any(RechargeOrderEntity.class))).thenReturn(1);
+    }
+
     @BeforeAll
     static void initTableInfo() {
         MybatisPlusTableInfoTestHelper.initTableInfo(RechargeOrderEntity.class);
@@ -447,13 +452,59 @@ class StudyPassBillingTest {
     }
 
     @Test
+    void studyPassRetriesOnlyShareTheProviderKeyWithinOneAttempt() throws Exception {
+        var service = service();
+        var guard = org.mockito.Mockito.mock(CheckoutCreationGuard.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"checkoutGuard",guard);
+        var reservation = new StudyPassEntity();
+        reservation.setPurchaseKey("stable");
+        for (String id : List.of("first","first","next")) {
+            service.createStudyCheckout(SessionCreateParams.builder().setCustomer("cus_study").setClientReferenceId(USER)
+                    .putMetadata("checkout_attempt_id",id).putMetadata("purchase_type","study_pass").build(),reservation);
+        }
+        var keys = ArgumentCaptor.forClass(String.class);
+        verify(guard,org.mockito.Mockito.times(3)).create(any(),any(),any(),any(),keys.capture(),any(),any());
+        assertEquals(keys.getAllValues().get(0), keys.getAllValues().get(1));
+        org.junit.jupiter.api.Assertions.assertNotEquals(keys.getAllValues().get(0),keys.getAllValues().get(2));
+    }
+
+    @Test
+    void expiredLatestPassCannotHideEarlierPaidPage() throws Exception {
+        stubUserLock();
+        when(studyPassProductMapper.selectOne(any(Wrapper.class))).thenReturn(sellableProduct(99,30));
+        var store = new CheckoutOrderTestStore();
+        var service = spy(service());
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"rechargeOrderMapper",store.orders);
+        setStripeSecretKey(service,"sk_test_study");
+        for (int i=1; i<=2; i++) {
+            String id = "cs_pass" + i;
+            store.db.update("""
+                    INSERT INTO recharge_orders(clerk_user_id,order_type,status,stripe_session_id,created_at)
+                    VALUES(?,'study_pass','pending',?,?)
+                    """,USER,id, LocalDateTime.of(2026,12,i,0,0));
+            var page = new Session();
+            page.setId(id);
+            page.setClientReferenceId(USER);
+            page.setStatus(i==1 ? "complete" : "expired");
+            page.setPaymentStatus(i==1 ? "paid" : "unpaid");
+            org.mockito.Mockito.lenient().doReturn(page).when(service).retrieveStripeCheckoutSession(id);
+        }
+        org.mockito.Mockito.lenient().doThrow(new AssertionError("a new page must not be created"))
+                .when(service).createStripeCheckoutSession(any(SessionCreateParams.class));
+        assertEquals("STUDY_PASS_PAYMENT_PENDING", assertThrows(BillingDomainException.class,
+                () -> service.createStudyPassCheckout(USER,"user@example.com",PASS_CODE,"http://localhost:3001/payment-success","http://localhost:3001/payment-canceled",null)).getCode());
+        assertEquals(2,store.db.queryForObject("SELECT COUNT(*) FROM recharge_orders WHERE status='pending'",Integer.class));
+        verify(service,never()).createStripeCheckoutSession(any(SessionCreateParams.class));
+    }
+
+    @Test
     void repeatCheckoutReusesOpenSessionUnderUserLock() throws Exception {
         stubUserLock();
         when(studyPassProductMapper.selectOne(any(Wrapper.class))).thenReturn(sellableProduct(99, 30));
         RechargeOrderEntity order = new RechargeOrderEntity();
         order.setStripeSessionId("cs_pending");
         order.setClerkUserId(USER); order.setCurrency("usd"); order.setPriceCents(99);
-        when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(order);
+        when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of(order));
         Session session = new Session();
         session.setId("cs_pending");
         session.setClientReferenceId(USER); session.setCurrency("usd"); session.setAmountSubtotal(99L);
@@ -461,6 +512,7 @@ class StudyPassBillingTest {
         var line = new com.stripe.model.LineItem(); line.setPrice(price); line.setQuantity(1L);
         var lines = new com.stripe.model.LineItemCollection(); lines.setData(List.of(line)); session.setLineItems(lines);
         session.setStatus("open");
+        session.setPaymentStatus("unpaid");
         session.setUrl("https://checkout.stripe.com/c/pay/cs_pending");
         session.setExpiresAt(Instant.now().plusSeconds(1800).getEpochSecond());
         BillingDomainServiceImpl service = spy(service());
@@ -469,7 +521,21 @@ class StudyPassBillingTest {
         assertEquals("cs_pending", service.createStudyPassCheckout(USER, "user@example.com", PASS_CODE, null, null, null).getSessionId());
         org.mockito.InOrder calls = org.mockito.Mockito.inOrder(userSubscriptionMapper, rechargeOrderMapper);
         calls.verify(userSubscriptionMapper).selectByUserForUpdate(USER);
-        calls.verify(rechargeOrderMapper).selectOne(any(Wrapper.class));
+        calls.verify(rechargeOrderMapper).selectList(any(Wrapper.class));
+        verify(service, never()).createStripeCheckoutSession(any(SessionCreateParams.class));
+    }
+
+    @Test
+    void studyPassWithMissingSessionDoesNotCreateAnotherCheckout() throws Exception {
+        stubUserLock();
+        when(studyPassProductMapper.selectOne(any(Wrapper.class))).thenReturn(sellableProduct(99, 30));
+        var order = new RechargeOrderEntity();
+        order.setClerkUserId(USER);
+        when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of(order));
+        var service = spy(service());
+        setStripeSecretKey(service, "sk_test_study");
+        assertEquals("STUDY_PASS_PAYMENT_PENDING", assertThrows(BillingDomainException.class,
+                () -> service.createStudyPassCheckout(USER, "user@example.com", PASS_CODE, null, null, null)).getCode());
         verify(service, never()).createStripeCheckoutSession(any(SessionCreateParams.class));
     }
 
@@ -479,8 +545,12 @@ class StudyPassBillingTest {
         when(studyPassProductMapper.selectOne(any(Wrapper.class))).thenReturn(sellableProduct(99, 30));
         RechargeOrderEntity order = new RechargeOrderEntity();
         order.setStripeSessionId("cs_paid");
-        when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(order);
+        order.setClerkUserId(USER);
+        when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of(order));
         Session session = new Session();
+        session.setId("cs_paid");
+        session.setClientReferenceId(USER);
+        session.setPaymentStatus("paid");
         session.setStatus("complete");
         BillingDomainServiceImpl service = spy(service());
         setStripeSecretKey(service, "sk_test_study");
@@ -687,12 +757,14 @@ class StudyPassBillingTest {
         doReturn(price).when(service).retrieveStudyPrice(product.getStripePriceId());
         var session = new Session(); session.setId("cs_recurring"); session.setUrl("https://checkout.stripe.com/c/pay/test");
         doReturn(session).when(service).createStudyCheckout(any(SessionCreateParams.class), any(StudyPassEntity.class));
-        service.createStudyPassCheckout(USER, "user@example.com", PASS_CODE, "http://localhost:3001/payment-success", "http://localhost:3001/payment-canceled", null);
+        service.createStudyPassCheckout(USER, "user@example.com", PASS_CODE.toUpperCase(java.util.Locale.ROOT), "http://localhost:3001/payment-success", "http://localhost:3001/payment-canceled", null);
         var params = ArgumentCaptor.forClass(SessionCreateParams.class);
         var pass = ArgumentCaptor.forClass(StudyPassEntity.class);
         verify(service).createStudyCheckout(params.capture(), pass.capture());
         assertEquals(SessionCreateParams.Mode.SUBSCRIPTION, params.getValue().getMode());
         assertEquals(pass.getValue().getPurchaseKey(), params.getValue().getSubscriptionData().getMetadata().get("purchase_key"));
+        assertEquals(PASS_CODE,pass.getValue().getPassCode());
+        assertEquals(PASS_CODE,params.getValue().getMetadata().get("pass_code"));
         assertEquals("pending", pass.getValue().getStatus());
         assertEquals(99, pass.getValue().getRenewalPriceCents());
         assertNull(pass.getValue().getBillingIntervalDays());

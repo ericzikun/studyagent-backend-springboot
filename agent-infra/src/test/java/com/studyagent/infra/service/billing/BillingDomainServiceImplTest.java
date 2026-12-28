@@ -72,6 +72,11 @@ import static org.mockito.Mockito.never;
 
 @ExtendWith(MockitoExtension.class)
 class BillingDomainServiceImplTest {
+    @org.junit.jupiter.api.BeforeEach
+    void successfulOrderInsert() {
+        org.mockito.Mockito.lenient().when(rechargeOrderMapper.insert(any(RechargeOrderEntity.class))).thenReturn(1);
+    }
+
     @BeforeAll
     static void initTableInfo() {
         MybatisPlusTableInfoTestHelper.initTableInfo(RechargeOrderEntity.class);
@@ -148,6 +153,7 @@ class BillingDomainServiceImplTest {
     @Test
     void lockedRecoveryBlocksAddonQuoteAndActualCheckoutWithTypedData() throws Exception {
         var current = stubLegacyProBadgeAccount(); current.setStatus("past_due");
+        when(userSubscriptionMapper.selectByUserForUpdate("user_badge")).thenReturn(current);
         var summary = new com.studyagent.service.domain.billing.PaymentRecoverySummary("91", "OPEN_MANUAL", true,
                 "pro", "pro_monthly", 100L, 0L, 100L, "usd", null, null, null, List.of(), null, null, null);
         var resolver = org.mockito.Mockito.mock(com.studyagent.service.domain.billing.PaymentRecoveryAccessService.class);
@@ -1835,6 +1841,7 @@ class BillingDomainServiceImplTest {
             this.targetPlan = targetPlan;
 
             org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+            org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectByUserForUpdate(current.getClerkUserId())).thenReturn(current);
             org.mockito.Mockito.lenient().when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
             org.mockito.Mockito.lenient().when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
             setStripeSecretKeyUnchecked(service, "sk_test_123");
@@ -1969,6 +1976,149 @@ class BillingDomainServiceImplTest {
         invoice.setLines(lines);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"canceled","owner","start","price","missingItem"})
+    void upgradeCannotChargeAgainstChangedRemoteContract(String change) throws Exception {
+        var fixture = new MonthlyUpgradeCheckoutFixture();
+        var remote = fixture.service.subscriptionToRetrieve;
+        switch (change) {
+            case "canceled" -> remote.setStatus("canceled");
+            case "owner" -> remote.setCustomer("cus_other");
+            case "start" -> remote.setCurrentPeriodStart(remote.getCurrentPeriodStart() + 1200);
+            case "price" -> remote.getItems().getData().get(0).getPrice().setId("price_other");
+            case "missingItem" -> remote.setItems(null);
+        }
+        assertThrows(BillingDomainException.class, () -> fixture.service.createSubscriptionCheckout(
+                "user_1", "user@example.com", "pro_monthly", "http://localhost:3001/payment-success",
+                "http://localhost:3001/payment-canceled", null));
+        assertNull(fixture.service.lastCheckoutParams);
+        verify(rechargeOrderMapper, never()).update(isNull(), any(Wrapper.class));
+    }
+
+    @Test
+    void upgradeMustNotDisplaceOldPageIfRemotePeriodChanged() throws Exception {
+        var fixture = new MonthlyUpgradeCheckoutFixture();
+        fixture.service.subscriptionToRetrieve.setCurrentPeriodEnd(Instant.now().plusSeconds(1200).getEpochSecond());
+        assertThrows(BillingDomainException.class, () -> fixture.service.createSubscriptionCheckout(
+                "user_1", "user@example.com", "pro_monthly", "http://localhost:3001/payment-success",
+                "http://localhost:3001/payment-canceled", null));
+        assertNull(fixture.service.lastCheckoutParams);
+        verify(rechargeOrderMapper, never()).update(isNull(), any(Wrapper.class));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void paidPageOnOppositeMembershipPathBlocksNewCheckout(boolean initial) throws Exception {
+        var store = new CheckoutOrderTestStore();
+        var fixture = new MonthlyUpgradeCheckoutFixture();
+        if (initial) {
+            fixture.current.setStatus("free");
+            fixture.current.setTier("free");
+            fixture.current.setPlanCode("free");
+            fixture.current.setStripeSubscriptionId(null);
+        }
+        var checkout = fixture.service;
+        checkout.checkoutAttempts = 1;
+        org.springframework.test.util.ReflectionTestUtils.setField(checkout,"rechargeOrderMapper",store.orders);
+        store.db.update("""
+                INSERT INTO recharge_orders(clerk_user_id,order_type,status,stripe_session_id)
+                VALUES ('user_1',?,'pending','cs_paid')
+                """,initial ? "subscription_upgrade_manual" : "subscription_initial");
+        var page = new Session();
+        page.setId("cs_paid");
+        page.setStatus("complete");
+        page.setPaymentStatus("paid");
+        page.setClientReferenceId("user_1");
+        checkout.sessionsById.put("cs_paid",page);
+        var error = assertThrows(BillingDomainException.class, () -> checkout.createSubscriptionCheckout(
+                "user_1", "user@example.com", "pro_monthly", "http://localhost:3001/payment-success",
+                "http://localhost:3001/payment-canceled", null));
+        assertEquals("SUBSCRIPTION_CHANGE_PENDING",error.getCode());
+        assertNull(checkout.lastCheckoutParams);
+    }
+
+    @Test
+    void lostReplacementPointerMustStillBlockNewUpgrade() throws Exception {
+        var fixture = new MonthlyUpgradeCheckoutFixture();
+        var store = new CheckoutOrderTestStore();
+        store.db.execute("""
+                CREATE TABLE subscription_payment_recovery_replacements(
+                    clerk_user_id VARCHAR(128), recovery_id BIGINT, active_subscription_key VARCHAR(128))
+                """);
+        store.db.update("INSERT INTO subscription_payment_recovery_replacements VALUES ('user_1',9,'sub_retired')");
+        var manager = new org.springframework.jdbc.datasource.DataSourceTransactionManager(store.dataSource);
+        var guard = new CheckoutCreationGuard(store.db, manager);
+        org.springframework.test.util.ReflectionTestUtils.setField(fixture.service, "checkoutGuard", guard);
+        var error = assertThrows(BillingDomainException.class, () -> fixture.service.createSubscriptionCheckout(
+                "user_1", "user@example.com", "pro_monthly", "http://localhost:3001/payment-success",
+                "http://localhost:3001/payment-canceled", null));
+        assertEquals("PAYMENT_PROCESSING", error.getCode());
+        assertNull(fixture.service.lastCheckoutParams);
+    }
+
+    @Test
+    void upgradeInsertMustNotReportSuccessWhenNoOrderWasSaved() throws Exception {
+        var fixture = new MonthlyUpgradeCheckoutFixture();
+        org.mockito.Mockito.lenient().when(rechargeOrderMapper.insert(any(RechargeOrderEntity.class))).thenReturn(0);
+        assertThrows(IllegalStateException.class, () -> fixture.service.createSubscriptionCheckout(
+                "user_1", "user@example.com", "pro_monthly", "http://localhost:3001/payment-success",
+                "http://localhost:3001/payment-canceled", null));
+        assertEquals("cs_test_manual_upgrade", fixture.service.expiredCheckoutSessionId);
+    }
+
+    @Test
+    void upgradeDeadlineConvertsPeriodZoneAndKeepsDistantDefaultExpiry() {
+        var now = Instant.parse("2026-12-01T00:00:00Z");
+        var zone = java.time.ZoneId.of("Asia/Hong_Kong");
+        var end = LocalDateTime.ofInstant(now.plusSeconds(3601),zone);
+        assertEquals(Long.valueOf(now.plusSeconds(2701).getEpochSecond()),BillingDomainServiceImpl.upgradeExpiry(end,zone,now));
+        assertThrows(BillingDomainException.class, () -> BillingDomainServiceImpl.upgradeExpiry(end.minusSeconds(1),zone,now));
+        assertNull(BillingDomainServiceImpl.upgradeExpiry(end.plusDays(2),zone,now));
+    }
+
+    @Test
+    void upgradeDeadlineReservesFifteenMinutesBeforeRenewal() throws Exception {
+        var fixture = new MonthlyUpgradeCheckoutFixture();
+        fixture.current.setCancelAtPeriodEnd(true);
+        var end = LocalDateTime.now(java.time.ZoneOffset.UTC).plusMinutes(65).withNano(0);
+        fixture.current.setCurrentPeriodEnd(end);
+        fixture.service.subscriptionToRetrieve.setCurrentPeriodEnd(end.toEpochSecond(java.time.ZoneOffset.UTC));
+        fixture.service.createSubscriptionCheckout("user_1", "user@example.com", "pro_monthly",
+                "http://localhost:3001/payment-success", "http://localhost:3001/payment-canceled", null);
+        assertEquals(Long.valueOf(end.minusMinutes(15).toEpochSecond(java.time.ZoneOffset.UTC)),
+                fixture.service.lastCheckoutParams.getExpiresAt());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void lastHourBlocksUpgradeBeforeClosingPreviousPage(boolean canceled) throws Exception {
+        var fixture = new MonthlyUpgradeCheckoutFixture();
+        fixture.current.setCancelAtPeriodEnd(canceled);
+        var end = LocalDateTime.now(java.time.ZoneOffset.UTC).plusMinutes(60).withNano(0);
+        fixture.current.setCurrentPeriodEnd(end);
+        fixture.service.subscriptionToRetrieve.setCurrentPeriodEnd(end.toEpochSecond(java.time.ZoneOffset.UTC));
+        var error = assertThrows(BillingDomainException.class, () -> fixture.service.createSubscriptionCheckout(
+                "user_1", "user@example.com", "pro_monthly", "http://localhost:3001/payment-success",
+                "http://localhost:3001/payment-canceled", null));
+        assertEquals("SUBSCRIPTION_CHANGE_PENDING", error.getCode());
+        assertNull(fixture.service.lastCheckoutParams);
+        verify(rechargeOrderMapper, never()).update(isNull(), any(Wrapper.class));
+    }
+
+    @Test
+    void previousContractPaymentBlocksUpgradeEvenWithoutPointer() throws Exception {
+        var fixture = new MonthlyUpgradeCheckoutFixture();
+        var store = new CheckoutOrderTestStore();
+        store.db.update("INSERT INTO recharge_orders(clerk_user_id,order_type,stripe_subscription_id,status) VALUES(?,?,?,?)",
+                "user_1", "subscription_upgrade_manual", "sub_old", "switch_failed");
+        org.springframework.test.util.ReflectionTestUtils.setField(fixture.service, "rechargeOrderMapper", store.orders);
+        var error = assertThrows(BillingDomainException.class, () -> fixture.service.createSubscriptionCheckout(
+                "user_1", "user@example.com", "pro_monthly", "http://localhost:3001/payment-success",
+                "http://localhost:3001/payment-canceled", null));
+        assertEquals("SUBSCRIPTION_CHANGE_PENDING", error.getCode());
+        assertNull(fixture.service.lastCheckoutParams);
+    }
+
     @Test
     void paidPendingManualUpgradeBlocksNewCheckoutBeforeClearingPointerOrResumingRenewal() throws Exception {
         MonthlyUpgradeCheckoutFixture fixture = new MonthlyUpgradeCheckoutFixture();
@@ -2059,6 +2209,7 @@ class BillingDomainServiceImplTest {
             targetPlan.setStripePriceId("price_pro_monthly");
             targetPlan.setIsActive(true);
             org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+            org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectByUserForUpdate(current.getClerkUserId())).thenReturn(current);
             org.mockito.Mockito.lenient().when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenAnswer(invocation -> {
                 Object wrapper = invocation.getArgument(0);
                 String condition = "";
@@ -2077,8 +2228,13 @@ class BillingDomainServiceImplTest {
             service.subscriptionToRetrieve = remote;
         }
 
+        private boolean queryHasSubscriptionFilter(Object wrapper) {
+            return wrapper instanceof com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<?> query
+                    && query.getSqlSegment().contains("stripe_subscription_id");
+        }
+
         private void stubBlockingOrder(String status, String userId, String subscriptionId) {
-            org.mockito.Mockito.lenient().when(rechargeOrderMapper.selectCount(any(Wrapper.class))).thenAnswer(invocation -> {
+            org.mockito.Mockito.lenient().when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenAnswer(invocation -> {
                 Object wrapper = invocation.getArgument(0);
                 String values = "";
                 if (wrapper instanceof com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<?> query) {
@@ -2086,10 +2242,10 @@ class BillingDomainServiceImplTest {
                     values = String.valueOf(query.getParamNameValuePairs().values());
                 }
                 boolean matches = values.contains(userId)
-                        && values.contains(subscriptionId)
+                        && (!queryHasSubscriptionFilter(wrapper) || values.contains(subscriptionId))
                         && values.contains("subscription_upgrade_manual")
                         && values.contains(status);
-                return matches ? 1L : 0L;
+                return matches ? new RechargeOrderEntity() : null;
             });
         }
     }
@@ -2320,6 +2476,7 @@ class BillingDomainServiceImplTest {
         targetPlan.setIsActive(true);
 
         when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+        when(userSubscriptionMapper.selectByUserForUpdate(current.getClerkUserId())).thenReturn(current);
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
         when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
 
@@ -2406,6 +2563,7 @@ class BillingDomainServiceImplTest {
         targetPlan.setIsActive(true);
 
         when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+        when(userSubscriptionMapper.selectByUserForUpdate(current.getClerkUserId())).thenReturn(current);
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
         when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
 
@@ -2480,11 +2638,11 @@ class BillingDomainServiceImplTest {
         current.setStripeScheduleId("sub_sched_intro");
         current.setSubscriptionPhase("intro");
         current.setPendingPlanCode("pro_monthly");
-        current.setPendingEffectiveAt(LocalDateTime.parse("2026-07-01T10:00:00"));
         current.setCurrentPeriodTimeZone("UTC");
-        current.setCurrentPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
-        current.setCurrentPeriodEnd(LocalDateTime.parse("2026-07-01T10:00:00"));
-        current.setQuotaPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
+        current.setCurrentPeriodStart(LocalDateTime.now(java.time.ZoneOffset.UTC).minusDays(1).withNano(0));
+        current.setPendingEffectiveAt(current.getCurrentPeriodStart().plusDays(7));
+        current.setCurrentPeriodEnd(current.getCurrentPeriodStart().plusDays(7));
+        current.setQuotaPeriodStart(current.getCurrentPeriodStart());
 
         SubscriptionPlanEntity currentPlan = plan("pro_trial_to_monthly", "pro", "month", 299);
         currentPlan.setCurrency("usd");
@@ -2498,6 +2656,7 @@ class BillingDomainServiceImplTest {
         targetPlan.setIsActive(true);
 
         when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+        when(userSubscriptionMapper.selectByUserForUpdate(current.getClerkUserId())).thenReturn(current);
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
         when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
 
@@ -2507,8 +2666,10 @@ class BillingDomainServiceImplTest {
                 "sub_123",
                 "sub_sched_intro",
                 "price_pro_trial_monthly",
-                1782302367L,
-                1782907167L);
+                current.getCurrentPeriodStart().toEpochSecond(java.time.ZoneOffset.UTC),
+                current.getCurrentPeriodEnd().toEpochSecond(java.time.ZoneOffset.UTC));
+        service.subscriptionToRetrieve.setCustomer(current.getStripeCustomerId());
+        service.subscriptionToRetrieve.setStatus("active");
         service.existingScheduleToRetrieve = schedule("sub_sched_intro");
 
         var result = service.createSubscriptionCheckout(
@@ -2555,9 +2716,9 @@ class BillingDomainServiceImplTest {
         current.setStripeScheduleId("sub_sched_intro");
         current.setPendingPlanCode("pro_monthly");
         current.setCurrentPeriodTimeZone("UTC");
-        current.setCurrentPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
-        current.setCurrentPeriodEnd(LocalDateTime.parse("2026-07-01T10:00:00"));
-        current.setQuotaPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
+        current.setCurrentPeriodStart(LocalDateTime.now(java.time.ZoneOffset.UTC).minusDays(1).withNano(0));
+        current.setCurrentPeriodEnd(current.getCurrentPeriodStart().plusDays(7));
+        current.setQuotaPeriodStart(current.getCurrentPeriodStart());
 
         SubscriptionPlanEntity currentPlan = plan("pro_trial_to_monthly", "pro", "month", 299);
         currentPlan.setCurrency("usd");
@@ -2571,6 +2732,7 @@ class BillingDomainServiceImplTest {
         targetPlan.setIsActive(true);
 
         when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+        when(userSubscriptionMapper.selectByUserForUpdate(current.getClerkUserId())).thenReturn(current);
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
         when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
 
@@ -2580,8 +2742,10 @@ class BillingDomainServiceImplTest {
                 "sub_123",
                 "sub_sched_intro",
                 "price_pro_trial_monthly",
-                1782302367L,
-                1782907167L);
+                current.getCurrentPeriodStart().toEpochSecond(java.time.ZoneOffset.UTC),
+                current.getCurrentPeriodEnd().toEpochSecond(java.time.ZoneOffset.UTC));
+        service.subscriptionToRetrieve.setCustomer(current.getStripeCustomerId());
+        service.subscriptionToRetrieve.setStatus("active");
         service.subscriptionToRetrieve.setCancelAtPeriodEnd(true);
         service.subscriptionToRetrieve.setCanceledAt(1782302400L);
         service.existingScheduleToRetrieve = schedule("sub_sched_intro");
@@ -2617,9 +2781,9 @@ class BillingDomainServiceImplTest {
         current.setStripeScheduleId("sub_sched_intro");
         current.setPendingPlanCode("pro_yearly");
         current.setCurrentPeriodTimeZone("UTC");
-        current.setCurrentPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
-        current.setCurrentPeriodEnd(LocalDateTime.parse("2026-07-01T10:00:00"));
-        current.setQuotaPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
+        current.setCurrentPeriodStart(LocalDateTime.now(java.time.ZoneOffset.UTC).minusDays(1).withNano(0));
+        current.setCurrentPeriodEnd(current.getCurrentPeriodStart().plusDays(7));
+        current.setQuotaPeriodStart(current.getCurrentPeriodStart());
 
         SubscriptionPlanEntity currentPlan = plan("pro_trial_to_yearly", "pro", "year", 299);
         currentPlan.setCurrency("usd");
@@ -2633,6 +2797,7 @@ class BillingDomainServiceImplTest {
         targetPlan.setIsActive(true);
 
         when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+        when(userSubscriptionMapper.selectByUserForUpdate(current.getClerkUserId())).thenReturn(current);
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
         when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
 
@@ -2642,8 +2807,10 @@ class BillingDomainServiceImplTest {
                 "sub_123",
                 "sub_sched_intro",
                 "price_pro_trial_yearly",
-                1782302367L,
-                1782907167L);
+                current.getCurrentPeriodStart().toEpochSecond(java.time.ZoneOffset.UTC),
+                current.getCurrentPeriodEnd().toEpochSecond(java.time.ZoneOffset.UTC));
+        service.subscriptionToRetrieve.setCustomer(current.getStripeCustomerId());
+        service.subscriptionToRetrieve.setStatus("active");
         service.existingScheduleToRetrieve = schedule("sub_sched_intro");
 
         var result = service.createSubscriptionCheckout(
@@ -2676,9 +2843,9 @@ class BillingDomainServiceImplTest {
         current.setSubscriptionPhase("intro");
         current.setPendingPlanCode("pro_monthly");
         current.setCurrentPeriodTimeZone("UTC");
-        current.setCurrentPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
-        current.setCurrentPeriodEnd(LocalDateTime.parse("2026-07-01T10:00:00"));
-        current.setQuotaPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
+        current.setCurrentPeriodStart(LocalDateTime.now(java.time.ZoneOffset.UTC).minusDays(1).withNano(0));
+        current.setCurrentPeriodEnd(current.getCurrentPeriodStart().plusDays(7));
+        current.setQuotaPeriodStart(current.getCurrentPeriodStart());
 
         SubscriptionPlanEntity currentPlan = plan("pro_trial_to_monthly", "pro", "month", 299);
         currentPlan.setCurrency("usd");
@@ -2692,6 +2859,7 @@ class BillingDomainServiceImplTest {
         targetPlan.setIsActive(true);
 
         when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+        when(userSubscriptionMapper.selectByUserForUpdate(current.getClerkUserId())).thenReturn(current);
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
         when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
 
@@ -2701,8 +2869,10 @@ class BillingDomainServiceImplTest {
                 "sub_123",
                 "sub_sched_intro",
                 "price_pro_trial_monthly",
-                1782302367L,
-                1782907167L);
+                current.getCurrentPeriodStart().toEpochSecond(java.time.ZoneOffset.UTC),
+                current.getCurrentPeriodEnd().toEpochSecond(java.time.ZoneOffset.UTC));
+        service.subscriptionToRetrieve.setCustomer(current.getStripeCustomerId());
+        service.subscriptionToRetrieve.setStatus("active");
         service.existingScheduleToRetrieve = schedule("sub_sched_intro");
 
         var result = service.createSubscriptionCheckout(
@@ -3022,9 +3192,9 @@ class BillingDomainServiceImplTest {
         current.setStripeCustomerId("cus_123");
         current.setStripeSubscriptionId("sub_123");
         current.setCurrentPeriodTimeZone("UTC");
-        current.setCurrentPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
-        current.setCurrentPeriodEnd(LocalDateTime.parse("2026-07-24T10:00:00"));
-        current.setQuotaPeriodStart(LocalDateTime.parse("2026-06-24T10:00:00"));
+        current.setCurrentPeriodStart(LocalDateTime.now(java.time.ZoneOffset.UTC).minusDays(1).withNano(0));
+        current.setCurrentPeriodEnd(current.getCurrentPeriodStart().plusMonths(1));
+        current.setQuotaPeriodStart(current.getCurrentPeriodStart());
 
         SubscriptionPlanEntity currentPlan = plan("basic_monthly", "basic", "month", 1999);
         currentPlan.setCurrency("usd");
@@ -3037,6 +3207,7 @@ class BillingDomainServiceImplTest {
         targetPlan.setIsActive(true);
 
         when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
+        when(userSubscriptionMapper.selectByUserForUpdate(current.getClerkUserId())).thenReturn(current);
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
         if (!failCreation) when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
 
@@ -3053,8 +3224,10 @@ class BillingDomainServiceImplTest {
                 "sub_123",
                 null,
                 "price_basic_monthly",
-                1782302367L,
-                1784894367L);
+                current.getCurrentPeriodStart().toEpochSecond(java.time.ZoneOffset.UTC),
+                current.getCurrentPeriodEnd().toEpochSecond(java.time.ZoneOffset.UTC));
+        service.subscriptionToRetrieve.setCustomer(current.getStripeCustomerId());
+        service.subscriptionToRetrieve.setStatus("active");
         service.subscriptionToRetrieve.setCancelAtPeriodEnd(true);
         service.subscriptionToRetrieve.setCanceledAt(1782302400L);
 
@@ -3106,6 +3279,39 @@ class BillingDomainServiceImplTest {
                         "resume_tok_1"));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"missing", "unknown", "owner", "id", "lost", "paid", "processing"})
+    void uncertainUpgradeMustKeepOrderAndPointer(String scenario) {
+        var current = new UserSubscriptionEntity();
+        current.setClerkUserId("user_1");
+        current.setPendingUpgradeOrderNo("RO_still_open");
+        var old = new RechargeOrderEntity();
+        old.setClerkUserId("user_1");
+        old.setOrderType("subscription_upgrade_manual");
+        old.setStatus("pending_checkout");
+        old.setStripeSessionId("missing".equals(scenario) ? null : "cs_old");
+        when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of(old));
+        var service = new TestBillingDomainService() {
+            @Override Session expireStripeCheckoutSession(Session session) {
+                if ("paid".equals(scenario)) {
+                    session.setStatus("complete");
+                    session.setPaymentStatus("paid");
+                }
+                return session;
+            }
+        };
+        var session = new Session();
+        session.setId("id".equals(scenario) ? "cs_other" : "cs_old");
+        session.setClientReferenceId("owner".equals(scenario) ? "other" : "user_1");
+        session.setStatus("unknown".equals(scenario) ? null : "open");
+        session.setPaymentStatus("processing".equals(scenario) ? null : "unpaid");
+        ((TestBillingDomainService) service).sessionsById.put("cs_old", session);
+        assertEquals("SUBSCRIPTION_CHANGE_PENDING", assertThrows(BillingDomainException.class,
+                () -> service.clearPendingUpgradeStateForRetry(current)).getCode());
+        assertEquals("RO_still_open", current.getPendingUpgradeOrderNo());
+        verify(rechargeOrderMapper, never()).update(isNull(), any(Wrapper.class));
+    }
+
     @Test
     void clearPendingUpgradeStateForRetryKeepsDeferredPlanChange() {
         UserSubscriptionEntity current = new UserSubscriptionEntity();
@@ -3121,7 +3327,7 @@ class BillingDomainServiceImplTest {
         assertEquals("plus_monthly", current.getPendingPlanCode());
         assertNull(current.getPendingUpgradeOrderNo());
         assertNull(current.getPendingUpgradeExpiresAt());
-        verify(rechargeOrderMapper).update(isNull(), any(Wrapper.class));
+        verify(rechargeOrderMapper, never()).update(isNull(), any(Wrapper.class));
         verify(userSubscriptionMapper).update(isNull(), any(Wrapper.class));
     }
 
@@ -3655,6 +3861,7 @@ class BillingDomainServiceImplTest {
 
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(plan);
         when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(subscription);
+        when(userSubscriptionMapper.selectByUserForUpdate(subscription.getClerkUserId())).thenReturn(subscription);
         when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
 
         TestBillingDomainService service = new TestBillingDomainService();
@@ -3695,6 +3902,7 @@ class BillingDomainServiceImplTest {
 
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(plan);
         when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(subscription);
+        when(userSubscriptionMapper.selectByUserForUpdate(subscription.getClerkUserId())).thenReturn(subscription);
         when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
 
         TestBillingDomainService service = new TestBillingDomainService() {
@@ -3751,6 +3959,7 @@ class BillingDomainServiceImplTest {
 
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(plan);
         when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(subscription);
+        when(userSubscriptionMapper.selectByUserForUpdate(subscription.getClerkUserId())).thenReturn(subscription);
         when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
 
         TestBillingDomainService service = new TestBillingDomainService();
@@ -3779,6 +3988,31 @@ class BillingDomainServiceImplTest {
         assertEquals(1, service.createdCustomers);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {" pro_monthly ", "PRO_MONTHLY"})
+    void checkoutUsesCanonicalPlanForOrderAndBothMetadataSnapshots(String alias) throws Exception {
+        var user = new UserSubscriptionEntity();
+        user.setId(8L);
+        user.setClerkUserId("user_alias");
+        user.setTier("free");
+        user.setStatus("free");
+        user.setStripeCustomerId("cus_trial");
+        var plan = conversionPlan();
+        when(subscriptionPlanMapper.selectOne(any())).thenReturn(plan);
+        when(userSubscriptionMapper.selectOne(any())).thenReturn(user);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_alias")).thenReturn(user);
+        var service = new TestBillingDomainService();
+        service.checkoutAttempts = 1;
+        setStripeSecretKey(service, "sk_test_123");
+        service.createSubscriptionCheckout("user_alias", "user@example.com", alias,
+                "http://localhost:3001/payment-success", "http://localhost:3001/payment-canceled", null);
+        var order = ArgumentCaptor.forClass(RechargeOrderEntity.class);
+        verify(rechargeOrderMapper).insert(order.capture());
+        assertEquals(plan.getPlanCode(), order.getValue().getPlanCode());
+        assertEquals(plan.getPlanCode(), service.lastCheckoutParams.getMetadata().get("plan_code"));
+        assertEquals(plan.getPlanCode(), service.lastCheckoutParams.getSubscriptionData().getMetadata().get("plan_code"));
+    }
+
     @Test
     void createSubscriptionCheckoutDoesNotMarkPendingPlanBeforeCheckoutCompletes() throws Exception {
         UserSubscriptionEntity subscription = new UserSubscriptionEntity();
@@ -3799,6 +4033,7 @@ class BillingDomainServiceImplTest {
 
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(plan);
         when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(subscription);
+        when(userSubscriptionMapper.selectByUserForUpdate(subscription.getClerkUserId())).thenReturn(subscription);
 
         BillingDomainServiceImpl service = new BillingDomainServiceImpl(
                 subscriptionPlanMapper,
@@ -4044,8 +4279,13 @@ class BillingDomainServiceImplTest {
                 null);
 
         ArgumentCaptor<Wrapper> queryCaptor = ArgumentCaptor.forClass(Wrapper.class);
-        verify(rechargeOrderMapper).selectOne(queryCaptor.capture());
-        assertTrue(queryCaptor.getValue().getCustomSqlSegment().contains("LIMIT 1 FOR UPDATE"));
+        verify(rechargeOrderMapper).selectList(queryCaptor.capture());
+        var pendingQuery = (com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<?>) queryCaptor.getValue();
+        String sql = pendingQuery.getCustomSqlSegment();
+        assertTrue(sql.contains("FOR UPDATE"));
+        assertFalse(sql.contains("LIMIT 1"));
+        assertTrue(pendingQuery.getParamNameValuePairs().values().containsAll(List.of(
+                "subscription_initial", "subscription_intro_trial", "pro_trial_once")));
     }
 
     @Test
@@ -4074,7 +4314,7 @@ class BillingDomainServiceImplTest {
         when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(concurrentSubscription);
         when(userSubscriptionMapper.selectByUserForUpdate("user_concurrent_first_checkout"))
                 .thenReturn(concurrentSubscription);
-        when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(pending);
+        when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of(pending));
 
         TestBillingDomainService service = new TestBillingDomainService();
         service.checkoutSessionStatus = "open";
@@ -4143,6 +4383,199 @@ class BillingDomainServiceImplTest {
         assertEquals("cs_orphan_candidate", service.expiredCheckoutSessionId);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"trial_first", "monthly_first", "paid", "processing",
+            "unknown", "other_owner", "missing", "expiry_race", "unconfirmed", "older_paid", "multiple_open"})
+    void initialPaymentPagesAreExclusiveAcrossTrialAndFormalPlans(String scenario) throws Exception {
+        boolean monthlyFirst = "monthly_first".equals(scenario);
+        var current = new UserSubscriptionEntity();
+        current.setId(1L);
+        current.setClerkUserId("user_checkout");
+        current.setStripeCustomerId("cus_checkout");
+        current.setStatus("free");
+        current.setTier("free");
+        var monthly = conversionPlan();
+        var trial = introTrialPlan();
+        var target = monthlyFirst ? trial : monthly;
+        when(subscriptionPlanMapper.selectOne(any())).thenReturn(target, monthly);
+        when(userSubscriptionMapper.selectOne(any())).thenReturn(current);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_checkout")).thenReturn(current);
+        TestBillingDomainService checkout = new TestBillingDomainService() {
+            @Override Session expireStripeCheckoutSession(Session session) {
+                if ("expiry_race".equals(scenario)) {
+                    session.setStatus("complete");
+                    session.setPaymentStatus("paid");
+                    return session;
+                }
+                if ("unconfirmed".equals(scenario)) return session;
+                return super.expireStripeCheckoutSession(session);
+            }
+        };
+        setStripeSecretKey(checkout, "sk_test_123");
+        org.springframework.test.util.ReflectionTestUtils.setField(checkout, "introTrialEnabled", true);
+        checkout.checkoutAttempts = 1; // Skip this fixture's missing-customer simulation.
+        var orders = new java.util.ArrayList<RechargeOrderEntity>();
+        for (long id : List.of(2L, 1L)) {
+            var pending = new RechargeOrderEntity();
+            pending.setId(id);
+            pending.setClerkUserId("user_checkout");
+            pending.setOrderType(monthlyFirst ? "subscription_initial" : "subscription_intro_trial");
+            pending.setPlanCode(monthlyFirst ? monthly.getPlanCode() : trial.getPlanCode());
+            pending.setStatus("pending");
+            pending.setStripeSessionId("missing".equals(scenario) ? null : "cs_old_" + id);
+            orders.add(pending);
+            var old = new Session();
+            old.setId("cs_old_" + id);
+            old.setClientReferenceId("other_owner".equals(scenario) ? "another" : "user_checkout");
+            old.setCustomer("cus_checkout");
+            old.setStatus("unknown".equals(scenario) ? null : "open");
+            old.setPaymentStatus("unpaid");
+            if ("paid".equals(scenario) || "processing".equals(scenario) || ("older_paid".equals(scenario) && id == 1)) {
+                old.setStatus("complete");
+                if (!"processing".equals(scenario)) old.setPaymentStatus("paid");
+            }
+            checkout.sessionsById.put(old.getId(), old);
+            if (!List.of("older_paid", "multiple_open").contains(scenario)) break;
+        }
+        org.mockito.Mockito.lenient().when(rechargeOrderMapper.selectList(any())).thenReturn(orders);
+        org.mockito.Mockito.lenient().when(rechargeOrderMapper.update(isNull(), any())).thenReturn(1);
+        org.junit.jupiter.api.function.Executable create = () -> checkout.createSubscriptionCheckout(
+                "user_checkout", "user@example.com", target.getPlanCode(),
+                "http://localhost:3001/payment-success", "http://localhost:3001/payment-canceled", null);
+        if (List.of("monthly_first", "trial_first", "multiple_open").contains(scenario)) {
+            org.junit.jupiter.api.Assertions.assertDoesNotThrow(create);
+            assertTrue(checkout.sessionsById.values().stream().allMatch(s -> "expired".equals(s.getStatus())));
+            verify(rechargeOrderMapper).insert(any(RechargeOrderEntity.class));
+        } else {
+            var error = assertThrows(BillingDomainException.class, create);
+            assertEquals("SUBSCRIPTION_CHANGE_PENDING", error.getCode());
+            assertNull(checkout.lastCheckoutParams);
+            verify(rechargeOrderMapper, never()).insert(any(RechargeOrderEntity.class));
+            verify(rechargeOrderMapper, never()).update(isNull(), any());
+            if ("older_paid".equals(scenario)) assertNull(checkout.expiredCheckoutSessionId);
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void parallelFirstPurchasesLeaveOneOpenSession(boolean trialFirst) throws Exception {
+        var store = new CheckoutOrderTestStore();
+        store.createAttemptsTable();
+        store.db.execute("""
+                CREATE TABLE subscription_payment_recovery_replacements(
+                  clerk_user_id VARCHAR(128), recovery_id BIGINT, active_subscription_key VARCHAR(128))
+                """);
+        store.db.execute("CREATE TABLE member_lock(id INT PRIMARY KEY)");
+        store.db.update("INSERT INTO member_lock VALUES (1)");
+        var tx = new org.springframework.transaction.support.TransactionTemplate(
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(store.dataSource));
+        var user = new UserSubscriptionEntity();
+        user.setId(1L);
+        user.setTier("free");
+        user.setStatus("free");
+        user.setClerkUserId("user_race");
+        user.setStripeCustomerId("cus_race");
+        when(userSubscriptionMapper.selectOne(any())).thenReturn(user);
+        when(subscriptionPlanMapper.selectOne(any())).thenAnswer(call -> {
+            var query = (com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<?>) call.getArgument(0);
+            query.getSqlSegment();
+            return query.getParamNameValuePairs().containsValue("pro_trial_to_monthly")
+                    ? introTrialPlan() : conversionPlan();
+        });
+        var waiting = new java.util.concurrent.CountDownLatch(1);
+        var started = new java.util.concurrent.CountDownLatch(1);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_race")).thenAnswer(call -> {
+            if (started.getCount() == 0) waiting.countDown();
+            store.db.queryForObject("SELECT id FROM member_lock WHERE id=1 FOR UPDATE", Integer.class);
+            return user;
+        });
+        var pages = new java.util.concurrent.ConcurrentHashMap<String, Session>();
+        class Shop extends TestBillingDomainService {
+            Shop() throws Exception {
+                setStripeSecretKey(this, "sk_test_123");
+                org.springframework.test.util.ReflectionTestUtils.setField(this, "rechargeOrderMapper", store.orders);
+                org.springframework.test.util.ReflectionTestUtils.setField(this, "introTrialEnabled", true);
+                org.springframework.test.util.ReflectionTestUtils.setField(this, "checkoutGuard",
+                        new CheckoutCreationGuard(store.db,tx.getTransactionManager()));
+            }
+            @Override Session retrieveStripeCheckoutSession(String id) { return pages.get(id); }
+            @Override Session createStripeCheckoutSession(SessionCreateParams params) throws com.stripe.exception.StripeException {
+                String attempt = params.getMetadata().get("checkout_attempt_id");
+                var options = RequestOptions.builder().setIdempotencyKey("checkout:" + attempt).build();
+                return guardedCheckout(params, options, () -> {
+                    assertEquals(1, store.db.queryForObject("""
+                            SELECT count(*) FROM billing_checkout_attempts
+                            WHERE clerk_user_id='user_race' AND purchase_scope='membership' AND attempt_id=?
+                            """, Integer.class, attempt));
+                    return newPage(params);
+                });
+            }
+            private Session newPage(SessionCreateParams params) {
+                String id = "cs_" + params.getMetadata().get("plan_code");
+                var page = new Session();
+                page.setId(id);
+                page.setUrl("https://checkout.stripe.test/" + id);
+                page.setStatus("open");
+                page.setPaymentStatus("unpaid");
+                page.setClientReferenceId("user_race");
+                page.setCustomer("cus_race");
+                pages.put(id, page);
+                return page;
+            }
+            String buy(boolean trial) {
+                return createSubscriptionCheckout("user_race", "user@example.com",
+                        trial ? "pro_trial_to_monthly" : "pro_monthly",
+                        "http://localhost:3001/payment-success", "http://localhost:3001/payment-canceled", null)
+                        .getSessionId();
+            }
+        }
+        Shop first = new Shop();
+        Shop second = new Shop();
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var older = executor.submit(() -> tx.execute(status -> {
+                String id = first.buy(trialFirst);
+                started.countDown(); // The first pending order is not committed yet.
+                try {
+                    assertTrue(waiting.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    throw new IllegalStateException(e);
+                }
+                return id;
+            }));
+            assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            var newer = tx.execute(status -> second.buy(!trialFirst));
+            assertEquals("expired", pages.get(older.get(5, java.util.concurrent.TimeUnit.SECONDS)).getStatus());
+            assertEquals("open", pages.get(newer).getStatus());
+            assertEquals(0, store.db.queryForObject("SELECT count(*) FROM billing_checkout_attempts", Integer.class));
+            assertEquals(1, store.db.queryForObject("SELECT count(*) FROM recharge_orders WHERE status='pending'", Integer.class));
+            assertEquals(1, store.db.queryForObject("SELECT count(*) FROM recharge_orders WHERE status='checkout_expired'", Integer.class));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void usedTrialCannotCloseUnpaidFormalCheckout() throws Exception {
+        var current = new UserSubscriptionEntity();
+        current.setClerkUserId("user_existing");
+        current.setStatus("free");
+        current.setTier("free");
+        current.setStripeCustomerId("cus_existing");
+        current.setIntroTrialUsedAt(LocalDateTime.now().minusMonths(1));
+        var service = new TestBillingDomainService();
+        setStripeSecretKey(service, "sk_test_123");
+        when(subscriptionPlanMapper.selectOne(any())).thenReturn(introTrialPlan(), conversionPlan());
+        when(userSubscriptionMapper.selectOne(any())).thenReturn(current);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_existing")).thenReturn(current);
+        stubOpenResumableCheckout(service, current, conversionPlan(), "subscription_initial");
+        var ex = assertThrows(BillingDomainException.class, () -> service.createSubscriptionCheckout(
+                "user_existing", "user@example.com", "pro_trial_to_monthly", null, null, null));
+        assertEquals("TRIAL_ALREADY_USED", ex.getCode());
+        assertNull(service.expiredCheckoutSessionId);
+        assertNull(service.lastCheckoutParams);
+    }
+
     @Test
     void createSubscriptionCheckoutReusesExistingOpenSessionForSameUserAndPlan() throws Exception {
         UserSubscriptionEntity subscription = new UserSubscriptionEntity();
@@ -4169,7 +4602,7 @@ class BillingDomainServiceImplTest {
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(plan);
         when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(subscription);
         when(userSubscriptionMapper.selectByUserForUpdate("user_5")).thenReturn(subscription);
-        when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(pending);
+        when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of(pending));
 
         TestBillingDomainService service = new TestBillingDomainService();
         service.checkoutSessionStatus = "open";
@@ -4217,7 +4650,7 @@ class BillingDomainServiceImplTest {
         when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(subscription);
         when(userSubscriptionMapper.selectByUserForUpdate("user_6")).thenReturn(subscription);
         when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
-        when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(pending);
+        when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of(pending));
 
         TestBillingDomainService service = new TestBillingDomainService();
         service.checkoutSessionStatus = "open";
@@ -4486,7 +4919,8 @@ class BillingDomainServiceImplTest {
         addon.setCurrency("usd");
         addon.setIsActive(true);
 
-        when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(subscription);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_5")).thenReturn(subscription);
+        org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(subscription);
         when(addonPackageDefMapper.selectOne(any(Wrapper.class))).thenReturn(addon);
 
         TestBillingDomainService service = new TestBillingDomainService();
@@ -4527,6 +4961,63 @@ class BillingDomainServiceImplTest {
         assertEquals("sub_123", order.getStripeSubscriptionId());
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"open", "paid", "unknown", "expired", "fulfilled", "processing", "wrongOwner", "olderPaid"})
+    void addonRetryOnlyReusesSameUnpaidSnapshot(String scenario) throws Exception {
+        var store = new CheckoutOrderTestStore();
+        var subscription = new UserSubscriptionEntity();
+        subscription.setId(19L);
+        subscription.setClerkUserId("user_5");
+        subscription.setTier("basic");
+        subscription.setStatus("active");
+        subscription.setStripeCustomerId("cus_123");
+        subscription.setStripeSubscriptionId("sub_123");
+        var addon = new AddonPackageDefEntity();
+        addon.setAddonCode("addon_detection_5");
+        addon.setFeatureCode("ai_detection");
+        addon.setStripePriceId("price_addon_detection_5");
+        addon.setQuotaAmount(20000L);
+        addon.setValidityMonths(2);
+        addon.setPriceCents(499);
+        addon.setCurrency("usd");
+        addon.setIsActive(true);
+        org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectOne(any())).thenReturn(subscription);
+        org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectByUserForUpdate("user_5")).thenReturn(subscription);
+        when(addonPackageDefMapper.selectOne(any())).thenReturn(addon);
+        var service = new TestBillingDomainService();
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "rechargeOrderMapper", store.orders);
+        service.checkoutAttempts = 1;
+        setStripeSecretKey(service, "sk_test_123");
+        for (int i = "olderPaid".equals(scenario) ? 1 : 0; i >= 0; i--) {
+            var page = new Session();
+            page.setId("cs_addon" + i);
+            page.setCustomer("cus_123");
+            page.setClientReferenceId("wrongOwner".equals(scenario) ? "other" : "user_5");
+            page.setStatus("expired".equals(scenario) ? "expired" : "processing".equals(scenario) || i==1 ? "complete" : "open");
+            page.setPaymentStatus("paid".equals(scenario) || i==1 ? "paid" : "unknown".equals(scenario) ? null : "unpaid");
+            page.setCurrency("usd");
+            page.setAmountSubtotal(499L);
+            page.setUrl("https://checkout.stripe.test/old");
+            page.setExpiresAt(Instant.now().plusSeconds(1800).getEpochSecond());
+            var price = new com.stripe.model.Price(); price.setId("price_addon_detection_5");
+            var line = new com.stripe.model.LineItem(); line.setPrice(price); line.setQuantity(1L);
+            var items = new com.stripe.model.LineItemCollection(); items.setData(List.of(line)); page.setLineItems(items);
+            service.sessionsById.put(page.getId(), page);
+            store.db.update("""
+                    INSERT INTO recharge_orders (clerk_user_id,order_type,addon_code,feature_code,quota_amount,
+                    validity_months_snapshot,stripe_session_id,stripe_subscription_id,status,currency,price_cents)
+                    VALUES('user_5','addon','addon_detection_5','ai_detection',20000,2,?,'sub_123',?,'usd',499)
+                    """,page.getId(),"fulfilled".equals(scenario) ? "completed" : "pending");
+        }
+        java.util.function.Supplier<String> checkout = () -> service.createAddonCheckout(
+                "user_5", "user@example.com", "addon_detection_5", "http://localhost:3001/payment-success",
+                "http://localhost:3001/payment-canceled", null).getSessionId();
+        if ("open".equals(scenario)) assertEquals("cs_addon0",checkout.get());
+        else if (List.of("expired", "fulfilled").contains(scenario)) assertEquals("cs_test_retried",checkout.get());
+        else assertThrows(BillingDomainException.class, checkout::get);
+        if (!List.of("expired", "fulfilled").contains(scenario)) assertNull(service.lastCheckoutParams);
+    }
+
     @Test
     void createAddonCheckoutEnablesInvoiceCreationForHostedInvoice() throws Exception {
         UserSubscriptionEntity subscription = new UserSubscriptionEntity();
@@ -4547,7 +5038,8 @@ class BillingDomainServiceImplTest {
         addon.setCurrency("usd");
         addon.setIsActive(true);
 
-        when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(subscription);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_5")).thenReturn(subscription);
+        org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(subscription);
         when(addonPackageDefMapper.selectOne(any(Wrapper.class))).thenReturn(addon);
 
         TestBillingDomainService service = new TestBillingDomainService();
@@ -4557,7 +5049,7 @@ class BillingDomainServiceImplTest {
         var result = service.createAddonCheckout(
                 "user_5",
                 "user@example.com",
-                "addon_detection_5",
+                "ADDON_DETECTION_5",
                 "http://localhost:3001/payment-success",
                 "http://localhost:3001/payment-canceled",
                 "resume_tok_5");
@@ -4575,6 +5067,8 @@ class BillingDomainServiceImplTest {
         verify(rechargeOrderMapper).insert(orderCaptor.capture());
         RechargeOrderEntity order = orderCaptor.getValue();
         assertEquals("addon", order.getOrderType());
+        assertEquals("addon_detection_5", order.getAddonCode());
+        assertEquals("addon_detection_5", service.lastCheckoutParams.getMetadata().get("addon_code"));
         assertEquals("pending", order.getStatus());
         assertEquals("cs_test_retried", order.getStripeSessionId());
         assertEquals("sub_123", order.getStripeSubscriptionId());
@@ -4597,7 +5091,8 @@ class BillingDomainServiceImplTest {
         addon.setPriceCents(499);
         addon.setCurrency("usd");
         addon.setIsActive(true);
-        when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(subscription);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_5")).thenReturn(subscription);
+        org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(subscription);
         when(addonPackageDefMapper.selectOne(any(Wrapper.class))).thenReturn(addon);
         TestBillingDomainService service = new TestBillingDomainService();
         setStripeSecretKey(service, "sk_test_123");
@@ -4779,6 +5274,7 @@ class BillingDomainServiceImplTest {
 
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(plan);
         when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(subscription);
+        when(userSubscriptionMapper.selectByUserForUpdate(subscription.getClerkUserId())).thenReturn(subscription);
         when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
 
         TestBillingDomainService service = new TestBillingDomainService();
@@ -5037,8 +5533,8 @@ class BillingDomainServiceImplTest {
         var service = new TestBillingDomainService(); service.checkoutAttempts = 1; setStripeSecretKey(service, "sk_test_123");
         var pending = new RechargeOrderEntity(); pending.setId(72L); pending.setClerkUserId("user_br"); pending.setPlanCode("pro_monthly");
         pending.setCurrency("usd"); pending.setPriceCents(7999); pending.setStripeSessionId("cs_old_usd"); pending.setStatus("pending");
-        when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(pending);
-        var old = new Session(); old.setId("cs_old_usd"); old.setStatus("open"); old.setUrl("https://checkout.stripe.test/old-usd");
+        when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of(pending));
+        var old = new Session(); old.setId("cs_old_usd"); old.setStatus("open"); old.setPaymentStatus("unpaid"); old.setUrl("https://checkout.stripe.test/old-usd");
         old.setExpiresAt(Instant.now().plusSeconds(1800).getEpochSecond()); old.setClientReferenceId("user_br"); old.setCurrency("usd"); old.setAmountSubtotal(7999L);
         var oldLine = new com.stripe.model.LineItem(); var oldPrice = new com.stripe.model.Price(); oldPrice.setId("price_monthly"); oldLine.setPrice(oldPrice); oldLine.setQuantity(1L);
         var oldLines = new com.stripe.model.LineItemCollection(); oldLines.setData(List.of(oldLine)); old.setLineItems(oldLines); service.checkoutSnapshotToRetrieve = old;
@@ -5423,6 +5919,13 @@ class BillingDomainServiceImplTest {
         }
 
         @Override
+        com.stripe.model.Product retrieveStripeProduct(String productId) {
+            var product = new com.stripe.model.Product();
+            product.setId(productId);
+            return product;
+        }
+
+        @Override
         Customer retrieveStripeCustomer(String id) {
             Customer customer = new Customer();
             customer.setId(id);
@@ -5526,6 +6029,9 @@ class BillingDomainServiceImplTest {
             session.setInvoice(checkoutSessionInvoiceId);
             session.setSubscription(checkoutSessionSubscriptionId);
             session.setStatus(checkoutSessionStatus);
+            session.setPaymentStatus("unpaid");
+            if ("cs_old_upgrade".equals(sessionId)) session.setClientReferenceId("user_1");
+            if ("cs_old_plan_open".equals(sessionId)) session.setClientReferenceId("user_6");
             if ("cs_concurrent_open".equals(sessionId)) {
                 session.setClientReferenceId("user_concurrent_first_checkout"); session.setCurrency("usd"); session.setAmountSubtotal(1999L);
                 var price = new com.stripe.model.Price(); price.setId("price_basic_monthly");
@@ -5837,6 +6343,7 @@ class BillingDomainServiceImplTest {
             SubscriptionPlanEntity plan,
             String orderType) {
         RechargeOrderEntity pending = new RechargeOrderEntity();
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "introTrialEnabled", true);
         pending.setId(902L);
         pending.setClerkUserId(subscription.getClerkUserId());
         pending.setOrderType(orderType);
@@ -5845,10 +6352,11 @@ class BillingDomainServiceImplTest {
         pending.setStripeSessionId("cs_test_pending_resume");
         pending.setPriceCents(plan.getPriceCents());
         pending.setCurrency(plan.getCurrency());
-        when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(pending);
+        org.mockito.Mockito.lenient().when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of(pending));
 
         Session session = new Session();
         session.setId("cs_test_pending_resume");
+        session.setPaymentStatus("unpaid");
         session.setStatus("open");
         session.setUrl("https://checkout.stripe.test/resume");
         session.setExpiresAt(Instant.now().plusSeconds(1800).getEpochSecond());

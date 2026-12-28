@@ -34,6 +34,14 @@ class BillingControllerTest {
     }
 
     @Test
+    void quoteAndCheckoutUseTheSamePaymentPendingStatus() {
+        when(billingDomainService.getPurchaseQuote("user", "subscription", "pro_monthly"))
+                .thenThrow(new BillingDomainException("SUBSCRIPTION_CHANGE_PENDING", "internal details"));
+        var result = controller.quote("subscription", "pro_monthly", null, "user");
+        assertThat(result.getMeta().getStatusCode()).isEqualTo(ApiCode.SUBSCRIPTION_CHANGE_PENDING.getCode());
+    }
+
+    @Test
     void replacementQuoteRoutesWithRecoveryIdAndCurrentTarget() {
         var quote = com.studyagent.service.domain.billing.BillingQuote.builder().kind("subscription_replacement").skuCode("pro_monthly").build();
         when(billingDomainService.getRecoveryReplacementQuote("user_1", "91", "pro_monthly")).thenReturn(quote);

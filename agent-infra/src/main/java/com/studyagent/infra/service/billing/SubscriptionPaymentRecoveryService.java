@@ -32,6 +32,7 @@ public class SubscriptionPaymentRecoveryService {
     @org.springframework.beans.factory.annotation.Autowired private SubscriptionContractMutationCoordinator contractMutations;
     @Autowired private ObjectProvider<BillingDomainServiceImpl> membership;
     @Autowired private RenewalCancellationTasks renewalTasks;
+    @Autowired private CheckoutCreationGuard checkoutGuard;
     private final UserSubscriptionMapper users;
     private final SubscriptionPaymentRecoveryMapper recoveries;
     private final SubscriptionRecoveryActionMapper actions;
@@ -936,7 +937,12 @@ public class SubscriptionPaymentRecoveryService {
                 && Objects.equals(root.getEntitlementInvoiceId(),row.getStripeInvoiceId()))return;
         var replacement=replacements.selectByRecovery(root.getId()).stream().filter(x->"PAID".equals(x.getState())).findFirst().orElse(null);
         boolean current=Objects.equals(user.getStripeSubscriptionId(),root.getStripeSubscriptionId())&&Objects.equals(user.getPaymentRecoveryId(),root.getId())&&root.getAccountClosedAt()==null;
-        if(replacement!=null||!current){review(root,"OLD_PAYMENT_AFTER_SWITCH_OR_CLOSE");row.setGrantState("HELD");return;}
+        if(replacement!=null||!current){
+            review(root, replacement != null || "REPLACEMENT_PAID".equals(root.getCloseReason())
+                    ? "OLD_PAYMENT_AFTER_REPLACEMENT" : "OLD_PAYMENT_AFTER_SWITCH_OR_CLOSE");
+            row.setGrantState("HELD");
+            return;
+        }
         if(root.getEntitlementInvoiceId()!=null&&!root.getEntitlementInvoiceId().equals(row.getStripeInvoiceId())){review(root,"MULTIPLE_OLD_INVOICES_PAID");if(row!=root)row.setGrantState("HELD");return;}
         if(!cash){review(root,"CASH_PAYMENT_UNVERIFIED");root.setGrantState("HELD");return;}
         if(!equivalentPaidLine(root,snapshot)){review(root,"PAID_CONTRACT_UNVERIFIED");root.setGrantState("HELD");return;}
@@ -1513,7 +1519,16 @@ public class SubscriptionPaymentRecoveryService {
 
             if(result.object() instanceof Session session&&"CREATE_CHECKOUT".equals(action.getActionType())){
                 String order=string(JsonParser.parseString(action.getPayloadJson()).getAsJsonObject().getAsJsonObject("metadata"),"order_no");var replacement=replacements.selectByOrder(order);
-                if(replacement==null)throw incomplete(session.getId());replacement.setCheckoutSessionId(session.getId());replacement.setNewSubscriptionId(session.getSubscription());replacement.setExpiresAt(local(epoch(session.getExpiresAt())));replacement.setState("OPEN");replacements.updateById(replacement);
+                if(replacement==null)throw incomplete(session.getId());
+                verifySessionBinding(replacement,session);
+                if (acceptsCheckoutUpdate(replacement)) {
+                    replacement.setCheckoutSessionId(session.getId());
+                    replacement.setNewSubscriptionId(session.getSubscription());
+                    replacement.setExpiresAt(local(epoch(session.getExpiresAt())));
+                    replacement.setState("open".equals(session.getStatus()) && "unpaid".equals(session.getPaymentStatus())
+                            ? "OPEN" : "PROCESSING");
+                    replacements.updateById(replacement);
+                }
                 var recharge=orders.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>().eq(RechargeOrderEntity::getOrderNo,order));if(recharge!=null){recharge.setStripeSessionId(session.getId());orders.updateById(recharge);}
             }
             if("FAILED".equals(status)){review(root,"REMOTE_ACTION_FAILED:"+action.getActionType());if("SHIFT_RENEWAL".equals(action.getActionType()))root.setAnchorSyncState("REVIEW");recoveries.updateById(root);}
@@ -1620,7 +1635,13 @@ public class SubscriptionPaymentRecoveryService {
             if(confirmed){
                 if(createdCheckout!=null){
                     var details=action.getResultJson()==null?new LinkedHashMap<String,Object>():new LinkedHashMap<>(SubscriptionRecoveryStripeGateway.thaw(action.getResultJson()));details.put("checkout_session_id",createdCheckout.getId());details.put("confirmed_by_read",true);action.setResultJson(JSON.toJson(details));
-                    var replacement=replacements.selectByOrder(createdCheckout.getMetadata().get("order_no"));replacement.setCheckoutSessionId(createdCheckout.getId());replacement.setNewSubscriptionId(createdCheckout.getSubscription());replacements.updateById(replacement);
+                    var replacement=replacements.selectByOrder(createdCheckout.getMetadata().get("order_no"));
+                    verifySessionBinding(replacement,createdCheckout);
+                    if (acceptsCheckoutUpdate(replacement)) {
+                        replacement.setCheckoutSessionId(createdCheckout.getId());
+                        replacement.setNewSubscriptionId(createdCheckout.getSubscription());
+                        replacements.updateById(replacement);
+                    }
                     var order=orders.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>().eq(RechargeOrderEntity::getOrderNo,replacement.getOrderNo()));
                     if(order==null)throw incomplete(replacement.getOrderNo());order.setStripeSessionId(createdCheckout.getId());orders.updateById(order);
                 }
@@ -2232,9 +2253,11 @@ public class SubscriptionPaymentRecoveryService {
         return due!=null && due.equals(preview.invoice().getAmountDue());
     }
     public ReplacementReservation reserveReplacement(String userId,long id,RechargeOrderEntity order,SessionCreateParams params,Instant expires){
-        var root=owned(userId,id);var snapshot=stripe.readInvoice(root.getStripeInvoiceId());
+        var root=owned(userId,id);
+        var expired = verifiedExpiredPages(root);
+        var snapshot=stripe.readInvoice(root.getStripeInvoiceId());
         return locked(id,(user,r)->{
-            requireReplacementEligible(user,r,snapshot);
+            requireReplacementEligible(user,r,snapshot,expired);
             if(expires.isAfter(instant(r.getDeadlineAt()))||expires.isBefore(Instant.now().plusSeconds(1800)))throw new BillingDomainException("BILLING_INVOICE_NOT_AVAILABLE","Not enough time remains for checkout");
             var existing=replacements.selectActive(r.getStripeSubscriptionId());if(existing!=null)throw new BillingDomainException("PAYMENT_PROCESSING","Checkout is being verified");
             if(!Objects.equals(order.getClerkUserId(),userId)||!"subscription_replacement".equals(order.getOrderType()))throw new IllegalArgumentException("Invalid replacement order");
@@ -2245,24 +2268,78 @@ public class SubscriptionPaymentRecoveryService {
             return new ReplacementReservation(id,replacement.getId(),action.getId(),order.getOrderNo(),expires);
         });
     }
-    public void assertReplacementEligible(String userId,long id){var root=owned(userId,id);var snapshot=stripe.readInvoice(root.getStripeInvoiceId());locked(id,(u,r)->{requireReplacementEligible(u,r,snapshot);return null;});}
-    private void requireReplacementEligible(UserSubscriptionEntity user,SubscriptionPaymentRecoveryEntity root,SubscriptionRecoveryStripeGateway.Snapshot snapshot){
+    public void assertReplacementEligible(String userId,long id) {
+        var root = owned(userId,id);
+        var expired = verifiedExpiredPages(root);
+        var snapshot = stripe.readInvoice(root.getStripeInvoiceId());
+        locked(id,(u,r)->{requireReplacementEligible(u,r,snapshot,expired);return null;});
+    }
+
+    // Read Stripe outside the transaction. Expired/unpaid is the only immutable negative
+    // evidence we can carry across the lock boundary. Do not close a page during a quote.
+    private Map<Long,String> verifiedExpiredPages(SubscriptionPaymentRecoveryEntity root) {
+        Map<Long,String> expired = new HashMap<>();
+        for (var order : BillingDomainServiceImpl.membershipCheckoutOrders(orders,root.getClerkUserId(),false)) {
+            String id = order.getStripeSessionId();
+            if (id == null || id.isBlank() || order.getId() == null) throw unresolvedPage();
+            Session page = stripe.readCheckout(id);
+            if (page == null || !id.equals(page.getId()) || !"expired".equals(page.getStatus())
+                    || !"unpaid".equals(page.getPaymentStatus())
+                    || !root.getClerkUserId().equals(page.getClientReferenceId())
+                    || !Objects.equals(root.getStripeCustomerId(),page.getCustomer())) throw unresolvedPage();
+            expired.put(order.getId(),id);
+        }
+        return expired;
+    }
+
+    private static BillingDomainException unresolvedPage() {
+        return new BillingDomainException("PAYMENT_PROCESSING","Verify the existing membership checkout first");
+    }
+
+    private void requireReplacementEligible(UserSubscriptionEntity user,SubscriptionPaymentRecoveryEntity root,
+            SubscriptionRecoveryStripeGateway.Snapshot snapshot,Map<Long,String> expired) {
+        for (var order : BillingDomainServiceImpl.membershipCheckoutOrders(orders,user.getClerkUserId(),true)) {
+            String id = expired.get(order.getId());
+            if (id == null || !id.equals(order.getStripeSessionId())) throw unresolvedPage();
+        }
+        if (checkoutGuard != null) checkoutGuard.checkMembership(user.getClerkUserId(), root.getId());
+        BillingDomainServiceImpl.assertMembershipPaymentSettled(orders, user.getClerkUserId(), true);
         if(!Objects.equals(user.getPaymentRecoveryId(),root.getId())||!Objects.equals(user.getStripeSubscriptionId(),root.getStripeSubscriptionId())
                 ||root.getOwnerRecoveryId()!=null||!Set.of("OPEN_AUTO","OPEN_MANUAL").contains(root.getStatus())||!"ACTIVE".equals(root.getProtectionState())
                 ||root.getAmountPaidMinor()==null||root.getAmountPaidMinor()!=0||snapshot.invoice().getAmountPaid()==null||snapshot.invoice().getAmountPaid()!=0
                 ||!freshProtection(snapshot)||!snapshot.businessNow().isBefore(instant(root.getDeadlineAt()))
                 ||paymentInFlight(snapshot)||hasUncertainPayment(root,null)||isPaid(snapshot))throw new BillingDomainException("PAYMENT_PROCESSING","Payment status must be refreshed");
     }
+    // Stripe reads and action responses may predate an already committed payment.
+    private static boolean acceptsCheckoutUpdate(SubscriptionRecoveryReplacementEntity replacement) {
+        return !"PAID".equals(replacement.getState()) && !"PROCESSING".equals(replacement.getState())
+                && !"EXPIRED".equals(replacement.getState()) && !"CANCELED".equals(replacement.getState());
+    }
+
+    private static void verifySessionBinding(SubscriptionRecoveryReplacementEntity replacement, Session session) {
+        if (replacement == null || session.getId() == null || session.getId().isBlank()
+                || replacement.getCheckoutSessionId() != null && !replacement.getCheckoutSessionId().equals(session.getId())
+                || replacement.getNewSubscriptionId() != null && session.getSubscription() != null
+                    && !replacement.getNewSubscriptionId().equals(session.getSubscription())) {
+            throw incomplete(session.getId());
+        }
+    }
+
     private void reconcileReplacement(SubscriptionRecoveryReplacementEntity before,Event event){
         var root=recoveries.selectById(before.getRecoveryId());if(root==null)throw incomplete(before.getOrderNo());
         Session session=before.getCheckoutSessionId()==null?stripe.findCheckout(root.getStripeCustomerId(),before.getOrderNo()):stripe.readCheckout(before.getCheckoutSessionId());
-        if(session==null){locked(root.getId(),(u,r)->{var replacement=replacements.selectByOrder(before.getOrderNo());replacement.setState("UNKNOWN");if(replacement.getUnknownSince()==null)replacement.setUnknownSince(DateTimeFormats.now());
+        if(session==null){locked(root.getId(),(u,r)->{var replacement=replacements.selectByOrder(before.getOrderNo());
+            if (!acceptsCheckoutUpdate(replacement)) return null;
+            replacement.setState("UNKNOWN");if(replacement.getUnknownSince()==null)replacement.setUnknownSince(DateTimeFormats.now());
             if(!Instant.now().isBefore(instant(replacement.getUnknownSince()).plusSeconds(86400))||!Instant.now().isBefore(instant(r.getDeadlineAt())))review(r,"REPLACEMENT_RESULT_UNKNOWN");
             replacements.updateById(replacement);recoveries.updateById(r);return null;});return;}
+        verifySessionBinding(before, session);
         if(session.getMetadata()==null||!Objects.equals(before.getOrderNo(),session.getMetadata().get("order_no"))||!Objects.equals(root.getStripeCustomerId(),session.getCustomer()))throw incomplete(before.getOrderNo());
         if("paid".equals(session.getPaymentStatus())){
             if(session.getInvoice()==null)throw incomplete(session.getId());var snapshot=stripe.readInvoice(session.getInvoice());
-            locked(root.getId(),(user,r)->{var replacement=replacements.selectByOrder(before.getOrderNo());if("PAID".equals(replacement.getState()))return null;
+            locked(root.getId(),(user,r)->{var replacement=replacements.selectByOrder(before.getOrderNo());
+                verifySessionBinding(replacement,session);
+                if("PAID".equals(replacement.getState()))return null;
                 var order=orders.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>().eq(RechargeOrderEntity::getOrderNo,before.getOrderNo()));if(order==null)throw incomplete(before.getOrderNo());
                 if(!verifiedReplacementPayment(r,replacement,order,session,snapshot))throw incomplete(session.getId());
                 boolean refunded=snapshot.charge().getAmountRefunded()!=null && snapshot.charge().getAmountCaptured()!=null && snapshot.charge().getAmountRefunded()>=snapshot.charge().getAmountCaptured();
@@ -2294,7 +2371,9 @@ public class SubscriptionPaymentRecoveryService {
         }else if("expired".equals(session.getStatus())){
             locked(root.getId(),(u,r)->{
                 var replacement=replacements.selectByOrder(before.getOrderNo());
-                if(!"PAID".equals(replacement.getState())){
+                verifySessionBinding(replacement,session);
+                if (!"unpaid".equals(session.getPaymentStatus())) throw incomplete(session.getId());
+                if(acceptsCheckoutUpdate(replacement)){
                     replacement.setState("EXPIRED");replacement.setCheckoutSessionId(session.getId());
                     // Late events must not extend the pause interval and cover future retry slots.
                     if(replacement.getClosedAt()==null)replacement.setClosedAt(DateTimeFormats.now());
@@ -2303,12 +2382,24 @@ public class SubscriptionPaymentRecoveryService {
                 return null;
             });
         }else{
-            locked(root.getId(),(u,r)->{var replacement=replacements.selectByOrder(before.getOrderNo());replacement.setCheckoutSessionId(session.getId());replacement.setNewSubscriptionId(session.getSubscription());replacement.setState("complete".equals(session.getStatus())?"PROCESSING":"OPEN");replacements.updateById(replacement);return null;});
+            locked(root.getId(),(u,r)->{
+                var replacement = replacements.selectByOrder(before.getOrderNo());
+                verifySessionBinding(replacement,session);
+                if (!acceptsCheckoutUpdate(replacement)) return null;
+                replacement.setCheckoutSessionId(session.getId());
+                replacement.setNewSubscriptionId(session.getSubscription());
+                if ("complete".equals(session.getStatus())) replacement.setState("PROCESSING");
+                else if ("open".equals(session.getStatus()) && "unpaid".equals(session.getPaymentStatus())) replacement.setState("OPEN");
+                else throw incomplete(session.getId());
+                replacements.updateById(replacement);
+                return null;
+            });
         }
     }
     private boolean verifiedReplacementPayment(SubscriptionPaymentRecoveryEntity root,SubscriptionRecoveryReplacementEntity replacement,
             RechargeOrderEntity order,Session session,SubscriptionRecoveryStripeGateway.Snapshot snapshot) {
-        if(snapshot.subscription()==null || !isPaid(snapshot) || !verifiedCash(snapshot) || snapshot.invoice().getStatusTransitions()==null || snapshot.invoice().getStatusTransitions().getPaidAt()==null
+        if(snapshot.subscription()==null || !isPaid(snapshot) || !verifiedCash(snapshot)
+                || !Objects.equals(session.getInvoice(),snapshot.invoice().getId()) || snapshot.invoice().getStatusTransitions()==null || snapshot.invoice().getStatusTransitions().getPaidAt()==null
                 || !Objects.equals(root.getStripeCustomerId(),snapshot.invoice().getCustomer()) || !Objects.equals(order.getCurrency(),snapshot.invoice().getCurrency())
                 || !Objects.equals(order.getCurrency(),session.getCurrency()) || !Objects.equals(snapshot.invoice().getAmountPaid(),session.getAmountTotal())
                 || !Objects.equals(session.getSubscription(),snapshot.invoice().getSubscription()) || !Objects.equals(session.getSubscription(),snapshot.subscription().getId())
@@ -2330,8 +2421,10 @@ public class SubscriptionPaymentRecoveryService {
                 && Objects.equals(quoted.get("quantity").getAsLong(),actual.getQuantity()) && Objects.equals(order.getCurrency(),actual.getCurrency());
     }
     public BillingHostedInvoiceResult createHostedInvoice(String userId,long id){
-        var root=owned(userId,id);var snapshot=stripe.readInvoice(root.getStripeInvoiceId());
-        locked(id,(user,r)->{requireReplacementEligible(user,r,snapshot);if(replacements.selectActive(r.getStripeSubscriptionId())!=null)throw new BillingDomainException("PAYMENT_PROCESSING","Checkout is in progress");return null;});
+        var root=owned(userId,id);
+        var expired = verifiedExpiredPages(root);
+        var snapshot=stripe.readInvoice(root.getStripeInvoiceId());
+        locked(id,(user,r)->{requireReplacementEligible(user,r,snapshot,expired);if(replacements.selectActive(r.getStripeSubscriptionId())!=null)throw new BillingDomainException("PAYMENT_PROCESSING","Checkout is in progress");return null;});
         if(!"open".equals(snapshot.invoice().getStatus())||snapshot.invoice().getHostedInvoiceUrl()==null)throw new BillingDomainException("BILLING_INVOICE_NOT_AVAILABLE","Invoice is not available");
         return BillingHostedInvoiceResult.builder().url(snapshot.invoice().getHostedInvoiceUrl()).build();
     }

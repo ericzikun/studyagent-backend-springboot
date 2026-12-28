@@ -26,6 +26,8 @@ class RobotWebhookConfigLoaderTest {
                       "secret": "fs_default_secret"
                     },
                     "payment": {
+                      "review_business_user_id": " ou_business ",
+                      "review_technical_user_id": "ou_tech",
                       "webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/fs_payment",
                       "secret": "fs_payment_secret"
                     }
@@ -46,6 +48,9 @@ class RobotWebhookConfigLoaderTest {
         assertThat(defaultTarget.getSecret()).isEqualTo("fs_default_secret");
 
         assertThat(loader.hasTarget("payment")).isTrue();
+        assertThat(defaultTarget.getReviewBusinessUserId()).isNull();
+        assertThat(loader.getEndpoint("payment").getReviewBusinessUserId()).isEqualTo("ou_business");
+        assertThat(loader.getEndpoint("payment").getReviewTechnicalUserId()).isEqualTo("ou_tech");
         assertThat(loader.getEndpoint("payment").getWebhookUrl()).contains("fs_payment");
     }
 }

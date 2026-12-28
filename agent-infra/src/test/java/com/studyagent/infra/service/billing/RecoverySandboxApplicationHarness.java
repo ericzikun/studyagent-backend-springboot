@@ -517,7 +517,7 @@ final class RecoverySandboxApplicationHarness implements AutoCloseable {
         var nativeInvoice=Invoice.retrieve(invoiceId);assertEquals(Boolean.FALSE,nativeInvoice.getLivemode());assertEquals("open",nativeInvoice.getStatus());assertEquals(0L,nativeInvoice.getAmountPaid());
         assertEquals(root().getStripeCustomerId(),nativeInvoice.getCustomer());assertEquals(subscriptionId,nativeInvoice.getSubscription());
         var charges=ownedCustomerChargeIds();assertMailUnpaidState();
-        var clerk=mock(com.studyagent.service.domain.user.ClerkClient.class);when(clerk.getUserEmail(user)).thenReturn(recipient);
+        var clerk=mock(com.studyagent.service.domain.user.ClerkClient.class);when(clerk.getUserEmailOrThrowIfMissing(user)).thenReturn(recipient);
         var posts=new java.util.concurrent.atomic.AtomicInteger();
         var web=org.springframework.web.reactive.function.client.WebClient.builder().defaultHeader("User-Agent","StudyAgent-Recovery-Mail-Acceptance/1.0")
                 .filter((request,next)->{

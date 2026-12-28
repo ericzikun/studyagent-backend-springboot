@@ -18,6 +18,10 @@ import java.util.*;
 /** Synchronous provider acknowledgement; caller persists the frozen body and outcome under its action lease. */
 @Component
 public class BillingPaymentRecoveryEmailSender {
+    public static final class AddressUnavailableException extends IllegalStateException {
+        public AddressUnavailableException() { super("Recovery mail sender or recipient unavailable"); }
+    }
+
     public record SendResult(String state,String messageId,String error){}
     private final ClerkClient clerk;
     /** Two WebClient beans exist (webClient, humanizerWebClient); the qualifier is mandatory. */
@@ -42,8 +46,8 @@ public class BillingPaymentRecoveryEmailSender {
     }
     public String prepare(SubscriptionPaymentRecoveryEntity row,String url){
         outsideTransaction();if(!eligible(row))throw new IllegalStateException("Recovery no longer qualifies for a reminder");
-        String to=clerk.getUserEmail(row.getClerkUserId());
-        if(to==null||to.isBlank()||config.getEmailFrom()==null||config.getEmailFrom().isBlank())throw new IllegalStateException("Recovery mail sender or recipient unavailable");
+        String to=clerk.getUserEmailOrThrowIfMissing(row.getClerkUserId());
+        if(to==null||to.isBlank()||config.getEmailFrom()==null||config.getEmailFrom().isBlank())throw new AddressUnavailableException();
         String currency=row.getCurrency().toUpperCase(Locale.ROOT);
         int digits=Currency.getInstance(currency).getDefaultFractionDigits();
         // Current enabled catalog currencies use ISO payment minor units; unverified currencies cannot enter cohorts.

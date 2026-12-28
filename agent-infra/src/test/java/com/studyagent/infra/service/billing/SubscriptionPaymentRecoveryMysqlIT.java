@@ -1490,4 +1490,30 @@ class SubscriptionPaymentRecoveryMysqlIT {
             }
         }finally{ds.close();}
     }
+
+    @Test void staleMailPreparationCannotOverwriteAnotherWorkersClaimOrBackoff() throws Exception {
+        var now=com.studyagent.common.datetime.DateTimeFormats.now().withNano(0);
+        try(Connection c=ds.getConnection();var insert=c.prepareStatement("""
+                INSERT INTO subscription_payment_recovery_actions
+                    (id,recovery_id,action_type,action_key,target_id,scheduled_at,next_run_at,payload_json,status,provider_idempotency_key)
+                VALUES(1,1,'SEND_EMAIL','prepare','in_test',?,?,'{}','READY','prepare')
+                """)){
+            insert.setTimestamp(1,Timestamp.valueOf(now));insert.setTimestamp(2,Timestamp.valueOf(now));insert.executeUpdate();
+        }
+        try(var one=factory.openSession(true);var two=factory.openSession(true)){
+            var a=one.getMapper(SubscriptionRecoveryActionMapper.class);
+            var b=two.getMapper(SubscriptionRecoveryActionMapper.class);
+            var next=now.plusMinutes(5);
+            assertEquals(1,a.recordMailPreparationFailure(1,0,1,"READY","MAIL_ADDRESS_UNAVAILABLE",next,now));
+            assertEquals(0,b.recordMailPreparationFailure(1,0,1,"REVIEW","CLERK_USER_NOT_FOUND",now,now));
+            assertEquals(0,b.claim(1,1,"early",next,now));
+            assertEquals(0,b.recordMailPreparationFailure(1,1,2,"REVIEW","CLERK_USER_NOT_FOUND",now,now));
+            assertEquals(1,b.claim(1,1,"winner",next.plusMinutes(1),next));
+            assertEquals(0,a.recordMailPreparationFailure(1,1,2,"REVIEW","CLERK_USER_NOT_FOUND",next,next));
+            var row=a.selectByKey("prepare");
+            assertEquals("winner",row.getLeaseToken());
+            assertEquals(1L,((Number)SubscriptionRecoveryStripeGateway.thaw(row.getResultJson()).get("email_prepare_failures")).longValue());
+            assertEquals(0,row.getTransportAttempts());assertNull(row.getFirstDispatchedAt());
+        }
+    }
 }

@@ -116,4 +116,24 @@ class ClerkClientImplTest {
                 .encodeToString(keyPair.getPublic().getEncoded());
         return "-----BEGIN PUBLIC KEY-----\n" + encoded + "\n-----END PUBLIC KEY-----";
     }
+
+    @Test
+    void onlyConfirmedMissingUserIsPermanentForReminders() {
+        for (int status : new int[]{404, 503}) {
+            var client = WebClient.builder().exchangeFunction(request -> reactor.core.publisher.Mono.just(
+                    org.springframework.web.reactive.function.client.ClientResponse.create(
+                            org.springframework.http.HttpStatus.valueOf(status))
+                            .body("{\"errors\":[{\"code\":\"resource_not_found\"}]}").build())).build();
+            var clerk = new ClerkClientImpl(client, mock(UserRepository.class));
+            ReflectionTestUtils.setField(clerk, "clerkSecretKey", "sk_test_dummy");
+            ReflectionTestUtils.setField(clerk, "clerkApiUrl", "https://example.test");
+            if (status == 404) {
+                assertThatThrownBy(() -> clerk.getUserEmailOrThrowIfMissing("user_test"))
+                        .isInstanceOf(ClerkClient.UserNotFoundException.class);
+            } else {
+                assertThat(clerk.getUserEmailOrThrowIfMissing("user_test")).isNull();
+            }
+            assertThat(clerk.getUserEmail("user_test")).isNull();
+        }
+    }
 }

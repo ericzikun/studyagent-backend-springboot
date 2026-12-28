@@ -3,13 +3,14 @@ package com.studyagent.api.interceptor;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studyagent.common.log.util.TraceIdUtil;
 import com.studyagent.service.domain.user.ClerkClient;
+import jakarta.servlet.DispatcherType;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
-import org.springframework.web.servlet.HandlerInterceptor;
+import org.springframework.web.servlet.AsyncHandlerInterceptor;
 import org.springframework.web.servlet.HandlerMapping;
 
 import java.io.IOException;
@@ -27,7 +28,17 @@ import java.util.Map;
 @Slf4j
 @Component
 @RequiredArgsConstructor
-public class AuthInterceptor implements HandlerInterceptor {
+public class AuthInterceptor implements AsyncHandlerInterceptor {
+    private static final String AUTHENTICATED_STREAM = AuthInterceptor.class.getName() + ".stream";
+
+    @Override
+    public void afterConcurrentHandlingStarted(HttpServletRequest request, HttpServletResponse response, Object handler) {
+        if (request.getDispatcherType() == DispatcherType.REQUEST && isVerlaSseRequest(request)
+                && request.getAttribute("userInfo") instanceof ClerkClient.UserInfo) {
+            request.setAttribute(AUTHENTICATED_STREAM, request.getRequestURI());
+        }
+    }
+
     
     private final ClerkClient clerkClient;
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -51,6 +62,12 @@ public class AuthInterceptor implements HandlerInterceptor {
 
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
+        if (request.getAttribute(AUTHENTICATED_STREAM) instanceof String stream) {
+            // Never route a failed stream through an HTML/JSON error renderer.
+            if (request.getDispatcherType() == DispatcherType.ERROR) return false;
+            if (request.getDispatcherType() == DispatcherType.ASYNC && stream.equals(request.getRequestURI())
+                    && isVerlaSseRequest(request)) return true;
+        }
         // 公开目录可匿名访问；携带身份时仍必须验证，才能提供有效订阅币种。
         if (("/v1/billing/config".equals(request.getRequestURI()) || "/v1/payment/config".equals(request.getRequestURI()))
                 && (request.getHeader("Authorization") == null || request.getHeader("Authorization").isBlank())) return true;
@@ -230,6 +247,17 @@ public class AuthInterceptor implements HandlerInterceptor {
      * 发送 JSON 格式的错误响应
      */
     private void sendErrorResponse(HttpServletResponse response, int status, String errorCode, String message) {
+        if (response.isCommitted()) return;
+        final java.io.PrintWriter writer;
+        try {
+            response.setCharacterEncoding("UTF-8");
+            writer = response.getWriter();
+        } catch (IOException e) {
+            log.error("Failed to obtain error response writer", e);
+            return;
+        } catch (IllegalStateException streamAlreadySelected) {
+            return;
+        }
         response.setStatus(status);
         response.setContentType("application/json;charset=UTF-8");
         
@@ -244,7 +272,7 @@ public class AuthInterceptor implements HandlerInterceptor {
         ));
         
         try {
-            response.getWriter().write(objectMapper.writeValueAsString(errorBody));
+            writer.write(objectMapper.writeValueAsString(errorBody));
         } catch (IOException e) {
             log.error("Failed to write error response", e);
         }

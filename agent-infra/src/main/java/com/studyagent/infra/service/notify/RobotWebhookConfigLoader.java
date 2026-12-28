@@ -108,7 +108,9 @@ public class RobotWebhookConfigLoader {
                 if (StringUtils.isBlank(webhookUrl)) {
                     throw new IllegalStateException("invalid robot config file: targets." + key + ".webhook_url missing");
                 }
-                loadedTargets.put(key, new RobotEndpoint(webhookUrl.trim(), StringUtils.trimToNull(secret)));
+                loadedTargets.put(key, new RobotEndpoint(webhookUrl.trim(), StringUtils.trimToNull(secret),
+                        optionalId(targetObject.get("review_business_user_id")),
+                        optionalId(targetObject.get("review_technical_user_id"))));
             }
 
             if (!loadedTargets.containsKey("default")) {
@@ -120,6 +122,11 @@ public class RobotWebhookConfigLoader {
         } catch (Exception ex) {
             throw new IllegalStateException("failed to load notify robot config file: " + ex.getMessage(), ex);
         }
+    }
+
+    private static String optionalId(JsonElement value) {
+        return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()
+                ? StringUtils.trimToNull(value.getAsString()) : null;
     }
 
     private String normalizeTarget(String target) {
@@ -143,5 +150,11 @@ public class RobotWebhookConfigLoader {
     public static class RobotEndpoint {
         private final String webhookUrl;
         private final String secret;
+        private final String reviewBusinessUserId;
+        private final String reviewTechnicalUserId;
+
+        public RobotEndpoint(String webhookUrl, String secret) {
+            this(webhookUrl, secret, null, null);
+        }
     }
 }

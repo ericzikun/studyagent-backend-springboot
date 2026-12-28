@@ -46,7 +46,7 @@ class InboxGapIT {
         db.execute("CREATE TABLE verla_event_cursor(session_id BIGINT PRIMARY KEY,next_expected_seq BIGINT,updated_at DATETIME)");
         db.execute("CREATE TABLE verla_event_inbox(session_id BIGINT,event_seq BIGINT,status VARCHAR(16),received_at DATETIME,"
                 + "UNIQUE KEY uk_session_seq(session_id,event_seq),KEY idx_session_status(session_id,status,event_seq))");
-        new ResourceDatabasePopulator(new FileSystemResource("../sql/115_verla_inbox_gap.sql")).execute(db.getDataSource());
+        new ResourceDatabasePopulator(new FileSystemResource("../sql/117_verla_inbox_gap.sql")).execute(db.getDataSource());
         db.update("INSERT INTO verla_sessions VALUES(7,'AI_DETECTION','ASSIGNMENT')");
         db.update("INSERT INTO verla_event_cursor VALUES(7,2,NOW()-INTERVAL 1 HOUR)");
         db.update("INSERT INTO verla_event_inbox WITH RECURSIVE seq(n) AS (SELECT 3 UNION ALL SELECT n+1 FROM seq WHERE n<53)"

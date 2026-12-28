@@ -109,7 +109,7 @@ class DispatchMysqlIT {
                 jdbc.execute(ddl + ") engine=InnoDB");
             }
             jdbc.execute("ALTER TABLE mq_outbox ADD INDEX idx_session(session_id), ADD INDEX idx_claim(status,next_retry_at,lease_until,id)");
-            new ResourceDatabasePopulator(new FileSystemResource("../sql/114_verla_dispatch.sql")).execute(ds);
+            new ResourceDatabasePopulator(new FileSystemResource("../sql/116_verla_dispatch.sql")).execute(ds);
             jdbc.execute("INSERT INTO verla_dispatch_pool VALUES ('assignment',1),('detection',2),('humanizer',2)");
         }
         beans.registerSingleton("db", jdbc);

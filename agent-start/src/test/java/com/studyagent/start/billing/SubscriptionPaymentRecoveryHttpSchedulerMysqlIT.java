@@ -245,6 +245,24 @@ class SubscriptionPaymentRecoveryHttpSchedulerMysqlIT {
         verify(billing, never()).createRecoveryHostedInvoice(anyString(), anyString());
     }
 
+    @Test void missingClerkUserStopsOnlyTheReminderOnSubsequentTicks() {
+        when(clerk.getUserEmailOrThrowIfMissing(OWNER)).thenThrow(new ClerkClient.UserNotFoundException());
+        config.setEmailEnabled(true);
+        try {
+            action("SEND_EMAIL", "READY", null);
+            until(() -> "REVIEW".equals(actionStatus()));
+            awaitMoreTicks();
+            verify(clerk, times(1)).getUserEmailOrThrowIfMissing(OWNER);
+            var row = db.queryForMap("SELECT transport_attempts,last_error FROM subscription_payment_recovery_actions WHERE id=1");
+            assertEquals(0, ((Number) row.get("transport_attempts")).intValue());
+            assertEquals("CLERK_USER_NOT_FOUND", row.get("last_error"));
+            assertEquals("OPEN_MANUAL", db.queryForObject("SELECT status FROM subscription_payment_recoveries WHERE id=1", String.class));
+            verify(stripe, never()).execute(any());
+        } finally {
+            config.setEmailEnabled(false);
+        }
+    }
+
     @Test void actualCronClaimsAndPersistsAnOwnedActionBeforeCallingTheAdapterOnce() {
         assertFalse(config.isAcceptNew()); assertFalse(config.isAutomaticPayEnabled()); assertFalse(config.isEmailEnabled());
         when(stripe.execute(any())).thenAnswer(call -> {
@@ -340,7 +358,7 @@ class SubscriptionPaymentRecoveryHttpSchedulerMysqlIT {
                     executeStatement(q, Files.readString(Path.of("../sql/" + file)), "ALTER TABLE user_subscriptions");
                 executeStatement(q, Files.readString(Path.of("../sql/069_commercialization_integrity.sql")), "ALTER TABLE stripe_webhook_events");
                 q.execute("ALTER TABLE user_subscriptions ADD COLUMN pricing_zone VARCHAR(8), ADD COLUMN price_version VARCHAR(32), ADD COLUMN currency CHAR(3), ADD COLUMN pricing_country CHAR(2)");
-                for(String migration:List.of("097_subscription_payment_recovery.sql","098_subscription_period_time_zones.sql"))
+                for(String migration:List.of("097_subscription_payment_recovery.sql","098_subscription_period_time_zones.sql","104_payment_recovery_public_reference.sql"))
                     for (String statement : Files.readString(Path.of("../sql/"+migration)).split(";"))
                         if (!statement.isBlank()) q.execute(statement.replace("USE studyagent", "USE " + url.split("/")[3].split("\\?")[0]));
             } catch (Exception e) { ds.close(); throw e; }
@@ -387,12 +405,15 @@ class SubscriptionPaymentRecoveryHttpSchedulerMysqlIT {
                     mock(RechargeOrderMapper.class), analytics, quota, robot, billing, tx, mock(BillingPricingService.class), mock(ZonePricingSelectionService.class));
         }
         @Bean SubscriptionPaymentRecoveryScheduler recoveryScheduler(SqlSessionTemplate sql, SubscriptionRecoveryStripeGateway stripe,
-                PaymentRecoveryProperties config, PlatformTransactionManager tx, AnalyticsService analytics) {
+                PaymentRecoveryProperties config, PlatformTransactionManager tx, AnalyticsService analytics, ClerkClient clerk) {
             var roots = sql.getMapper(SubscriptionPaymentRecoveryMapper.class); var actions = sql.getMapper(SubscriptionRecoveryActionMapper.class);
             var service = new SubscriptionPaymentRecoveryService(sql.getMapper(UserSubscriptionMapper.class), roots, actions,
                     mock(SubscriptionRecoveryReplacementMapper.class), mock(SubscriptionPlanMapper.class), mock(RechargeOrderMapper.class),
                     stripe, config, mock(PaymentRecoveryAccessService.class), tx);
             ReflectionTestUtils.setField(service, "analytics", analytics);
+            ReflectionTestUtils.setField(service, "frontendUrl", "https://app.example.test");
+            ReflectionTestUtils.setField(service, "emailSender", new com.studyagent.infra.notification.BillingPaymentRecoveryEmailSender(
+                    clerk, mock(org.springframework.web.reactive.function.client.WebClient.class), config));
             return new SubscriptionPaymentRecoveryScheduler(roots, actions, service, config);
         }
     }

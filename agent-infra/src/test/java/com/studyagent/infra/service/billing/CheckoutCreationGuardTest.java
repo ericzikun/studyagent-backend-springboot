@@ -3,11 +3,16 @@ package com.studyagent.infra.service.billing;
 import com.stripe.exception.ApiConnectionException;
 import com.stripe.exception.InvalidRequestException;
 import com.stripe.model.checkout.Session;
+import com.studyagent.common.analytics.AnalyticsService;
+import com.studyagent.infra.mapper.UserSubscriptionMapper;
 import com.studyagent.service.domain.billing.BillingDomainException;
+import com.studyagent.service.domain.billing.BillingRobotNotifyGateway;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.Map;
@@ -103,6 +108,38 @@ class CheckoutCreationGuardTest {
         expired.setPaymentStatus("unpaid");
         event.run();
         assertEquals(0,store.db.queryForObject("SELECT COUNT(*) FROM billing_checkout_attempts",Integer.class));
+    }
+
+    @Test
+    void rolledBackExpiryDoesNotPublishAndNotificationFailureCannotUndoRetry() {
+        assertThrows(BillingDomainException.class, () -> purchase("lost","membership","timeout"));
+        var expired = page("lost","expired","unpaid");
+        expired.setMetadata(Map.of("checkout_attempt_id","lost","clerk_user_id","u","purchase_type","subscription"));
+        var analytics = org.mockito.Mockito.mock(AnalyticsService.class);
+        var robot = org.mockito.Mockito.mock(BillingRobotNotifyGateway.class);
+        var provider = org.mockito.Mockito.mock(ObjectProvider.class);
+        org.mockito.Mockito.when(provider.getIfAvailable()).thenReturn(robot);
+        org.mockito.Mockito.doThrow(new IllegalStateException("test dispatch failure"))
+                .when(robot).notifyCheckoutExpired(org.mockito.ArgumentMatchers.any());
+        var webhook = new StripeBillingWebhookService(null, org.mockito.Mockito.mock(UserSubscriptionMapper.class),
+                null, null, store.orders, analytics, null, provider, null, manager, null, null);
+        ReflectionTestUtils.setField(webhook, "checkoutGuard", new CheckoutCreationGuard(store.db, manager));
+        Runnable event = () -> ReflectionTestUtils.invokeMethod(
+                webhook, "handleCheckoutExpired", "evt", "checkout.session.expired", expired);
+        tx.executeWithoutResult(t -> {
+            event.run();
+            t.setRollbackOnly();
+        });
+        org.mockito.Mockito.verifyNoInteractions(analytics, robot);
+        assertEquals(1, store.db.queryForObject("SELECT COUNT(*) FROM billing_checkout_attempts", Integer.class));
+        tx.executeWithoutResult(t -> {
+            event.run();
+            org.mockito.Mockito.verifyNoInteractions(analytics, robot);
+        });
+        assertEquals(0, store.db.queryForObject("SELECT COUNT(*) FROM billing_checkout_attempts", Integer.class));
+        org.mockito.Mockito.verify(analytics).capture(org.mockito.ArgumentMatchers.eq("u"),
+                org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any());
+        org.mockito.Mockito.verify(robot).notifyCheckoutExpired(org.mockito.ArgumentMatchers.any());
     }
 
     @Test

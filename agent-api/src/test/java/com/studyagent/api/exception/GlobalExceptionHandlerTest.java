@@ -21,6 +21,23 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 class GlobalExceptionHandlerTest {
     @org.springframework.web.bind.annotation.RestController
+    static class LockProbe {
+        @org.springframework.web.bind.annotation.GetMapping("/checkout-lock-probe")
+        void lock() {
+            throw new org.springframework.dao.CannotAcquireLockException("SQL INSERT INTO billing_checkout_attempts");
+        }
+    }
+
+    @Test void uncaughtDatabaseLockFailuresDoNotLeakStatements() throws Exception {
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(new LockProbe())
+                .setControllerAdvice(new GlobalExceptionHandler(Mockito.mock(BillingDomainService.class))).build();
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/checkout-lock-probe"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isInternalServerError())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.meta.statusMsg")
+                        .value(ApiCode.UNKNOWN_ERROR.getMessage()));
+    }
+
+    @org.springframework.web.bind.annotation.RestController
     static class RecoveryReadProbe {
         @org.springframework.web.bind.annotation.GetMapping("/recovery-read-probe")
         public void read() { throw new com.studyagent.service.domain.billing.PaymentRecoveryReadException("sub_private",404,"invoice_upcoming_none","req_private",new IllegalStateException("provider private detail")); }

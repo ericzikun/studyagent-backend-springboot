@@ -4172,6 +4172,17 @@ class StripeBillingWebhookServiceTest {
     }
 
     @Test
+    void checkoutExpiryUsesReadCommittedForMissingAttemptDeletes() {
+        var expired = event("checkout.session.expired", "checkout.session", "subscription");
+        prepareRoutedInbox(expired);
+        when(transactionManager.getTransaction(any())).thenReturn(transactionStatus);
+        assertTrue(service().process(expired));
+        var tx = ArgumentCaptor.forClass(TransactionDefinition.class);
+        verify(transactionManager).getTransaction(tx.capture());
+        assertEquals(TransactionDefinition.ISOLATION_READ_COMMITTED, tx.getValue().getIsolationLevel());
+    }
+
+    @Test
     void checkoutExpiredCapturesFailedAnalytics() throws Exception {
         Session session = new Session();
         session.setId("cs_test_expired");

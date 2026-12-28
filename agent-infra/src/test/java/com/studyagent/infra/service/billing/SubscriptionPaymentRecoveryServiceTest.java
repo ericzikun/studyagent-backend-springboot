@@ -1045,6 +1045,252 @@ class SubscriptionPaymentRecoveryServiceTest {
         assertTrue(capture.getAllValues().stream().anyMatch(a->"EXPIRE_CHECKOUT".equals(a.getActionType())));
         assertTrue(capture.getAllValues().stream().noneMatch(a->"CANCEL_SUBSCRIPTION".equals(a.getActionType())));assertNull(root.getAccountClosedAt());
     }
+    private SubscriptionRecoveryActionEntity expiryFixture(String state) {
+        enable();
+        var root = existingRoot();
+        root.setStatus("PAID");
+        root.setReviewReason("OLD_PAYMENT_AFTER_REPLACEMENT");
+        ownedFixture(root, paidSnapshot());
+        var replacement = new SubscriptionRecoveryReplacementEntity();
+        replacement.setState(state);
+        replacement.setRecoveryId(root.getId());
+        replacement.setClerkUserId("user");
+        replacement.setOldSubscriptionId("sub_old");
+        replacement.setCheckoutSessionId("cs_replace");
+        replacement.setOrderNo("order_replace");
+        when(replacements.selectBySession("cs_replace")).thenReturn(replacement);
+        var action = readyAction("EXPIRE_CHECKOUT", "cs_replace");
+        action.setActionKey("recovery:1:expire:cs_replace");
+        when(stripe.expireReplacement(eq(action),any())).thenReturn(new SubscriptionRecoveryStripeGateway.WriteResult(
+                "FAILED","req_unexpected","invalid_request",null));
+        return action;
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"PAID", "EXPIRED"})
+    void replacementExpirySkipsTerminalPageBeforeClaim(String state) {
+        var action = expiryFixture(state);
+        service.runDueAction(10L);
+        service.runDueAction(10L);
+        assertEquals("SKIPPED", action.getStatus());
+        assertEquals("SKIPPED_SUPERSEDED", action.getSkipReason());
+        verify(actions, never()).claim(anyLong(), anyInt(), anyString(), any(), any());
+        verify(stripe, never()).expireReplacement(any(),any());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT", recoveries.selectById(1L).getReviewReason());
+    }
+
+    private com.stripe.model.checkout.Session replacementPage(String status, String payment) {
+        var page = new com.stripe.model.checkout.Session();
+        page.setId("cs_replace");
+        page.setMode("subscription");
+        page.setCustomer("cus_old");
+        page.setStatus(status);
+        page.setPaymentStatus(payment);
+        page.setMetadata(Map.of("order_no","order_replace","purchase_type","subscription_replacement",
+                "recovery_id","1","clerk_user_id","user","old_subscription_id","sub_old"));
+        return page;
+    }
+
+    private void dispatchExpiry() {
+        when(actions.claim(eq(10L),anyInt(),anyString(),any(),any())).thenReturn(1);
+        when(actions.markDispatched(eq(10L),anyInt(),anyString(),any(),anyString())).thenReturn(1);
+        when(actions.complete(eq(10L),anyInt(),anyString(),anyString(),anyString(),any())).thenReturn(1);
+        var worker = spy(service);
+        doNothing().when(worker).reconcile(1L);
+        worker.runDueAction(10L);
+    }
+
+    @Test void replacementExpiryStillClosesOpenUnpaidPageAfterOldInvoicePaid() {
+        var action = expiryFixture("OPEN");
+        when(stripe.readCheckout("cs_replace")).thenReturn(replacementPage("open","unpaid"));
+        when(stripe.expireReplacement(eq(action),any())).thenReturn(new SubscriptionRecoveryStripeGateway.WriteResult(
+                "SUCCEEDED","req_close",null,replacementPage("expired","unpaid")));
+        dispatchExpiry();
+        verify(stripe).expireReplacement(eq(action),any());
+        verify(actions).complete(eq(10L),anyInt(),anyString(),eq("SUCCEEDED"),anyString(),any());
+    }
+
+    @Test void replacementExpiryPaymentWinsBetweenReadAndExpire() {
+        var action = expiryFixture("OPEN");
+        when(stripe.readCheckout("cs_replace")).thenReturn(replacementPage("open","unpaid"),replacementPage("complete","paid"));
+        when(stripe.expireReplacement(eq(action),any())).thenReturn(new SubscriptionRecoveryStripeGateway.WriteResult(
+                "FAILED","req_late","invalid_request",null));
+        dispatchExpiry();
+        verify(stripe).expireReplacement(eq(action),any());
+        verify(actions).complete(eq(10L),anyInt(),anyString(),eq("SKIPPED"),contains("req_late"),any());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT", recoveries.selectById(1L).getReviewReason());
+        assertEquals("OPEN", replacements.selectBySession("cs_replace").getState());
+    }
+
+    @Test void replacementExpiryDoesNotHideActualProviderRejection() {
+        var action = expiryFixture("OPEN");
+        when(stripe.readCheckout("cs_replace")).thenReturn(replacementPage("open","unpaid"));
+        when(stripe.expireReplacement(eq(action),any())).thenReturn(new SubscriptionRecoveryStripeGateway.WriteResult(
+                "FAILED","req_fail","invalid_request",null));
+        dispatchExpiry();
+        verify(actions).complete(eq(10L),anyInt(),anyString(),eq("FAILED"),contains("invalid_request"),any());
+    }
+
+    @Test void replacementExpiryDoesNotCloseAnotherCustomerPage() {
+        var action = expiryFixture("OPEN");
+        var wrong = replacementPage("open","unpaid");
+        wrong.setCustomer("cus_other");
+        when(stripe.readCheckout("cs_replace")).thenReturn(wrong);
+        dispatchExpiry();
+        verify(stripe,never()).expireReplacement(any(),any());
+        assertEquals("REVIEW", action.getStatus());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"complete,paid,SKIPPED","complete,unpaid,REVIEW","expired,unpaid,SUCCEEDED"})
+    void replacementExpiryChecksRemoteStatusBeforeWriting(String status, String payment, String expected) {
+        var action = expiryFixture("OPEN");
+        when(stripe.readCheckout("cs_replace")).thenReturn(replacementPage(status,payment));
+        dispatchExpiry();
+        verify(stripe,never()).expireReplacement(any(),any());
+        assertEquals(expected, action.getStatus());
+        verify(actions,never()).claim(anyLong(),anyInt(),anyString(),any(),any());
+    }
+
+    @Test void replacementExpiryLeavesStudyPassCleanupIndependent() {
+        var action = expiryFixture("PAID");
+        action.setActionKey("recovery:1:end-pass:2:expire:cs_replace");
+        when(stripe.execute(action)).thenReturn(new SubscriptionRecoveryStripeGateway.WriteResult(
+                "SUCCEEDED","req_pass",null,replacementPage("expired","unpaid")));
+        dispatchExpiry();
+        verify(stripe).execute(action);
+        verify(actions).complete(eq(10L),anyInt(),anyString(),eq("SUCCEEDED"),anyString(),any());
+    }
+
+    @Test void replacementExpiryUnknownReadsPaidTargetWithoutResending() {
+        var action = expiryFixture("OPEN");
+        action.setStatus("UNKNOWN");
+        when(stripe.readCheckout("cs_replace")).thenReturn(replacementPage("complete","paid"));
+        var root = recoveries.selectById(1L);
+        root.setStatus("SWITCHED");
+        root.setCloseReason("REPLACEMENT_PAID");
+        root.setAccountClosedAt(com.studyagent.common.datetime.DateTimeFormats.now());
+        service.runDueAction(10L);
+        verify(stripe).readCheckout("cs_replace");
+        assertEquals("SKIPPED", action.getStatus());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT",root.getReviewReason());
+        verify(stripe,never()).expireReplacement(any(),any());
+    }
+
+    @Test void replacementExpiryReadTimeoutLeavesReadyThenClosesOnlyOnce() {
+        var action = expiryFixture("OPEN");
+        var open = replacementPage("open","unpaid");
+        when(stripe.readCheckout("cs_replace")).thenThrow(new IllegalStateException("timeout")).thenReturn(open);
+        assertThrows(IllegalStateException.class, () -> dispatchExpiry());
+        assertEquals("READY", action.getStatus());
+        verify(actions,never()).claim(anyLong(),anyInt(),anyString(),any(),any());
+        when(stripe.expireReplacement(eq(action),any())).thenReturn(new SubscriptionRecoveryStripeGateway.WriteResult(
+                "SUCCEEDED","req_once",null,replacementPage("expired","unpaid")));
+        dispatchExpiry();
+        verify(stripe).expireReplacement(eq(action),any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"PROCESSING","reference","subscription","order_no","recovery_id","clerk_user_id","old_subscription_id"})
+    void replacementExpiryRejectsStaleOrConflictingPage(String conflict) {
+        expiryFixture("OPEN");
+        var replacement = replacements.selectBySession("cs_replace");
+        var page = replacementPage("open","unpaid");
+        when(stripe.readCheckout("cs_replace")).thenAnswer(call -> {
+            switch (conflict) {
+                case "PROCESSING" -> replacement.setState("PROCESSING");
+                case "reference" -> page.setClientReferenceId("other");
+                case "subscription" -> {
+                    replacement.setNewSubscriptionId("sub_expected");
+                    page.setSubscription("sub_different");
+                }
+                default -> {
+                    var metadata = new HashMap<>(page.getMetadata());
+                    metadata.put(conflict,"other");
+                    page.setMetadata(metadata);
+                }
+            }
+            return page;
+        });
+        dispatchExpiry();
+        verify(stripe,never()).expireReplacement(any(),any());
+        assertNotEquals("PAID",replacement.getState());
+    }
+
+    @Test void replacementExpiryReadbackTimeoutRetainsRequestEvidence() {
+        var action = expiryFixture("OPEN");
+        when(stripe.readCheckout("cs_replace")).thenReturn(replacementPage("open","unpaid"))
+                .thenThrow(new IllegalStateException("readback timeout"));
+        when(stripe.expireReplacement(eq(action),any())).thenReturn(new SubscriptionRecoveryStripeGateway.WriteResult(
+                "FAILED","req_late","invalid_request",null));
+        dispatchExpiry();
+        verify(actions).complete(eq(10L),anyInt(),anyString(),eq("UNKNOWN"),
+                argThat(json -> json.contains("req_late") && json.contains("invalid_request")),any());
+    }
+
+    @Test void replacementExpiryPaidDuringCompletionPreservesReviewReason() {
+        var action = expiryFixture("OPEN");
+        var replacement = replacements.selectBySession("cs_replace");
+        when(stripe.readCheckout("cs_replace")).thenReturn(replacementPage("open","unpaid"));
+        when(stripe.expireReplacement(eq(action),any())).thenAnswer(call -> {
+            replacement.setState("PAID");
+            return new SubscriptionRecoveryStripeGateway.WriteResult("FAILED","req_race","invalid_request",null);
+        });
+        dispatchExpiry();
+        verify(actions).complete(eq(10L),anyInt(),anyString(),eq("SKIPPED"),contains("req_race"),any());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT",recoveries.selectById(1L).getReviewReason());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"UNKNOWN","DISPATCHING"})
+    void replacementExpirySettledLocallySurvivesStaleLeaseAndUnavailableStripe(String status) {
+        var action = expiryFixture("PAID");
+        action.setStatus(status);
+        var now = com.studyagent.common.datetime.DateTimeFormats.now();
+        action.setFirstDispatchedAt(now.minusDays(2));
+        action.setLeaseUntil(now.minusMinutes(1));
+        action.setLeaseToken("expired");
+        when(stripe.readCheckout("cs_replace")).thenThrow(new IllegalStateException("timeout"));
+        service.runDueAction(10L);
+        assertEquals("SKIPPED",action.getStatus());
+        assertNull(action.getLeaseToken());
+        assertNull(action.getLeaseUntil());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT",recoveries.selectById(1L).getReviewReason());
+        verify(stripe,never()).expireReplacement(any(),any());
+    }
+
+    @Test void replacementExpiryDoesNotStealALiveLease() {
+        var action = expiryFixture("PAID");
+        action.setStatus("DISPATCHING");
+        action.setLeaseUntil(com.studyagent.common.datetime.DateTimeFormats.now().plusMinutes(3));
+        action.setLeaseToken("live");
+        service.runDueAction(10L);
+        assertEquals("DISPATCHING",action.getStatus());
+        assertEquals("live",action.getLeaseToken());
+        verify(stripe,never()).expireReplacement(any(),any());
+    }
+
+    @Test void replacementExpiryPreservesBusinessReviewWhenUnverifiedAfterDeadline() {
+        var action = expiryFixture("OPEN");
+        action.setStatus("UNKNOWN");
+        action.setFirstDispatchedAt(com.studyagent.common.datetime.DateTimeFormats.now().minusDays(2));
+        var root = recoveries.selectById(1L);
+        root.setReviewState("IN_PROGRESS");
+        root.setStatus("SWITCHED");
+        root.setCloseReason("REPLACEMENT_PAID");
+        root.setAccountClosedAt(com.studyagent.common.datetime.DateTimeFormats.now());
+        // A paid child funded the old plan. Re-reading the unpaid primary cannot recreate the review.
+        root.setEntitlementInvoiceId("in_child");
+        ownedFixture(root, snapshot());
+        var page = replacementPage("expired","unpaid");
+        page.setCustomer("cus_other");
+        when(stripe.readCheckout("cs_replace")).thenReturn(page);
+        service.runDueAction(10L);
+        assertEquals("REVIEW",action.getStatus());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT",root.getReviewReason());
+        verify(stripe,never()).expireReplacement(any(),any());
+    }
+
     @Test void payingOldInvoiceMustExpireAnUnpaidReplacementWithoutGrantingAgain() {
         enable();var snap=paidSnapshot();var root=existingRoot();root.setStatus("PAID");root.setGrantState("GRANTED");root.setEntitlementInvoiceId("in_old");root.setContractSnapshot("{\"price_id\":\"price_old\",\"quantity\":1}");ownedFixture(root,snap);
         var replacement=new SubscriptionRecoveryReplacementEntity();replacement.setState("OPEN");replacement.setCheckoutSessionId("cs_open");when(replacements.selectActive("sub_old")).thenReturn(replacement);

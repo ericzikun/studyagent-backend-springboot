@@ -1574,6 +1574,31 @@ class SubscriptionPaymentRecoveryMysqlIT {
         assertTrue(fixture.service().tryProcessEvent(replacementCheckoutEvent(orderNo)));assertReplacementGranted(orderNo);
         org.mockito.Mockito.verify(fixture.stripe(),org.mockito.Mockito.never()).execute(org.mockito.ArgumentMatchers.any());
     }
+    @Test void paidReplacementSuppressesQueuedExpiryAndExpiredLeaseInMysql() throws Exception {
+        var fixture = s05OpenReplacementFixture();
+        try (Connection c = ds.getConnection(); Statement sql = c.createStatement()) {
+            sql.executeUpdate("UPDATE subscription_payment_recovery_replacements SET state='PAID',active_subscription_key=NULL WHERE order_no='s05_order'");
+            sql.executeUpdate("UPDATE subscription_payment_recoveries SET review_state='OPEN',review_reason='OLD_PAYMENT_AFTER_REPLACEMENT' WHERE id=1");
+            sql.executeUpdate("""
+                    INSERT INTO subscription_payment_recovery_actions
+                    (id,recovery_id,action_type,action_key,target_id,scheduled_at,next_run_at,payload_json)
+                    VALUES(5,1,'EXPIRE_CHECKOUT','recovery:1:expire:cs_s05_expired','cs_s05_expired',NOW()-INTERVAL 2 DAY,NOW()-INTERVAL 2 DAY,'{}')
+                    """);
+        }
+        fixture.service().runDueAction(5L);
+        assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE id=5 AND status='SKIPPED' AND skip_reason='SKIPPED_SUPERSEDED' AND transport_attempts=0"));
+        try (Connection c = ds.getConnection(); Statement sql = c.createStatement()) {
+            sql.executeUpdate("""
+                    UPDATE subscription_payment_recovery_actions SET status='DISPATCHING',skip_reason=NULL,
+                    lease_token='stale',lease_until=NOW()-INTERVAL 1 DAY,first_dispatched_at=NOW()-INTERVAL 2 DAY WHERE id=5
+                    """);
+        }
+        fixture.service().runDueAction(5L);
+        assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE id=5 AND status='SKIPPED' AND lease_token IS NULL AND lease_until IS NULL"));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recoveries WHERE id=1 AND review_reason='OLD_PAYMENT_AFTER_REPLACEMENT'"));
+        org.mockito.Mockito.verify(fixture.stripe(),org.mockito.Mockito.never()).expireReplacement(org.mockito.Mockito.any(),org.mockito.Mockito.any());
+    }
+
     private PaymentFixture s05OpenReplacementFixture() throws Exception {
         var fixture=paymentFixture(false);paymentReads(fixture.stripe(),java.util.Map.of("in_test",unpaidSgdSnapshot()),false);
         try(Connection c=ds.getConnection();Statement q=c.createStatement()){

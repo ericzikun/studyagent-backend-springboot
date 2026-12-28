@@ -9,6 +9,30 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.*;
 
 class SubscriptionRecoveryStripeGatewayTest {
+    @Test void expiryUsesTheVerifiedOpenPageAndExistingIdempotencyKey() throws Exception {
+        var action = new SubscriptionRecoveryActionEntity();
+        action.setActionType("EXPIRE_CHECKOUT");
+        action.setTargetId("cs_replace");
+        action.setStatus("DISPATCHING");
+        action.setPayloadJson("{}");
+        action.setProviderIdempotencyKey("expiry-once");
+        var page = org.mockito.Mockito.mock(com.stripe.model.checkout.Session.class);
+        org.mockito.Mockito.when(page.getId()).thenReturn("cs_replace");
+        org.mockito.Mockito.when(page.getPaymentStatus()).thenReturn("unpaid");
+        org.mockito.Mockito.when(page.getStatus()).thenReturn("open");
+        var expired = new com.stripe.model.checkout.Session();
+        expired.setId("cs_replace");
+        expired.setStatus("expired");
+        org.mockito.Mockito.when(page.expire(org.mockito.Mockito.anyMap(),org.mockito.Mockito.any()))
+                .thenReturn(expired);
+        var gateway = new SubscriptionRecoveryStripeGateway();
+        assertSame(expired,gateway.expireReplacement(action,page).object());
+        action.setTargetId("cs_other");
+        assertThrows(IllegalArgumentException.class,() -> gateway.expireReplacement(action,page));
+        org.mockito.Mockito.verify(page).expire(org.mockito.Mockito.anyMap(),
+                org.mockito.Mockito.argThat(options -> "expiry-once".equals(options.getIdempotencyKey())));
+    }
+
     @Test void aMissingUpcomingInvoiceRetainsItsProviderErrorInsteadOfClaimingATimeout() {
         var provider=new com.stripe.exception.InvalidRequestException("No upcoming invoices","subscription","req_preview_none","invoice_upcoming_none",404,null);
         try(var invoices=org.mockito.Mockito.mockStatic(com.stripe.model.Invoice.class)){

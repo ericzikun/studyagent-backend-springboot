@@ -56,6 +56,8 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
@@ -247,10 +249,10 @@ public class StripeBillingWebhookService {
         try {
             if (paymentRecoveryService == null || !paymentRecoveryService.tryProcessEvent(event)) {
                 TransactionTemplate transaction = new TransactionTemplate(transactionManager);
-                if (PAID_INVOICE_EVENTS.contains(event.getType())) {
-                    // Under InnoDB REPEATABLE READ the binding probe can freeze a snapshot
-                    // before the user lock. A competing payment may commit the renewal
-                    // order, quota and ledger while we wait. Read all three after it commits.
+                if (PAID_INVOICE_EVENTS.contains(event.getType()) || "checkout.session.expired".equals(event.getType())) {
+                    // Invoices must see the order, quota and ledger committed during a user lock wait.
+                    // On expiry, deleting an absent attempt under REPEATABLE READ can gap-lock
+                    // a different checkout's independent INSERT, even for an unrelated user.
                     transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
                 }
                 transaction.executeWithoutResult(status -> handle(event));
@@ -1032,30 +1034,106 @@ public class StripeBillingWebhookService {
 
     private void handleCheckoutExpired(String stripeEventId, String stripeEventType, Session session) {
         Map<String, String> metadata = session.getMetadata();
-        if (metadata.get("checkout_attempt_id") != null) {
-            if (!"expired".equals(session.getStatus()) || !"unpaid".equals(session.getPaymentStatus())
-                    || !hasText(session.getId()) || !hasText(session.getClientReferenceId())
-                    || !session.getClientReferenceId().equals(metadata.get("clerk_user_id"))) {
-                throw new ReviewRequiredException("Unconfirmed Checkout expiry: " + session.getId());
-            }
+        boolean tracked = metadata.get("checkout_attempt_id") != null;
+        if (!hasText(session.getId()) || (tracked && (!"expired".equals(session.getStatus())
+                || !"unpaid".equals(session.getPaymentStatus()) || !hasText(session.getClientReferenceId())
+                || !session.getClientReferenceId().equals(metadata.get("clerk_user_id"))))) {
+            throw new ReviewRequiredException("Unconfirmed Checkout expiry: " + session.getId());
+        }
+        if (!com.studyagent.infra.service.simulation.SimulationPassService.PURCHASE_TYPE.equals(metadata.get("purchase_type"))) {
+            expireCheckoutOrder(session, firstNonBlank(metadata.get("clerk_user_id"), session.getClientReferenceId()));
+        }
+        if (tracked) {
+            // Last database operation, in the order transaction. A lost create response may
+            // have left only a marker, with no local order to update.
             checkoutGuard.confirmExpiry(session);
         }
-        capturePaymentFailed(
-                firstNonBlank(metadata.get("clerk_user_id"), session.getClientReferenceId()),
-                session,
-                resolveAnalyticsPlanId(metadata),
-                resolveAnalyticsPackageType(metadata),
-                resolveAnalyticsFeatureCode(metadata),
-                0L,
-                "expired"
-        );
-        rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void afterCommit() {
+                    publishCheckoutExpiry(stripeEventId, stripeEventType, session);
+                }
+            });
+        } else {
+            publishCheckoutExpiry(stripeEventId, stripeEventType, session);
+        }
+    }
+
+    private void expireCheckoutOrder(Session session, String owner) {
+        // Legacy pages may lack a user reference. Discover the owner without locking the order.
+        if (!hasText(owner)) {
+            var legacy = rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                    .select(RechargeOrderEntity::getClerkUserId)
+                    .eq(RechargeOrderEntity::getStripeSessionId, session.getId()));
+            if (legacy == null) return;
+            owner = legacy.getClerkUserId();
+        }
+        if (!hasText(owner)) throw new ReviewRequiredException("Missing Checkout owner: " + session.getId());
+        // Same lock order as purchase, payment and cancellation. Never take a subscription
+        // lock through the pending-upgrade index while already holding an order lock.
+        UserSubscriptionEntity user = userSubscriptionMapper.selectByUserForUpdate(owner);
+        if (user != null && !owner.equals(user.getClerkUserId())) {
+            throw new ReviewRequiredException("Conflicting Checkout user: " + session.getId());
+        }
+        var order = rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                .select(RechargeOrderEntity::getId, RechargeOrderEntity::getClerkUserId,
+                        RechargeOrderEntity::getStripeSessionId, RechargeOrderEntity::getOrderNo, RechargeOrderEntity::getOrderType)
+                .eq(RechargeOrderEntity::getStripeSessionId, session.getId()));
+        if (order == null) return;
+        if (!owner.equals(order.getClerkUserId()) || !session.getId().equals(order.getStripeSessionId())) {
+            throw new ReviewRequiredException("Conflicting Checkout owner or session: " + session.getId());
+        }
+        int expired = rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getId, order.getId())
+                .eq(RechargeOrderEntity::getClerkUserId, owner)
                 .eq(RechargeOrderEntity::getStripeSessionId, session.getId())
+                .isNull(RechargeOrderEntity::getPaidAt)
                 .in(RechargeOrderEntity::getStatus, List.of("pending", "pending_checkout", "checkout_created"))
                 .set(RechargeOrderEntity::getStatus, "checkout_expired")
                 .set(RechargeOrderEntity::getUpdatedAt, LocalDateTime.now()));
-        clearPendingUpgradeCheckoutBySession(session.getId());
-        notifyCheckoutExpired(stripeEventId, stripeEventType, session, metadata);
+        if ("subscription_upgrade_manual".equals(order.getOrderType()) && user != null
+                && hasText(order.getOrderNo()) && order.getOrderNo().equals(user.getPendingUpgradeOrderNo())) {
+            // A competing checkout may already have expired the old order. Recheck by PK
+            // under the user lock before clearing its pointer, never a paid/reviewed order.
+            if (expired == 0 && rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                    .select(RechargeOrderEntity::getId)
+                    .eq(RechargeOrderEntity::getId, order.getId())
+                    .eq(RechargeOrderEntity::getClerkUserId, owner)
+                    .eq(RechargeOrderEntity::getStripeSessionId, session.getId())
+                    .eq(RechargeOrderEntity::getOrderNo, order.getOrderNo())
+                    .eq(RechargeOrderEntity::getStatus, "checkout_expired")
+                    .isNull(RechargeOrderEntity::getPaidAt)
+                    .last("FOR UPDATE")) == null) return;
+            userSubscriptionMapper.update(null, new LambdaUpdateWrapper<UserSubscriptionEntity>()
+                    .eq(UserSubscriptionEntity::getId, user.getId())
+                    .eq(UserSubscriptionEntity::getPendingUpgradeOrderNo, order.getOrderNo())
+                    .set(UserSubscriptionEntity::getPendingUpgradeOrderNo, null)
+                    .set(UserSubscriptionEntity::getPendingUpgradeExpiresAt, null)
+                    .set(UserSubscriptionEntity::getUpdatedAt, LocalDateTime.now()));
+        }
+    }
+
+    private void publishCheckoutExpiry(String stripeEventId, String stripeEventType, Session session) {
+        var metadata = session.getMetadata();
+        // The transaction has committed. A failed observer must not cause another webhook attempt.
+        try {
+            capturePaymentFailed(
+                    firstNonBlank(metadata.get("clerk_user_id"), session.getClientReferenceId()),
+                    session,
+                    resolveAnalyticsPlanId(metadata),
+                    resolveAnalyticsPackageType(metadata),
+                    resolveAnalyticsFeatureCode(metadata),
+                    0L,
+                    "expired"
+            );
+        } catch (RuntimeException error) {
+            log.warn("Checkout expiry analytics failed for event {}", stripeEventId, error);
+        }
+        try {
+            notifyCheckoutExpired(stripeEventId, stripeEventType, session, metadata);
+        } catch (RuntimeException error) {
+            log.warn("Checkout expiry notification failed for event {}", stripeEventId, error);
+        }
     }
 
     private void handleCheckoutAsyncPaymentFailed(String stripeEventType, Session session) {
@@ -2209,17 +2287,6 @@ public class StripeBillingWebhookService {
                 .set(RechargeOrderEntity::getFailureReason, null)
                 .set(RechargeOrderEntity::getUpdatedAt, now));
         clearPendingUpgradeCheckoutByOrderNo(order.getOrderNo());
-    }
-
-    private void clearPendingUpgradeCheckoutBySession(String stripeSessionId) {
-        RechargeOrderEntity order = rechargeOrderMapper.selectOne(
-                new LambdaQueryWrapper<RechargeOrderEntity>()
-                        .eq(RechargeOrderEntity::getStripeSessionId, stripeSessionId)
-                        .eq(RechargeOrderEntity::getOrderType, "subscription_upgrade_manual")
-                        .last("LIMIT 1"));
-        if (order != null) {
-            clearPendingUpgradeCheckoutByOrderNo(order.getOrderNo());
-        }
     }
 
     private void clearPendingUpgradeCheckoutByOrderNo(String orderNo) {

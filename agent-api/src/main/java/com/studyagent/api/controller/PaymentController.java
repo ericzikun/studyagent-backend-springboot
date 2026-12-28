@@ -85,9 +85,9 @@ public class PaymentController {
                     "subscription",
                     userInfo == null || !userInfo.emailVerified ? null : userInfo.email,
                     "UNKNOWN",
-                    e.getMessage()
+                    ApiCode.PAYMENT_SESSION_CREATE_FAILED.getMessage()
             );
-            return Result.error(ApiCode.INTERNAL_ERROR, e.getMessage());
+            return Result.error(ApiCode.PAYMENT_SESSION_CREATE_FAILED);
         }
     }
 
@@ -137,9 +137,9 @@ public class PaymentController {
                     "addon",
                     userInfo == null || !userInfo.emailVerified ? null : userInfo.email,
                     "UNKNOWN",
-                    e.getMessage()
+                    ApiCode.PAYMENT_SESSION_CREATE_FAILED.getMessage()
             );
-            return Result.error(ApiCode.INTERNAL_ERROR, e.getMessage());
+            return Result.error(ApiCode.PAYMENT_SESSION_CREATE_FAILED);
         }
     }
 
@@ -193,9 +193,9 @@ public class PaymentController {
                     "study_pass",
                     userInfo == null || !userInfo.emailVerified ? null : userInfo.email,
                     "UNKNOWN",
-                    e.getMessage()
+                    ApiCode.PAYMENT_SESSION_CREATE_FAILED.getMessage()
             );
-            return Result.error(ApiCode.INTERNAL_ERROR, e.getMessage());
+            return Result.error(ApiCode.PAYMENT_SESSION_CREATE_FAILED);
         }
     }
 

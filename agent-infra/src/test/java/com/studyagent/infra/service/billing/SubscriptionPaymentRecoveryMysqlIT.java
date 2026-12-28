@@ -1,11 +1,21 @@
 package com.studyagent.infra.service.billing;
 
 import com.baomidou.mybatisplus.extension.spring.MybatisSqlSessionFactoryBean;
+import com.studyagent.common.analytics.AnalyticsService;
 import com.studyagent.infra.mapper.*;
+import com.studyagent.service.domain.billing.BillingRobotNotifyGateway;
 import com.zaxxer.hikari.*;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.mybatis.spring.SqlSessionTemplate;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.support.TransactionTemplate;
 import java.nio.file.*;
 import java.sql.*;
 import java.time.LocalDateTime;
@@ -171,6 +181,7 @@ class SubscriptionPaymentRecoveryMysqlIT {
         }
         migrate(); migrate();
         try(Connection c=ds.getConnection();Statement q=c.createStatement()){
+            q.execute(Files.readString(Path.of("../sql/116_billing_checkout_attempts.sql")));
             q.execute("CREATE TABLE user_ai_quotas(id BIGINT PRIMARY KEY AUTO_INCREMENT,clerk_user_id VARCHAR(128) NOT NULL,feature_code VARCHAR(64) NOT NULL,free_balance BIGINT,free_period_start DATETIME,free_period_end DATETIME,plan_balance BIGINT,plan_period_start DATETIME,plan_period_end DATETIME,paid_balance BIGINT,version INT NOT NULL DEFAULT 0,created_at DATETIME,updated_at DATETIME,UNIQUE KEY uk_quota_user_feature(clerk_user_id,feature_code))");
             q.execute("CREATE TABLE quota_ledger(id BIGINT PRIMARY KEY AUTO_INCREMENT,ledger_no VARCHAR(128),clerk_user_id VARCHAR(128),feature_code VARCHAR(64),ledger_type VARCHAR(64),amount BIGINT,source_type VARCHAR(64),source_id VARCHAR(128),idempotency_key VARCHAR(255),subscription_id VARCHAR(128),invoice_id VARCHAR(128),free_balance_after BIGINT,plan_balance_after BIGINT,addon_balance_after BIGINT,paid_balance_after BIGINT,biz_context JSON,created_at DATETIME,UNIQUE KEY uk_ledger_idem(feature_code,ledger_type,idempotency_key))");
             q.execute("CREATE TABLE recharge_orders(id BIGINT PRIMARY KEY AUTO_INCREMENT,order_no VARCHAR(128) UNIQUE,order_type VARCHAR(64),clerk_user_id VARCHAR(128),feature_code VARCHAR(64),package_code VARCHAR(64),plan_code VARCHAR(64),target_plan_code VARCHAR(64),addon_code VARCHAR(64),quota_amount BIGINT,validity_months_snapshot INT,price_cents INT,quoted_amount_cents INT,upgrade_charge_type VARCHAR(64),currency VARCHAR(3),stripe_session_id VARCHAR(128),stripe_payment_intent_id VARCHAR(128),stripe_invoice_id VARCHAR(128) UNIQUE,stripe_subscription_id VARCHAR(128),status VARCHAR(64),failure_reason VARCHAR(255),paid_at DATETIME,upgrade_effective_at DATETIME,switch_attempts INT,biz_context JSON,created_at DATETIME,updated_at DATETIME)");
@@ -199,6 +210,7 @@ class SubscriptionPaymentRecoveryMysqlIT {
     }
     @BeforeEach void fixtures() throws Exception {
         try(Connection c=ds.getConnection(); Statement s=c.createStatement()) {
+            s.executeUpdate("DELETE FROM billing_checkout_attempts");
             s.executeUpdate("DELETE FROM stripe_webhook_events");
             s.executeUpdate("DELETE FROM study_passes");
             s.executeUpdate("DELETE FROM user_addon_grants");
@@ -218,6 +230,118 @@ class SubscriptionPaymentRecoveryMysqlIT {
                 """);
         }
     }
+    // Reproduce order 891 with independent purchase, webhook and REQUIRES_NEW connections.
+    @ParameterizedTest
+    @CsvSource({
+            "subscription_intro_trial,subscription_intro_trial,membership",
+            "subscription,subscription_initial,membership",
+            "subscription_upgrade_manual,subscription_upgrade_manual,membership",
+            "addon,addon,addon:extra",
+            "study_pass,study_pass,study_pass"})
+    void checkoutExpiryCannotBlockReplacementMarker(String type, String orderType, String scope) throws Exception {
+        var db = new JdbcTemplate(ds);
+        var tx = new DataSourceTransactionManager(ds);
+        var guard = new CheckoutCreationGuard(db, tx);
+        var sessions = new SqlSessionTemplate(factory);
+        db.update("""
+                INSERT INTO recharge_orders(order_no,order_type,clerk_user_id,stripe_session_id,status)
+                VALUES ('old',?,'test_user','cs_old','pending')
+                """, orderType);
+        db.update("UPDATE user_subscriptions SET pending_upgrade_order_no='old' WHERE id=1");
+        var enteringLock = new CountDownLatch(1);
+        var users = observeLock(sessions.getMapper(UserSubscriptionMapper.class),
+                UserSubscriptionMapper.class, "selectByUserForUpdate", enteringLock);
+        var orders = observeLock(sessions.getMapper(RechargeOrderMapper.class),
+                RechargeOrderMapper.class, "update", enteringLock);
+        var webhook = new StripeBillingWebhookService(sessions.getMapper(StripeWebhookEventMapper.class),
+                users, null, null, orders, org.mockito.Mockito.mock(AnalyticsService.class),
+                null, org.mockito.Mockito.mock(ObjectProvider.class), null, tx, null, null);
+        ReflectionTestUtils.setField(webhook, "checkoutGuard", guard);
+        var event = checkoutExpiry(type);
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<Boolean> processed = new TransactionTemplate(tx).execute(t -> {
+                db.queryForObject("SELECT id FROM user_subscriptions WHERE clerk_user_id='test_user' FOR UPDATE", Long.class);
+                db.queryForObject("SELECT id FROM recharge_orders WHERE order_no='old' FOR UPDATE", Long.class);
+                var task = executor.submit(() -> webhook.process(event));
+                try {
+                    assertTrue(enteringLock.await(10, TimeUnit.SECONDS), "Expiry did not reach the locked row");
+                    guard.create("test_user", scope, "cus_test", "new", "key-new", () -> {
+                        var page = new com.stripe.model.checkout.Session();
+                        page.setId("cs_new");
+                        page.setUrl("https://checkout.stripe.test/new");
+                        return page;
+                    }, (customer, attempt, id) -> { throw new AssertionError("Unexpected previous marker"); });
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                }
+                db.update("UPDATE user_subscriptions SET pending_upgrade_order_no='new' WHERE id=1");
+                return task;
+            });
+            assertTrue(processed.get(10, TimeUnit.SECONDS));
+            var sequence = org.mockito.Mockito.inOrder(users, orders);
+            sequence.verify(users).selectByUserForUpdate("test_user");
+            sequence.verify(orders).update(org.mockito.ArgumentMatchers.isNull(), org.mockito.ArgumentMatchers.any());
+            assertEquals(1, scalar("SELECT COUNT(*) FROM recharge_orders WHERE status='checkout_expired'"));
+            assertEquals(1, scalar("SELECT COUNT(*) FROM user_subscriptions WHERE pending_upgrade_order_no='new'"));
+            assertEquals(0, scalar("SELECT COUNT(*) FROM billing_checkout_attempts"));
+            assertEquals(1, scalar("SELECT COUNT(*) FROM stripe_webhook_events WHERE status='succeeded' AND attempt_count=1"));
+        } finally {
+            executor.shutdownNow();
+            assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    private static com.stripe.model.Event checkoutExpiry(String type) {
+        return com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"evt_891","type":"checkout.session.expired","data":{"object":{
+                  "object":"checkout.session","id":"cs_old","customer":"cus_test","client_reference_id":"test_user",
+                  "status":"expired","payment_status":"unpaid","metadata":{"purchase_type":"%s",
+                  "clerk_user_id":"test_user","checkout_attempt_id":"old"}}}}
+                """.formatted(type), com.stripe.model.Event.class);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "pending,old,checkout_expired,true",
+            "checkout_expired,old,checkout_expired,true",
+            "checkout_expired,new,checkout_expired,false",
+            "completed,old,completed,false",
+            "review_required,old,review_required,false"})
+    void delayedUpgradeExpiryPreservesNewAttemptAndPaidOrder(String status, String pointer,
+                                                             String expected, boolean cleared) {
+        var db = new JdbcTemplate(ds);
+        var tx = new DataSourceTransactionManager(ds);
+        var sessions = new SqlSessionTemplate(factory);
+        db.update("""
+                INSERT INTO recharge_orders(order_no,order_type,clerk_user_id,stripe_session_id,status)
+                VALUES ('old','subscription_upgrade_manual','test_user','cs_old',?)
+                """, status);
+        db.update("UPDATE user_subscriptions SET pending_upgrade_order_no=?,pending_upgrade_expires_at=NOW() WHERE id=1", pointer);
+        db.update("""
+                INSERT INTO billing_checkout_attempts(clerk_user_id,purchase_scope,customer_id,attempt_id,request_key)
+                VALUES ('test_user','membership','cus_test','new','new-key')
+                """);
+        var webhook = new StripeBillingWebhookService(sessions.getMapper(StripeWebhookEventMapper.class),
+                sessions.getMapper(UserSubscriptionMapper.class), null, null, sessions.getMapper(RechargeOrderMapper.class),
+                org.mockito.Mockito.mock(AnalyticsService.class), null, org.mockito.Mockito.mock(ObjectProvider.class),
+                null, tx, null, null);
+        ReflectionTestUtils.setField(webhook, "checkoutGuard", new CheckoutCreationGuard(db, tx));
+        assertTrue(webhook.process(checkoutExpiry("subscription_upgrade_manual")));
+        assertEquals(expected, db.queryForObject("SELECT status FROM recharge_orders WHERE order_no='old'", String.class));
+        assertEquals(cleared ? null : pointer, db.queryForObject("SELECT pending_upgrade_order_no FROM user_subscriptions WHERE id=1", String.class));
+        assertEquals(cleared, db.queryForObject("SELECT pending_upgrade_expires_at IS NULL FROM user_subscriptions WHERE id=1", Boolean.class));
+        assertEquals("new", db.queryForObject("SELECT attempt_id FROM billing_checkout_attempts WHERE clerk_user_id='test_user'", String.class));
+    }
+
+    private static <T> T observeLock(T mapper, Class<T> type, String method, CountDownLatch enteringLock) {
+        var delegate = org.mockito.AdditionalAnswers.delegatesTo(mapper);
+        return org.mockito.Mockito.mock(type, call -> {
+            if (method.equals(call.getMethod().getName())) enteringLock.countDown();
+            return delegate.answer(call);
+        });
+    }
+
     @Test void concurrentPaidExpiryPersistsFreeAndNullsAndClearsQuotaOnce() throws Exception {
         var fixture=paidExpiryFixture();var service=fixture.service();var restarted=restart(service);
         var sessions=new org.mybatis.spring.SqlSessionTemplate(factory);var roots=sessions.getMapper(SubscriptionPaymentRecoveryMapper.class);
@@ -1486,7 +1610,7 @@ class SubscriptionPaymentRecoveryMysqlIT {
         if(ds==null)return;
         try {
             if(created)try(Connection c=ds.getConnection();Statement s=c.createStatement()) {
-                s.execute("DROP TABLE IF EXISTS stripe_webhook_events,study_passes,study_pass_products,user_addon_grants,quota_ledger,user_ai_quotas,recharge_orders,subscription_payment_recovery_actions,subscription_payment_recovery_replacements,subscription_payment_recoveries,user_subscriptions,subscription_price_rollouts");
+                s.execute("DROP TABLE IF EXISTS billing_checkout_attempts,stripe_webhook_events,study_passes,study_pass_products,user_addon_grants,quota_ledger,user_ai_quotas,recharge_orders,subscription_payment_recovery_actions,subscription_payment_recovery_replacements,subscription_payment_recoveries,user_subscriptions,subscription_price_rollouts");
             }
         }finally{ds.close();}
     }

@@ -157,6 +157,57 @@ class PlanQuotaServiceImplTest {
                 eq("subscription:sub:deleted"), any(LocalDateTime.class));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"subscription_initial,false", "subscription_intro_trial,false",
+            "subscription_intro_trial,true"})
+    void delayedInitialReceiptPreservesAlreadyConsumedRefresh(String kind, boolean advanced) {
+        com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper.initTableInfo(UserAiQuotaEntity.class);
+        var service = new PlanQuotaServiceImpl(subscriptionPlanMapper, aiFeatureDefsMapper,
+                userAiQuotaMapper, quotaLedgerMapper, userSubscriptionMapper);
+        var simulation = mock(SimulationQuotaLedgerService.class);
+        ReflectionTestUtils.setField(service, "simulationQuotaLedgerService", simulation);
+        String code = "subscription_initial".equals(kind) ? "basic_monthly" : "pro_trial_to_monthly";
+        var start = Instant.parse("2026-12-14T18:25:06Z");
+        var end = start.plusSeconds(7 * 86400);
+        var stamp = "subscription_initial".equals(kind) ? DateTimeFormats.fromInstant(start)
+                : LocalDateTime.ofInstant(start, java.time.ZoneOffset.UTC);
+        when(subscriptionPlanMapper.selectOne(any())).thenReturn(plan(code, 1L, 3000L, 1000L));
+        var prior = new java.util.ArrayList<QuotaLedgerEntity>();
+        for (String feature : List.of("ai_detection", "simulation")) {
+            var row = new QuotaLedgerEntity();
+            row.setLedgerType("plan_refresh");
+            row.setClerkUserId("user");
+            row.setFeatureCode(feature);
+            row.setSubscriptionId("sub");
+            row.setSourceId("sub");
+            row.setSourceType("subscription");
+            row.setBizContext(String.format(
+                    "{\"plan_code\":\"%s\",\"quota_period_start\":\"%s\",\"quota_period_end\":\"%s\"}",
+                    code, stamp, stamp.plusDays(7)));
+            prior.add(row);
+        }
+        org.mockito.Mockito.lenient().when(quotaLedgerMapper.selectList(any())).thenReturn(prior);
+        var detection = quota(12L, "ai_detection", 0L, 44L, 0L);
+        detection.setPlanPeriodStart(advanced ? stamp.plusDays(7) : stamp);
+        detection.setPlanPeriodEnd(stamp.plusDays(advanced ? 37 : 7));
+        when(userAiQuotaMapper.selectOne(any())).thenAnswer(call -> {
+            var q = (com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<?>) call.getArgument(0);
+            q.getSqlSegment();
+            var values = q.getParamNameValuePairs().values();
+            if (values.contains("ai_detection")) return detection;
+            return quota(11L, "task_create", 0L, 0L, 0L);
+        });
+        when(userAiQuotaMapper.updateById(any(UserAiQuotaEntity.class))).thenReturn(1);
+        service.resetFromPaidInvoice("user", "sub", code, start, end, "in_trial", kind);
+        assertEquals(44L, detection.getPlanBalance());
+        assertEquals(advanced ? stamp.plusDays(7) : DateTimeFormats.fromInstant(start), detection.getPlanPeriodStart());
+        assertEquals(advanced ? stamp.plusDays(37) : DateTimeFormats.fromInstant(end), detection.getPlanPeriodEnd());
+        var ledger = ArgumentCaptor.forClass(QuotaLedgerEntity.class);
+        verify(quotaLedgerMapper, times(4)).insert(ledger.capture());
+        assertTrue(ledger.getAllValues().stream().noneMatch(l -> "ai_detection".equals(l.getFeatureCode())));
+        org.mockito.Mockito.verifyNoInteractions(simulation);
+    }
+
     @Test
     void resetFromPaidInvoice_isIdempotent_perInvoiceAndFeature() {
         SubscriptionPlanEntity plan = plan("basic_monthly", 3L, 3L, 2L);

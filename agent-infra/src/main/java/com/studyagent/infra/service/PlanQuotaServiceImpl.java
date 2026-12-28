@@ -30,12 +30,16 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 @Slf4j
@@ -569,8 +573,15 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
         SubscriptionPlanEntity plan = requirePlan(planCode);
         LocalDateTime periodStart = DateTimeFormats.fromInstant(quotaPeriodStart);
         LocalDateTime periodEnd = DateTimeFormats.fromInstant(quotaPeriodEnd);
+        boolean initial = GRANT_TYPE_SUBSCRIPTION_INITIAL.equals(grantType)
+                || IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL.equals(grantType);
+        Set<String> refreshed = initial ? initialRefreshes(clerkUserId, subscriptionId, planCode, quotaPeriodStart, quotaPeriodEnd) : Set.of();
 
         for (FeatureGrant featureGrant : featureGrants(plan)) {
+            if (refreshed.contains(featureGrant.featureCode())) {
+                alignRefreshedWindow(clerkUserId, featureGrant.featureCode(), quotaPeriodStart, quotaPeriodEnd, now);
+                continue;
+            }
             String idempotencyKey = idempotencyPrefix + ":" + sourceId + ":"
                     + (additive ? "upgrade" : "plan") + ":" + featureGrant.featureCode();
             if (hasLedger(featureGrant.featureCode(), ledgerType, idempotencyKey)) {
@@ -622,11 +633,59 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
                     periodStart,
                     periodEnd);
         }
-        if (simulationQuotaLedgerService != null) {
+        if (simulationQuotaLedgerService != null && !refreshed.contains(FeatureCode.SIMULATION.getCode())) {
             simulationQuotaLedgerService.recordPlanGrant(
                     clerkUserId, subscriptionId, planCode, ledgerType, sourceType, sourceId,
                     idempotencyPrefix, additive, defaultLong(plan.getAssignmentQuota()),
                     periodStart, periodEnd, now);
+        }
+    }
+
+    // The subscription refresh may have written UTC wall times. The quota expiry
+    // comparison uses app time. Only adjust the original window, never a later grant.
+    private void alignRefreshedWindow(String user, String feature, Instant start, Instant end, LocalDateTime now) {
+        var quota = userAiQuotaMapper.selectOne(new LambdaQueryWrapper<UserAiQuotaEntity>()
+                .eq(UserAiQuotaEntity::getClerkUserId, user)
+                .eq(UserAiQuotaEntity::getFeatureCode, feature).last("LIMIT 1 FOR UPDATE"));
+        if (quota == null || !LocalDateTime.ofInstant(start, ZoneOffset.UTC).equals(quota.getPlanPeriodStart())
+                || !LocalDateTime.ofInstant(end, ZoneOffset.UTC).equals(quota.getPlanPeriodEnd())
+                || DateTimeFormats.fromInstant(end).equals(quota.getPlanPeriodEnd())) return;
+        quota.setPlanPeriodStart(DateTimeFormats.fromInstant(start));
+        quota.setPlanPeriodEnd(DateTimeFormats.fromInstant(end));
+        quota.setUpdatedAt(now);
+        updateQuotaOrThrow(quota, "align initial refresh window");
+    }
+
+    // During webhook lag a first visit can already have funded (and spent) part of
+    // the initial allowance. Refresh rows use the subscription's wall clock, whereas
+    // invoice grants use the application zone. Match the full window in a single zone.
+    private Set<String> initialRefreshes(String user, String subscription, String plan, Instant start, Instant end) {
+        var rows = quotaLedgerMapper.selectList(new LambdaQueryWrapper<QuotaLedgerEntity>()
+                .eq(QuotaLedgerEntity::getClerkUserId, user)
+                .eq(QuotaLedgerEntity::getSubscriptionId, subscription)
+                .eq(QuotaLedgerEntity::getLedgerType, LEDGER_TYPE_PLAN_REFRESH)
+                .eq(QuotaLedgerEntity::getSourceType, "subscription")
+                .eq(QuotaLedgerEntity::getSourceId, subscription));
+        Set<String> features = new HashSet<>();
+        for (var row : rows) {
+            if (!user.equals(row.getClerkUserId()) || !subscription.equals(row.getSubscriptionId())
+                    || !subscription.equals(row.getSourceId())) continue;
+            RefreshWindow window = GSON.fromJson(row.getBizContext(), RefreshWindow.class);
+            if (window == null || !plan.equals(window.planCode())) continue;
+            if (window.matches(start, end, ZoneOffset.UTC) || window.matches(start, end, DateTimeFormats.APP_ZONE)) {
+                features.add(row.getFeatureCode());
+            }
+        }
+        return features;
+    }
+
+    private record RefreshWindow(
+            @com.google.gson.annotations.SerializedName("plan_code") String planCode,
+            @com.google.gson.annotations.SerializedName("quota_period_start") String periodStart,
+            @com.google.gson.annotations.SerializedName("quota_period_end") String periodEnd) {
+        boolean matches(Instant start, Instant end, ZoneId zone) {
+            return LocalDateTime.ofInstant(start, zone).toString().equals(periodStart)
+                    && LocalDateTime.ofInstant(end, zone).toString().equals(periodEnd);
         }
     }
 
@@ -722,6 +781,7 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
 
     private String normalizeResetGrantType(String grantType) {
         if (GRANT_TYPE_SUBSCRIPTION_INITIAL.equals(grantType)
+                || IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL.equals(grantType)
                 || GRANT_TYPE_SUBSCRIPTION_RENEWAL.equals(grantType)) {
             return grantType;
         }

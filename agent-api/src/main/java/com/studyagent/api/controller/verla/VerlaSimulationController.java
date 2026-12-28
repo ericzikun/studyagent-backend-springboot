@@ -148,7 +148,12 @@ public class VerlaSimulationController {
                     "simulation lab is included in your membership");
         }
         // Buying while a pass is active extends it from the current expiry.
-        return Result.success(Map.of("url", simulationPassService.createCheckout(clerkUserId)));
+        try {
+            return Result.success(Map.of("url", simulationPassService.createCheckout(clerkUserId)));
+        } catch (com.studyagent.service.domain.billing.BillingDomainException e) {
+            if ("PAYMENT_PROCESSING".equals(e.getCode())) return Result.error(ApiCode.PAYMENT_PROCESSING);
+            throw e;
+        }
     }
 
     private void requireCanCreate(String clerkUserId) {

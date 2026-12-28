@@ -179,6 +179,9 @@ public class StripeBillingWebhookService {
     @org.springframework.beans.factory.annotation.Autowired
     private SubscriptionPaymentRecoveryService paymentRecoveryService;
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private CheckoutCreationGuard checkoutGuard;
+
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private SubscriptionPaymentRecoveryMapper subscriptionPaymentRecoveryMapper;
 
@@ -364,7 +367,7 @@ public class StripeBillingWebhookService {
                 new LambdaQueryWrapper<RechargeOrderEntity>()
                         .eq(RechargeOrderEntity::getStripePaymentIntentId, charge.getPaymentIntent())
                         .last("LIMIT 3"));
-        if (matches.size() == 1) return matches.get(0);
+        if (matches.size() == 1 && !"failed".equals(matches.get(0).getStatus())) return matches.get(0);
         // The old recharge handler also inserted a failure for a declined upgrade.
         // Only ignore that exact non-payment. Never pick the first of multiple sales.
         if (matches.size() == 2) {
@@ -548,13 +551,13 @@ public class StripeBillingWebhookService {
         if (!hasText(dispute.getPaymentIntent())) {
             throw new IllegalStateException("Dispute has no PaymentIntent: " + dispute.getId());
         }
-        RechargeOrderEntity order = rechargeOrderMapper.selectOne(
-                new LambdaQueryWrapper<RechargeOrderEntity>()
-                        .eq(RechargeOrderEntity::getStripePaymentIntentId, dispute.getPaymentIntent())
-                        .last("LIMIT 1"));
-        if (order == null) {
-            throw new ReviewRequiredException("Billing order not found for dispute: " + dispute.getId());
+        var matches = rechargeOrderMapper.selectList(new LambdaQueryWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getStripePaymentIntentId, dispute.getPaymentIntent())
+                .last("LIMIT 2"));
+        if (matches.size() != 1 || "failed".equals(matches.get(0).getStatus())) {
+            throw new ReviewRequiredException("Expected one billing order for dispute: " + dispute.getId());
         }
+        RechargeOrderEntity order = matches.get(0);
         boolean fundsRestored = "charge.dispute.funds_reinstated".equals(eventType)
                 || ("charge.dispute.closed".equals(eventType) && "won".equals(dispute.getStatus()));
         if ("addon".equals(order.getOrderType())) {
@@ -1029,6 +1032,14 @@ public class StripeBillingWebhookService {
 
     private void handleCheckoutExpired(String stripeEventId, String stripeEventType, Session session) {
         Map<String, String> metadata = session.getMetadata();
+        if (metadata.get("checkout_attempt_id") != null) {
+            if (!"expired".equals(session.getStatus()) || !"unpaid".equals(session.getPaymentStatus())
+                    || !hasText(session.getId()) || !hasText(session.getClientReferenceId())
+                    || !session.getClientReferenceId().equals(metadata.get("clerk_user_id"))) {
+                throw new ReviewRequiredException("Unconfirmed Checkout expiry: " + session.getId());
+            }
+            checkoutGuard.confirmExpiry(session);
+        }
         capturePaymentFailed(
                 firstNonBlank(metadata.get("clerk_user_id"), session.getClientReferenceId()),
                 session,
@@ -1844,7 +1855,10 @@ public class StripeBillingWebhookService {
             // A paid, non-terminal contract in conflict with our row is not proof of a replay.
             if (!isEndedSubscription(subscription) && invoice.getAmountPaid() != null && invoice.getAmountPaid() > 0) {
                 throw new ReviewRequiredException("Conflicting paid invoice: " + invoice.getId()
-                        + ", subscription=" + subscriptionId);
+                        + ", subscription=" + subscriptionId
+                        + ", current_subscription=" + (existing == null ? null : existing.getStripeSubscriptionId())
+                        + ", amount_minor=" + invoice.getAmountPaid() + ", currency=" + invoice.getCurrency()
+                        + ". Verify both receipts and renewal settings before refund review.");
             }
             log.info("Ignore stale paid invoice sync: invoice={}, subscription={}, user={}",
                     invoice.getId(), subscriptionId, clerkUserId);
@@ -1858,6 +1872,13 @@ public class StripeBillingWebhookService {
                     subscriptionId,
                     clerkUserId);
             return;
+        }
+        // A paid initial invoice may precede the transition from incomplete to active.
+        // The inbox retains the payment event. Retry it without charging or granting early.
+        if ("incomplete".equals(subscription.getStatus())
+                && "subscription_create".equals(invoice.getBillingReason())
+                && invoice.getAmountPaid() != null && invoice.getAmountPaid() > 0) {
+            throw new IllegalStateException("Paid invoice awaiting subscription activation: " + invoice.getId());
         }
         if (!BillingEntitlementPolicy.allowsPlanRefresh(subscription.getStatus())) {
             log.info(
@@ -1878,8 +1899,24 @@ public class StripeBillingWebhookService {
                         .eq(RechargeOrderEntity::getStripeInvoiceId, invoice.getId())
                         .last("LIMIT 1"));
         if (protectedInvoiceOrder(existingInvoiceOrder)) return;
-        verifyInvoiceIntent(existingInvoiceOrder, invoice);
+        if (existingInvoiceOrder == null || !"completed".equals(existingInvoiceOrder.getStatus())
+                || !hasText(existingInvoiceOrder.getStripePaymentIntentId())) {
+            resolveInvoicePaymentReference(invoice, rawInvoice, subscriptionId);
+        }
+        verifyInvoiceBinding(existingInvoiceOrder, invoice, clerkUserId, subscriptionId);
+        verifyInitialBackfill(existingInvoiceOrder,invoice,subscription);
         Long invoiceStart = resolveInvoicePeriodStart(invoice);
+        Long currentStart = resolveSubscriptionPeriodStart(subscription);
+        if (existingInvoiceOrder != null && "completed".equals(existingInvoiceOrder.getStatus())
+                && (invoiceStart != null && currentStart != null && invoiceStart < currentStart
+                    || "subscription_create".equals(invoice.getBillingReason())
+                        && (hasText(subscription.getLatestInvoice()) && !invoice.getId().equals(subscription.getLatestInvoice())
+                            || !Objects.equals(existingInvoiceOrder.getPlanCode(), plan.getPlanCode())))) {
+            // The paid receipt is already accounted for. Its late sibling event can provide
+            // a missing payment reference but cannot move a renewed or converted contract back.
+            backfillInvoiceIntent(existingInvoiceOrder, invoice);
+            return;
+        }
         Long periodStartEpoch = resolvePeriodEpoch(invoiceStart, subscription.getCurrentPeriodStart());
         // Replays arrive after syncSubscription clears the pending plan. Keep the original grant mode.
         boolean downgrade = existingInvoiceOrder == null && canDowngrade(existing, subscription, invoice)
@@ -1888,44 +1925,12 @@ public class StripeBillingWebhookService {
                 ? isOrderType(existingInvoiceOrder, "subscription_renewal")
                 : downgrade || (isSubscriptionUpdateBillingReason(invoice)
                     && isScheduledMonthlyToAnnual(existing, plan, subscriptionId, periodStartEpoch));
-        RechargeOrderEntity pendingUpgrade = scheduledRenewal || repurchase ? null : rechargeOrderMapper.selectOne(
-                new LambdaQueryWrapper<RechargeOrderEntity>()
-                        .eq(RechargeOrderEntity::getClerkUserId, clerkUserId)
-                        .eq(RechargeOrderEntity::getOrderType, "subscription_upgrade")
-                        .eq(RechargeOrderEntity::getPlanCode, plan.getPlanCode())
-                        .eq(RechargeOrderEntity::getStatus, "pending")
-                        .orderByDesc(RechargeOrderEntity::getCreatedAt)
-                        .last("LIMIT 1"));
-        RechargeOrderEntity pendingInitial = scheduledRenewal ? null : rechargeOrderMapper.selectOne(
-                new LambdaQueryWrapper<RechargeOrderEntity>()
-                        .eq(RechargeOrderEntity::getClerkUserId, clerkUserId)
-                        .in(RechargeOrderEntity::getOrderType,
-                                List.of("subscription_initial", IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL))
-                        .eq(RechargeOrderEntity::getPlanCode, plan.getPlanCode())
-                        .eq(RechargeOrderEntity::getStatus, "pending")
-                        .orderByDesc(RechargeOrderEntity::getCreatedAt)
-                        .last("LIMIT 1"));
-        RechargeOrderEntity selectedUpgradeOrder = selectSubscriptionInvoiceOrder(
-                isOrderType(existingInvoiceOrder, "subscription_upgrade") ? existingInvoiceOrder : null,
-                pendingUpgrade,
-                subscriptionId);
-        RechargeOrderEntity selectedInitialOrder = selectSubscriptionInvoiceOrder(
-                isOrderType(existingInvoiceOrder,
-                        "subscription_initial",
-                        "subscription_renewal",
-                        IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL)
-                        ? existingInvoiceOrder
-                        : null,
-                pendingInitial,
-                subscriptionId);
-        if (repurchase && (existingInvoiceOrder != null || selectedInitialOrder == null
-                || !hasText(selectedInitialOrder.getStripeSessionId())
-                || hasText(selectedInitialOrder.getStripeInvoiceId())
-                || !hasText(invoice.getCurrency())
-                || !invoice.getCurrency().equalsIgnoreCase(selectedInitialOrder.getCurrency()))) {
-            throw new ReviewRequiredException("Cannot verify new Checkout for invoice: " + invoice.getId());
-        }
-        boolean upgrade = !scheduledRenewal && (isSubscriptionUpgradeInvoice(invoice, firstNonNull(selectedUpgradeOrder, existingInvoiceOrder))
+        RechargeOrderEntity selectedUpgradeOrder = isOrderType(existingInvoiceOrder, "subscription_upgrade")
+                ? existingInvoiceOrder : null;
+        RechargeOrderEntity selectedInitialOrder = isOrderType(existingInvoiceOrder,
+                "subscription_initial", "subscription_renewal", IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL)
+                ? existingInvoiceOrder : null;
+        boolean upgrade = !scheduledRenewal && (isSubscriptionUpgradeInvoice(invoice, existingInvoiceOrder)
                 || isPendingPlanActivationUpgrade(
                 existing,
                 plan.getPlanCode(),
@@ -1983,6 +1988,18 @@ public class StripeBillingWebhookService {
             return;
         }
 
+        if ("subscription_create".equals(invoice.getBillingReason())) {
+            selectedInitialOrder = initialCheckoutOrder(invoice, subscription, clerkUserId,
+                    plan.getPlanCode(), existingInvoiceOrder, repurchase);
+        }
+        if (repurchase && (existingInvoiceOrder != null || selectedInitialOrder == null
+                || !hasText(selectedInitialOrder.getStripeSessionId())
+                || hasText(selectedInitialOrder.getStripeInvoiceId())
+                || !hasText(invoice.getCurrency())
+                || !invoice.getCurrency().equalsIgnoreCase(selectedInitialOrder.getCurrency()))) {
+            throw new ReviewRequiredException("Cannot verify new Checkout for invoice: " + invoice.getId());
+        }
+
         // Old technical updates belong to Checkout even when the live tier has since dropped.
         if (downgrade) {
             requireScheduledDowngrade(existing, plan, subscription, invoice, rawInvoice);
@@ -1990,6 +2007,7 @@ public class StripeBillingWebhookService {
         Long periodEndEpoch = resolvePeriodEpoch(resolveInvoicePeriodEnd(invoice), subscription.getCurrentPeriodEnd());
         Instant periodStart = instant(periodStartEpoch);
         Instant quotaPeriodEnd = "year".equals(plan.getBillingInterval())
+                && !IntroTrialPlans.isIntroTrialPlan(plan.getPlanCode(), plan.getOfferKind())
                 ? periodStart.atZone(ZoneOffset.UTC).plusMonths(1).toInstant()
                 : instant(periodEndEpoch);
         if (!shouldApplyQuotaGrantForInvoice(upgrade, matchingManualUpgradeOrder)) {
@@ -2055,9 +2073,8 @@ public class StripeBillingWebhookService {
         if (entity != null) {
             UserSubscriptionEntity locked =
                     userSubscriptionMapper.selectByUserForUpdate(entity.getClerkUserId());
-            if (locked != null) {
-                entity = locked;
-            }
+            if (locked == null || !subscriptionId.equals(locked.getStripeSubscriptionId())) return;
+            entity = locked;
             if (isStaleSubscriptionEvent(entity, eventCreatedAt, stripeEventId)) {
                 log.info("Ignore stale invoice failure event: event={}, invoice={}, subscription={}",
                         stripeEventId, invoice.getId(), subscriptionId);
@@ -2118,24 +2135,16 @@ public class StripeBillingWebhookService {
                 new LambdaQueryWrapper<RechargeOrderEntity>()
                         .eq(RechargeOrderEntity::getStripeInvoiceId, invoice.getId())
                         .last("LIMIT 1"));
-        if (order == null && entity != null && !pendingDowngrade) {
-            order = rechargeOrderMapper.selectOne(
-                    new LambdaQueryWrapper<RechargeOrderEntity>()
-                            .eq(RechargeOrderEntity::getClerkUserId, entity.getClerkUserId())
-                            .in(RechargeOrderEntity::getOrderType,
-                                    "subscription_initial", "subscription_upgrade", "subscription_renewal")
-                            .in(RechargeOrderEntity::getStatus, "pending", "failed")
-                            .orderByDesc(RechargeOrderEntity::getCreatedAt)
-                            .last("LIMIT 1"));
-        }
+        // A decline or authentication request can precede Checkout completion. Keep
+        // the event, but never assign an invoice to a guessed pending order.
         if (protectedInvoiceOrder(order) || (order != null && "completed".equals(order.getStatus()))) return;
         if (order != null) {
-            verifyInvoiceIntent(order, invoice);
+            verifyInvoiceBinding(order, invoice, entity == null ? null : entity.getClerkUserId(), subscriptionId);
             rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
                     .eq(RechargeOrderEntity::getId, order.getId())
                     .notIn(RechargeOrderEntity::getStatus, "refunded", "partially_refunded", "review_required", "completed")
-                    .set(RechargeOrderEntity::getStripeInvoiceId, invoice.getId())
-                    .set(RechargeOrderEntity::getStripeSubscriptionId, subscriptionId)
+                    .eq(RechargeOrderEntity::getStripeInvoiceId, invoice.getId())
+                    .eq(RechargeOrderEntity::getStripeSubscriptionId, subscriptionId)
                     .set(hasText(invoice.getPaymentIntent()), RechargeOrderEntity::getStripePaymentIntentId, invoice.getPaymentIntent())
                     .set(RechargeOrderEntity::getStatus,
                             "invoice.payment_action_required".equals(eventType) ? "pending" : "failed")
@@ -2144,7 +2153,8 @@ public class StripeBillingWebhookService {
         }
         captureInvoicePaymentFailed(entity, order, invoice, eventType);
         notifyInvoicePaymentFailed(stripeEventId, eventType, entity, order, invoice);
-        if ("invoice.payment_failed".equals(eventType) && entity != null && !pendingDowngrade) {
+        if ("invoice.payment_failed".equals(eventType) && entity != null && !pendingDowngrade
+                && isSubscriptionUpgradeOrder(order)) {
             clearPendingUpgradeState(entity, order, eventType);
         }
     }
@@ -3124,6 +3134,7 @@ public class StripeBillingWebhookService {
                         .eq(RechargeOrderEntity::getStripeInvoiceId, invoice.getId())
                         .last("LIMIT 1"));
         if (existing != null) {
+            verifyInvoiceBinding(existing, invoice, clerkUserId, subscriptionId);
             completeSubscriptionOrder(existing, invoice, subscriptionId);
             return;
         }
@@ -3147,14 +3158,157 @@ public class StripeBillingWebhookService {
         order.setUpdatedAt(now);
         try {
             rechargeOrderMapper.insert(order);
-        } catch (DuplicateKeyException ignored) {
-            log.info("Invoice order already exists: {}", invoice.getId());
+        } catch (DuplicateKeyException conflict) {
+            throw new IllegalStateException("Recheck concurrent invoice order: " + invoice.getId(), conflict);
         }
     }
 
     private boolean protectedInvoiceOrder(RechargeOrderEntity order) {
         return order != null && Set.of("refunded", "partially_refunded", "review_required")
                 .contains(Objects.toString(order.getStatus(), ""));
+    }
+
+    // Clover no longer carries the legacy top-level payment_intent in invoice events.
+    // Read the exact invoice using the SDK's pinned version, without replacing the event's
+    // original lines, price or period with a newer snapshot.
+    private void resolveInvoicePaymentReference(Invoice invoice, JsonObject raw, String subscriptionId) {
+        if (hasText(invoice.getPaymentIntent()) || invoice.getAmountPaid() == null || invoice.getAmountPaid() <= 0
+                || !hasText(readString(raw, "parent", "subscription_details", "subscription"))) return;
+        Invoice paid;
+        try {
+            paid = retrieveStripeInvoice(invoice.getId());
+        } catch (StripeException error) {
+            throw new IllegalStateException("Cannot read payment for invoice: " + invoice.getId(), error);
+        }
+        if (paid == null || !hasText(invoice.getId()) || !invoice.getId().equals(paid.getId())
+                || !subscriptionId.equals(resolveInvoiceSubscriptionId(paid))
+                || !hasText(invoice.getCustomer()) || !invoice.getCustomer().equals(paid.getCustomer())
+                || !hasText(invoice.getCurrency()) || !invoice.getCurrency().equalsIgnoreCase(paid.getCurrency())
+                || !invoice.getAmountPaid().equals(paid.getAmountPaid()) || !"paid".equals(paid.getStatus())) {
+            throw new ReviewRequiredException("Cannot confirm invoice payment: " + invoice.getId());
+        }
+        if (hasText(paid.getPaymentIntent())) invoice.setPaymentIntent(paid.getPaymentIntent());
+    }
+
+    private void verifyInvoiceBinding(RechargeOrderEntity order, Invoice invoice, String user, String subscription) {
+        if (order == null) return;
+        if (!hasText(invoice.getId()) || !invoice.getId().equals(order.getStripeInvoiceId())
+                || !hasText(user) || !user.equals(order.getClerkUserId())
+                || !subscription.equals(order.getStripeSubscriptionId())
+                || !isOrderType(order, "subscription_initial", IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL,
+                        "subscription_renewal", "subscription_upgrade", "subscription")
+                || (hasText(order.getCurrency()) && hasText(invoice.getCurrency())
+                    && !order.getCurrency().equalsIgnoreCase(invoice.getCurrency()))) {
+            throw new ReviewRequiredException("Conflicting order for invoice: " + invoice.getId());
+        }
+        verifyInvoiceIntent(order, invoice);
+    }
+
+    // The session ID is known when we insert the order, even when the subscription ID
+    // is not. Resolve the Checkout from the paid subscription, never by user/recency.
+    Session initialSession(String subscriptionId) throws StripeException {
+        var result = Session.list(Map.of("subscription", subscriptionId, "limit", 2L));
+        if (result == null || result.getData() == null || result.getData().isEmpty()) {
+            throw new IllegalStateException("Initial Checkout not visible yet: " + subscriptionId);
+        }
+        if (Boolean.TRUE.equals(result.getHasMore()) || result.getData().size() != 1) {
+            throw new ReviewRequiredException("Ambiguous Checkout for subscription: " + subscriptionId);
+        }
+        return result.getData().get(0);
+    }
+
+    private RechargeOrderEntity initialCheckoutOrder(Invoice invoice, Subscription subscription,
+            String user, String plan, RechargeOrderEntity bound, boolean repurchase) {
+        String purchase = subscription.getMetadata() == null ? null : subscription.getMetadata().get("purchase_type");
+        String type = IntroTrialPlans.isIntroTrialPlanCode(plan)
+                ? IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL : "subscription_initial";
+        boolean checkout = "subscription".equals(purchase) || IntroTrialPlans.PURCHASE_TYPE_INTRO_TRIAL.equals(purchase);
+        if (bound != null && (!type.equals(bound.getOrderType()) || !plan.equals(bound.getPlanCode()))) {
+            throw new ReviewRequiredException("Initial invoice product mismatch: " + invoice.getId());
+        }
+        if (bound != null && "completed".equals(bound.getStatus())) return bound;
+        if (!checkout && !repurchase && bound == null) {
+            // Legacy subscriptions may have been created outside Checkout.
+            Long pending = rechargeOrderMapper.selectCount(new LambdaQueryWrapper<RechargeOrderEntity>()
+                    .eq(RechargeOrderEntity::getClerkUserId, user)
+                    .in(RechargeOrderEntity::getOrderType, "subscription_initial", IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL)
+                    .isNotNull(RechargeOrderEntity::getStripeSessionId)
+                    .isNull(RechargeOrderEntity::getStripeInvoiceId)
+                    .in(RechargeOrderEntity::getStatus, "pending", "pending_checkout", "checkout_created", "failed"));
+            if (pending == null || pending == 0) return null;
+        }
+        if (hasText(subscription.getLatestInvoice()) && !invoice.getId().equals(subscription.getLatestInvoice())) {
+            throw new ReviewRequiredException("Initial invoice is no longer current: " + invoice.getId());
+        }
+        Session session = verifiedInitialSession(invoice,subscription,user,plan,checkout ? purchase : null);
+        var order = rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getStripeSessionId, session.getId()).last("FOR UPDATE"));
+        if (order == null || !session.getId().equals(order.getStripeSessionId())
+                || !user.equals(order.getClerkUserId()) || !type.equals(order.getOrderType())
+                || !plan.equals(order.getPlanCode()) || !invoice.getCurrency().equalsIgnoreCase(order.getCurrency())
+                || (session.getAmountSubtotal() != null && (order.getPriceCents() == null
+                    || session.getAmountSubtotal().longValue() != order.getPriceCents().longValue()))
+                || (bound != null && !Objects.equals(bound.getId(), order.getId()))
+                || (hasText(order.getStripeInvoiceId()) && !invoice.getId().equals(order.getStripeInvoiceId()))
+                || (hasText(order.getStripeSubscriptionId()) && !subscription.getId().equals(order.getStripeSubscriptionId()))
+                || !List.of("pending", "pending_checkout", "checkout_created", "failed", "payment_failed")
+                        .contains(Objects.toString(order.getStatus(), ""))) {
+            throw new ReviewRequiredException("Conflicting initial order for invoice: " + invoice.getId());
+        }
+        verifyInvoiceIntent(order, invoice);
+        return order;
+    }
+
+    // A legacy completed row may still point at another Checkout for this user.
+    // Validate against the original purchase, since the live plan can have changed.
+    private void verifyInitialBackfill(RechargeOrderEntity order, Invoice invoice, Subscription subscription) {
+        if (order == null || !"completed".equals(order.getStatus())
+                || !"subscription_create".equals(invoice.getBillingReason())
+                || hasText(order.getStripePaymentIntentId()) || !hasText(invoice.getPaymentIntent())
+                || !hasText(order.getStripeSessionId())) return;
+        String plan = order.getPlanCode();
+        String type = IntroTrialPlans.isIntroTrialPlanCode(plan)
+                ? IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL : "subscription_initial";
+        if (!hasText(plan) || !type.equals(order.getOrderType())) {
+            throw new ReviewRequiredException("Invalid initial receipt: " + invoice.getId());
+        }
+        Session page = verifiedInitialSession(invoice,subscription,order.getClerkUserId(),plan,null);
+        if (!order.getStripeSessionId().equals(page.getId()) || !hasText(order.getCurrency())
+                || !invoice.getCurrency().equalsIgnoreCase(order.getCurrency())
+                || invoice.getAmountPaid() == null || order.getPriceCents() == null
+                || invoice.getAmountPaid().longValue() != order.getPriceCents().longValue()
+                || (page.getAmountTotal() != null && !page.getAmountTotal().equals(invoice.getAmountPaid()))) {
+            throw new ReviewRequiredException("Conflicting original Checkout for invoice: " + invoice.getId());
+        }
+    }
+
+    private Session verifiedInitialSession(Invoice invoice, Subscription subscription,
+            String user, String plan, String purchase) {
+        Session session;
+        try {
+            session = initialSession(subscription.getId());
+        } catch (StripeException error) {
+            throw new IllegalStateException("Cannot verify Checkout for invoice: " + invoice.getId(), error);
+        }
+        if (session == null || !hasText(session.getInvoice()) || !"complete".equals(session.getStatus())
+                || !("paid".equals(session.getPaymentStatus()) || ("no_payment_required".equals(session.getPaymentStatus())
+                    && Long.valueOf(0L).equals(invoice.getAmountPaid())))) {
+            throw new IllegalStateException("Paid invoice awaiting Checkout confirmation: " + invoice.getId());
+        }
+        var meta = session.getMetadata();
+        String expectedPurchase = IntroTrialPlans.isIntroTrialPlanCode(plan)
+                ? IntroTrialPlans.PURCHASE_TYPE_INTRO_TRIAL : "subscription";
+        if (!"subscription".equals(session.getMode()) || !hasText(session.getId())
+                || !subscription.getId().equals(session.getSubscription())
+                || !invoice.getId().equals(session.getInvoice())
+                || !hasText(subscription.getCustomer()) || !subscription.getCustomer().equals(session.getCustomer())
+                || meta == null || !user.equals(meta.get("clerk_user_id")) || !plan.equals(meta.get("plan_code"))
+                || !expectedPurchase.equals(meta.get("purchase_type")) || (purchase != null && !expectedPurchase.equals(purchase))
+                || !hasText(invoice.getCurrency()) || !invoice.getCurrency().equalsIgnoreCase(session.getCurrency())
+                || (hasText(session.getClientReferenceId()) && !user.equals(session.getClientReferenceId()))) {
+            throw new ReviewRequiredException("Conflicting Checkout for invoice: " + invoice.getId());
+        }
+        return session;
     }
 
     private void verifyInvoiceIntent(RechargeOrderEntity order, Invoice invoice) {
@@ -3187,18 +3341,18 @@ public class StripeBillingWebhookService {
         if (existingInvoiceOrder != null
                 && existingInvoiceOrder.getId() != null
                 && !existingInvoiceOrder.getId().equals(order.getId())) {
-            log.info("Invoice {} already linked to order {}, skip duplicate completion for order {}",
-                    invoice.getId(), existingInvoiceOrder.getOrderNo(), order.getOrderNo());
-            return;
+            throw new ReviewRequiredException("Invoice already linked to a different order: " + invoice.getId());
         }
         if ("completed".equals(order.getStatus()) && invoice.getId().equals(order.getStripeInvoiceId())) {
             backfillInvoiceIntent(order, invoice);
             return;
         }
         LocalDateTime now = LocalDateTime.now();
-        rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
+        int changed = rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
                 .eq(RechargeOrderEntity::getId, order.getId())
-                .notIn(RechargeOrderEntity::getStatus, "refunded", "partially_refunded", "review_required")
+                .eq(RechargeOrderEntity::getStatus, order.getStatus())
+                .and(q -> q.isNull(RechargeOrderEntity::getStripeInvoiceId)
+                        .or().eq(RechargeOrderEntity::getStripeInvoiceId, invoice.getId()))
                 .set(RechargeOrderEntity::getStripeInvoiceId, invoice.getId())
                 .set(RechargeOrderEntity::getStripeSubscriptionId, subscriptionId)
                 .set(invoice.getCurrency() != null, RechargeOrderEntity::getCurrency, invoice.getCurrency())
@@ -3209,6 +3363,9 @@ public class StripeBillingWebhookService {
                 .set(RechargeOrderEntity::getFailureReason, null)
                 .set(RechargeOrderEntity::getPaidAt, now)
                 .set(RechargeOrderEntity::getUpdatedAt, now));
+        if (changed != 1) {
+            throw new IllegalStateException("Invoice order changed before completion: " + invoice.getId());
+        }
         if (invoice.getCurrency() != null) order.setCurrency(invoice.getCurrency());
         if (invoice.getAmountPaid() != null) order.setPriceCents(Math.toIntExact(invoice.getAmountPaid()));
     }
@@ -3238,27 +3395,6 @@ public class StripeBillingWebhookService {
                 .contains(matchingManualUpgradeOrder.getStatus());
     }
 
-    static RechargeOrderEntity selectSubscriptionInvoiceOrder(
-            RechargeOrderEntity existingInvoiceOrder,
-            RechargeOrderEntity pendingOrder,
-            String subscriptionId) {
-        if (existingInvoiceOrder != null) {
-            return existingInvoiceOrder;
-        }
-        if (pendingOrder == null) {
-            return null;
-        }
-        if (subscriptionId == null || subscriptionId.isBlank()) {
-            return pendingOrder;
-        }
-        if (pendingOrder.getStripeSubscriptionId() == null
-                || pendingOrder.getStripeSubscriptionId().isBlank()
-                || subscriptionId.equals(pendingOrder.getStripeSubscriptionId())) {
-            return pendingOrder;
-        }
-        return null;
-    }
-
     static boolean shouldIgnorePaidInvoiceSync(
             UserSubscriptionEntity existing,
             String subscriptionId,
@@ -3279,10 +3415,6 @@ public class StripeBillingWebhookService {
             return false;
         }
         return eventCreatedEpoch < existing.getLastSyncedAt().toEpochSecond(ZoneOffset.UTC);
-    }
-
-    private static RechargeOrderEntity firstNonNull(RechargeOrderEntity primary, RechargeOrderEntity fallback) {
-        return primary != null ? primary : fallback;
     }
 
     private static boolean isOrderType(RechargeOrderEntity order, String... expectedTypes) {

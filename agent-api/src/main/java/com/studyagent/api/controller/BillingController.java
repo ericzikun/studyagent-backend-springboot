@@ -178,6 +178,7 @@ public class BillingController {
             case "STRIPE_CUSTOMER_NOT_FOUND" -> Result.error(ApiCode.BILLING_CUSTOMER_NOT_FOUND);
             case "BILLING_RECORD_NOT_FOUND" -> Result.error(ApiCode.BILLING_RECORD_NOT_FOUND);
             case "BILLING_INVOICE_NOT_AVAILABLE" -> Result.error(ApiCode.BILLING_INVOICE_NOT_AVAILABLE);
+            case "SUBSCRIPTION_CHANGE_PENDING" -> Result.error(ApiCode.SUBSCRIPTION_CHANGE_PENDING);
             case "PAYMENT_PROCESSING", "RECOVERY_STALE", "RECOVERY_ACTION_PENDING" -> Result.error(ApiCode.PAYMENT_PROCESSING);
             case "INVALID_PORTAL_PURPOSE" -> Result.error(ApiCode.PARAM_ERROR, e.getMessage());
             case "INVALID_BILLING_RECORD_CURSOR" -> Result.error(ApiCode.PARAM_ERROR, e.getMessage());

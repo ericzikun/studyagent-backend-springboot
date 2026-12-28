@@ -299,6 +299,22 @@ class NoteVerlaCommandDispatcherTest {
     }
 
     @Test
+    void bothInfographicEntrancesRecheckTheLockedRowBeforeReserving() {
+        var stale = fileConversation();
+        stale.setNoteMd("note");
+        stale.setInfographicStatus("FAILED");
+        var current = fileConversation();
+        current.setNoteMd("note");
+        current.setInfographicStatus("GENERATING");
+        when(noteRepository.getOwnedConversation("user_1", NOTE_CONVERSATION_ID))
+                .thenReturn(java.util.Optional.of(current));
+
+        assertThrows(BusinessException.class, () -> dispatcher.dispatchInfographicRetry(stale, "one"));
+        assertThrows(BusinessException.class, () -> dispatcher.dispatchExtraGeneration(stale, "infographic", "two"));
+        verifyNoInteractions(turnRepository, sessionRepository, verlaQuotaService, mqOutboxService);
+    }
+
+    @Test
     void dispatch_extra_generation_only_targets_requested_feature() {
         when(conversationRepository.findById(VERLA_CONVERSATION_ID)).thenReturn(verlaConversation());
         when(conversationService.resolveOutputLanguage(any())).thenReturn("chinese");

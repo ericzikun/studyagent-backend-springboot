@@ -22,15 +22,15 @@ public class DemoNoteConversationEntity {
     private String title;
     @TableField("source_type")
     private String sourceType;
-    @TableField("attachment_object_id")
+    @TableField(value = "attachment_object_id", updateStrategy = FieldStrategy.ALWAYS)
     private String attachmentObjectId;
     /** 上传附件的原始文件名（title 会被 AI 起的会话名覆盖，所以另存一份）。 */
-    @TableField("attachment_filename")
+    @TableField(value = "attachment_filename", updateStrategy = FieldStrategy.ALWAYS)
     private String attachmentFilename;
     /** YouTube 视频链接（单独视频或课件 + YouTube 双来源时有值）；替换资料时需支持置 NULL。 */
     @TableField(value = "youtube_url", updateStrategy = FieldStrategy.ALWAYS)
     private String youtubeUrl;
-    @TableField("input_text")
+    @TableField(value = "input_text", updateStrategy = FieldStrategy.ALWAYS)
     private String inputText;
     @TableField("course_name")
     private String courseName;
@@ -42,7 +42,7 @@ public class DemoNoteConversationEntity {
     /** 表单：笔记输出语言码。 */
     @TableField("output_language")
     private String outputLanguage;
-    @TableField("note_md")
+    @TableField(value = "note_md", updateStrategy = FieldStrategy.ALWAYS)
     private String noteMd;
     @TableField("note_version")
     private Long noteVersion;

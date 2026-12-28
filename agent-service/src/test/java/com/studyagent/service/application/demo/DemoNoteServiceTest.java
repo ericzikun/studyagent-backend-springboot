@@ -58,6 +58,34 @@ class DemoNoteServiceTest {
     }
 
     @Test
+    void undeliveredInfographicOnlyFailsPendingImage() {
+        NoteConversation c = draft();
+        c.setStatus("completed");
+        c.setNoteMd("original");
+        c.setInfographicStatus("GENERATING");
+        when(repo.findByVerlaConversationId(VERLA_CONVERSATION_ID)).thenReturn(Optional.of(c));
+
+        service.markUndeliveredInfographic(VERLA_CONVERSATION_ID);
+        assertEquals("FAILED", c.getInfographicStatus());
+        assertEquals("completed", c.getStatus());
+        assertEquals("original", c.getNoteMd());
+        verify(repo).saveConversation(c, DemoNoteRepository.Change.INFOGRAPHIC_STATUS);
+    }
+
+    @Test
+    void undeliveredInfographicPreservesDeliveredImage() {
+        NoteConversation c = draft();
+        c.setInfographicStatus("READY");
+        c.setInfographicUrl("image-url");
+        when(repo.findByVerlaConversationId(VERLA_CONVERSATION_ID)).thenReturn(Optional.of(c));
+
+        service.markUndeliveredInfographic(VERLA_CONVERSATION_ID);
+        verify(repo, never()).saveConversation(any(), any());
+        assertEquals("READY", c.getInfographicStatus());
+        assertEquals("image-url", c.getInfographicUrl());
+    }
+
+    @Test
     void draft_creates_mainline_conversation_when_user_has_none() {
         when(repo.findLatestDraft("user_1")).thenReturn(Optional.empty());
         when(verlaConversationService.create(eq("user_1"), anyString(), anyString(), eq("NOTE_MAKER")))
@@ -860,6 +888,26 @@ class DemoNoteServiceTest {
         assertEquals(2, parsed.get("correctCount"));
         Map<?, ?> results = (Map<?, ?>) parsed.get("results");
         assertEquals(true, ((Map<?, ?>) results.get("q3")).get("pending"));
+    }
+
+    @Test
+    void sameAttemptIsReusedUntilExplicitRedo() {
+        NoteConversation conv = draft();
+        conv.setQuizJson("{\"questions\":[{\"id\":\"q\",\"type\":\"short_answer\",\"question\":\"Q\"}]}");
+        when(repo.getOwnedConversation("user_1", NOTE_CONVERSATION_ID)).thenReturn(Optional.of(conv));
+        var first = service.submitQuizAttempt("user_1", NOTE_CONVERSATION_ID, Map.of("q", "first"), 10);
+        String saved = conv.getQuizAttemptJson();
+        var replay = service.submitQuizAttempt("user_1", NOTE_CONVERSATION_ID, Map.of("q", "second"), 20);
+        assertTrue(first.needsAiGrading());
+        assertFalse(replay.needsAiGrading());
+        assertEquals(first.attemptId(), replay.attemptId());
+        assertEquals(saved, conv.getQuizAttemptJson());
+        verify(repo).saveConversation(eq(conv), any());
+
+        service.clearQuizAttempt("user_1", NOTE_CONVERSATION_ID);
+        var next = service.submitQuizAttempt("user_1", NOTE_CONVERSATION_ID, Map.of("q", "second"), 20);
+        assertTrue(next.needsAiGrading());
+        assertFalse(first.attemptId().equals(next.attemptId()));
     }
 
     @Test

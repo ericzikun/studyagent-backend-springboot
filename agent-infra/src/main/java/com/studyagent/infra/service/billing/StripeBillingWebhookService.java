@@ -238,10 +238,15 @@ public class StripeBillingWebhookService {
 
     public boolean process(Event event) {
         receive(event);
-        if (!claim(event.getId())) {
-            return false;
-        }
+        var row = webhookEventMapper.selectById(event.getId());
+        return row != null && processInbox(row, event);
+    }
+
+    private boolean processInbox(StripeWebhookEventEntity row, Event delivery) {
+        if (!claim(row)) return false;
+        int attempt = row.getAttemptCount() + 1;
         try {
+            Event event = validatedDelivery(row, delivery);
             if (paymentRecoveryService == null || !paymentRecoveryService.tryProcessEvent(event)) {
                 TransactionTemplate transaction = new TransactionTemplate(transactionManager);
                 if (PAID_INVOICE_EVENTS.contains(event.getType()) || "invoice.payment_failed".equals(event.getType())
@@ -253,15 +258,47 @@ public class StripeBillingWebhookService {
                 }
                 transaction.executeWithoutResult(status -> handle(event));
             }
-            markSucceeded(event.getId());
-            return true;
+            return markSucceeded(row, attempt);
         } catch (ReviewRequiredException e) {
-            markReviewRequired(event.getId(), e.getMessage());
+            markReviewRequired(row, attempt, e.getMessage());
             return false;
         } catch (RuntimeException e) {
-            markFailed(event.getId(), e);
+            markFailed(row, attempt, e);
             throw e;
         }
+    }
+
+    private Event validatedDelivery(StripeWebhookEventEntity row, Event delivery) {
+        Event event = delivery == null ? storedEvent(row) : delivery;
+        String objectId = verifiedObjectId(row, event);
+        // Older inbox rows often lack the index. Compare a redelivery with the retained
+        // object before dispatch, without rewriting the original payload or history.
+        String expected = row.getObjectId();
+        if (delivery != null && !hasText(expected) && row.getPayloadJson() != null) {
+            expected = verifiedObjectId(row, storedEvent(row));
+        }
+        if (hasText(expected) && !expected.equals(objectId)) {
+            throw new ReviewRequiredException("Stripe object changed for the same event");
+        }
+        return event;
+    }
+
+    private Event storedEvent(StripeWebhookEventEntity row) {
+        try {
+            return com.stripe.net.ApiResource.GSON.fromJson(row.getPayloadJson(), Event.class);
+        } catch (RuntimeException malformed) {
+            throw new ReviewRequiredException("Invalid stored Stripe event payload");
+        }
+    }
+
+    private String verifiedObjectId(StripeWebhookEventEntity row, Event event) {
+        if (event == null || !Objects.equals(row.getEventId(), event.getId())
+                || !Objects.equals(row.getEventType(), event.getType())) {
+            throw new ReviewRequiredException("Stripe event does not match its inbox record");
+        }
+        String id = resolveObjectId(event);
+        if (id == null) throw new ReviewRequiredException("Missing or conflicting Stripe event object");
+        return id;
     }
 
     private void handle(Event event) {
@@ -307,6 +344,14 @@ public class StripeBillingWebhookService {
                             event.getType(),
                             resolveInvoiceSubscriptionId(event),
                             event.getCreated());
+            case "refund.created", "refund.updated", "refund.failed", "charge.refund.updated" -> {
+                // Recovery already handled its own receipts. A failed transfer outside
+                // that flow needs review, never a second refund or automatic re-grant.
+                String status = readString(invoiceEventData(event), "status");
+                if ("refund.failed".equals(event.getType()) || "failed".equals(status) || "canceled".equals(status)) {
+                    throw new ReviewRequiredException("Verify unsuccessful refund: " + resolveObjectId(event));
+                }
+            }
             case "charge.refunded" -> handleChargeRefunded(
                     event.getId(),
                     resolveRequired(event, Charge.class));
@@ -4342,13 +4387,8 @@ public class StripeBillingWebhookService {
         }
     }
 
-    private boolean claim(String eventId) {
-        StripeWebhookEventEntity current = webhookEventMapper.selectById(eventId);
-        if (current == null
-                || "succeeded".equals(current.getStatus())
-                || "ignored".equals(current.getStatus())
-                || "review_required".equals(current.getStatus())
-                || "dead_letter".equals(current.getStatus())) {
+    private boolean claim(StripeWebhookEventEntity current) {
+        if (!Set.of("received", "failed", "processing").contains(current.getStatus())) {
             return false;
         }
         LocalDateTime now = LocalDateTime.now();
@@ -4359,7 +4399,8 @@ public class StripeBillingWebhookService {
             return false;
         }
         int updated = webhookEventMapper.update(null, new LambdaUpdateWrapper<StripeWebhookEventEntity>()
-                .eq(StripeWebhookEventEntity::getEventId, eventId)
+                .eq(StripeWebhookEventEntity::getEventId, current.getEventId())
+                .eq(StripeWebhookEventEntity::getAttemptCount, current.getAttemptCount())
                 .eq(StripeWebhookEventEntity::getStatus, current.getStatus())
                 .eq("processing".equals(current.getStatus()),
                         StripeWebhookEventEntity::getProcessingStartedAt,
@@ -4371,56 +4412,53 @@ public class StripeBillingWebhookService {
         return updated == 1;
     }
 
-    private void markSucceeded(String eventId) {
-        webhookEventMapper.update(null, new LambdaUpdateWrapper<StripeWebhookEventEntity>()
-                .eq(StripeWebhookEventEntity::getEventId, eventId)
+    // A timeout can transfer ownership while the previous worker is waiting on Stripe.
+    private LambdaUpdateWrapper<StripeWebhookEventEntity> ownedAttempt(StripeWebhookEventEntity row, int attempt) {
+        return new LambdaUpdateWrapper<StripeWebhookEventEntity>()
+                .eq(StripeWebhookEventEntity::getEventId, row.getEventId())
+                .eq(StripeWebhookEventEntity::getStatus, "processing")
+                .eq(StripeWebhookEventEntity::getAttemptCount, attempt);
+    }
+
+    private boolean markSucceeded(StripeWebhookEventEntity row, int attempt) {
+        return webhookEventMapper.update(null, ownedAttempt(row, attempt)
                 .set(StripeWebhookEventEntity::getStatus, "succeeded")
                 .set(StripeWebhookEventEntity::getProcessedAt, LocalDateTime.now())
                 .set(StripeWebhookEventEntity::getNextRetryAt, null)
-                .set(StripeWebhookEventEntity::getLastError, null));
+                .set(StripeWebhookEventEntity::getLastError, null)) == 1;
     }
 
-    private void markFailed(String eventId, RuntimeException error) {
+    private void markFailed(StripeWebhookEventEntity current, int attemptCount, RuntimeException error) {
         String message = error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage();
         if (message.length() > 2000) {
             message = message.substring(0, 2000);
         }
-        StripeWebhookEventEntity current = webhookEventMapper.selectById(eventId);
-        int attemptCount = current == null || current.getAttemptCount() == null
-                ? 1
-                : Math.max(1, current.getAttemptCount());
         boolean deadLetter = attemptCount >= Math.max(1, webhookRetryMaxAttempts);
         LocalDateTime now = LocalDateTime.now();
-        webhookEventMapper.update(null, new LambdaUpdateWrapper<StripeWebhookEventEntity>()
-                .eq(StripeWebhookEventEntity::getEventId, eventId)
+        int updated = webhookEventMapper.update(null, ownedAttempt(current, attemptCount)
                 .set(StripeWebhookEventEntity::getStatus, deadLetter ? "dead_letter" : "failed")
                 .set(StripeWebhookEventEntity::getLastError, message)
                 .set(StripeWebhookEventEntity::getNextRetryAt,
                         deadLetter ? null : calculateNextRetryAt(now, attemptCount))
                 .set(StripeWebhookEventEntity::getDeadLetteredAt, deadLetter ? now : null)
                 .set(StripeWebhookEventEntity::getProcessedAt, now));
-        if (deadLetter) {
+        if (deadLetter && updated == 1) {
             notifyBillingReviewRequired(current, "dead_letter", message, attemptCount);
         }
     }
 
-    private void markReviewRequired(String eventId, String reason) {
+    private void markReviewRequired(StripeWebhookEventEntity current, int attemptCount, String reason) {
         String message = reason == null ? "Manual billing review required" : reason;
         if (message.length() > 2000) {
             message = message.substring(0, 2000);
         }
-        StripeWebhookEventEntity current = webhookEventMapper.selectById(eventId);
-        webhookEventMapper.update(null, new LambdaUpdateWrapper<StripeWebhookEventEntity>()
-                .eq(StripeWebhookEventEntity::getEventId, eventId)
+        int updated = webhookEventMapper.update(null, ownedAttempt(current, attemptCount)
                 .set(StripeWebhookEventEntity::getStatus, "review_required")
                 .set(StripeWebhookEventEntity::getLastError, message)
                 .set(StripeWebhookEventEntity::getNextRetryAt, null)
                 .set(StripeWebhookEventEntity::getDeadLetteredAt, null)
                 .set(StripeWebhookEventEntity::getProcessedAt, LocalDateTime.now()));
-        int attemptCount = current == null || current.getAttemptCount() == null
-                ? 0
-                : current.getAttemptCount();
-        notifyBillingReviewRequired(current, "review_required", message, attemptCount);
+        if (updated == 1) notifyBillingReviewRequired(current, "review_required", message, attemptCount);
     }
 
     private void notifyBillingReviewRequired(
@@ -4479,8 +4517,7 @@ public class StripeBillingWebhookService {
         int succeeded = 0;
         for (StripeWebhookEventEntity due : dueEvents) {
             try {
-                Event event = com.stripe.net.ApiResource.GSON.fromJson(due.getPayloadJson(), Event.class);
-                if (process(event)) {
+                if (processInbox(due, null)) {
                     succeeded++;
                 }
             } catch (RuntimeException e) {
@@ -4509,27 +4546,30 @@ public class StripeBillingWebhookService {
         }
     }
 
+    private String expectedObjectType(String type) {
+        if (type.startsWith("checkout.session.")) return "checkout.session";
+        if (type.startsWith("customer.subscription.")) return "subscription";
+        if (type.startsWith("charge.dispute.")) return "dispute";
+        if (type.startsWith("refund.") || "charge.refund.updated".equals(type)) return "refund";
+        // Other billing events use the top-level prefix, e.g. invoice_payment.paid.
+        return type.substring(0, type.indexOf('.'));
+    }
+
     private String resolveObjectId(Event event) {
-        StripeObject object = event.getDataObjectDeserializer().getObject().orElse(null);
-        if (object instanceof Session session) {
-            return session.getId();
+        // The webhook API version can differ from the SDK's. Only index data.object.id,
+        // never the event ID, a related payment, or an expanded nested object.
+        try {
+            JsonObject object = invoiceEventData(event);
+            if (object == null || !object.has("id") || !object.get("id").isJsonPrimitive()
+                    || !object.getAsJsonPrimitive("id").isString()) return null;
+            JsonElement kind = object.get("object");
+            if (kind == null || !kind.isJsonPrimitive() || !kind.getAsJsonPrimitive().isString()
+                    || !expectedObjectType(event.getType()).equals(kind.getAsString())) return null;
+            String id = object.get("id").getAsString();
+            return hasText(id) && id.length() <= 255 && id.equals(id.strip()) ? id : null;
+        } catch (RuntimeException malformed) {
+            return null;
         }
-        if (object instanceof Subscription subscription) {
-            return subscription.getId();
-        }
-        if (object instanceof Invoice invoice) {
-            return invoice.getId();
-        }
-        if (object instanceof Charge charge) {
-            return charge.getId();
-        }
-        if (object instanceof Dispute dispute) {
-            return dispute.getId();
-        }
-        if (object instanceof CreditNote creditNote) {
-            return creditNote.getId();
-        }
-        return null;
     }
 
     private <T extends StripeObject> T resolveRequired(Event event, Class<T> type) {

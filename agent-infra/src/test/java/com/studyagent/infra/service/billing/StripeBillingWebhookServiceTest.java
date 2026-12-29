@@ -295,9 +295,8 @@ class StripeBillingWebhookServiceTest {
     void retryWorkerDoesNotCountEventThatWasNotClaimed() {
         Event event = event("invoice.paid", "invoice", null);
         StripeWebhookEventEntity due = webhookEvent(event, "failed");
-        StripeWebhookEventEntity alreadySucceeded = webhookEvent(event, "succeeded");
         when(webhookEventMapper.selectList(any())).thenReturn(List.of(due));
-        when(webhookEventMapper.selectById(event.getId())).thenReturn(alreadySucceeded);
+        when(webhookEventMapper.update(isNull(), any())).thenReturn(0);
 
         assertEquals(0, service().retryDueEvents(10));
     }
@@ -326,10 +325,9 @@ class StripeBillingWebhookServiceTest {
         Event event = event("invoice.paid", "invoice", null);
         StripeWebhookEventEntity stale = webhookEvent(event, "processing");
         stale.setProcessingStartedAt(LocalDateTime.now().minusMinutes(10));
-        when(webhookEventMapper.selectById(event.getId())).thenReturn(stale);
         when(webhookEventMapper.update(isNull(), any())).thenReturn(1);
 
-        assertTrue(invokeClaim(service(), event.getId()));
+        assertTrue(invokeClaim(service(), stale));
 
         ArgumentCaptor<LambdaUpdateWrapper<StripeWebhookEventEntity>> updateCaptor =
                 ArgumentCaptor.forClass(LambdaUpdateWrapper.class);
@@ -5213,7 +5211,8 @@ class StripeBillingWebhookServiceTest {
     }
     private void assertRecoveryRetryFailure(String error,int attempts,String state) {
         var event=com.stripe.net.ApiResource.GSON.fromJson("{\"id\":\"evt_recovery_read\",\"type\":\"customer.updated\",\"data\":{\"object\":{\"id\":\"cus_old\",\"object\":\"customer\"}}}",Event.class);
-        var received=webhookEvent(event,"received");var processing=webhookEvent(event,"processing");processing.setAttemptCount(attempts);
+        var received=webhookEvent(event,"received");received.setAttemptCount(attempts-1);
+        var processing=webhookEvent(event,"processing");processing.setAttemptCount(attempts);
         when(webhookEventMapper.selectById(event.getId())).thenReturn(null,received,processing);
         List<Object> values=new ArrayList<>();when(webhookEventMapper.update(isNull(),any())).thenAnswer(i->{LambdaUpdateWrapper<?> w=i.getArgument(1);values.addAll(w.getParamNameValuePairs().values());return 1;});
         org.mockito.Mockito.lenient().when(transactionManager.getTransaction(any())).thenReturn(transactionStatus);
@@ -5338,10 +5337,10 @@ class StripeBillingWebhookServiceTest {
         method.invoke(service, event);
     }
 
-    private boolean invokeClaim(StripeBillingWebhookService service, String eventId) throws Exception {
-        var method = StripeBillingWebhookService.class.getDeclaredMethod("claim", String.class);
+    private boolean invokeClaim(StripeBillingWebhookService service, StripeWebhookEventEntity row) throws Exception {
+        var method = StripeBillingWebhookService.class.getDeclaredMethod("claim", StripeWebhookEventEntity.class);
         method.setAccessible(true);
-        return (boolean) method.invoke(service, eventId);
+        return (boolean) method.invoke(service, row);
     }
 
     private void invokeHandleCheckoutExpired(StripeBillingWebhookService service, Session session) throws Exception {

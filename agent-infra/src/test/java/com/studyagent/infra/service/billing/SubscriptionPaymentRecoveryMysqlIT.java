@@ -1873,6 +1873,163 @@ class SubscriptionPaymentRecoveryMysqlIT {
         return true;
     }
 
+    private static com.stripe.model.Event inboxEvent(String type, String kind, String objectId) {
+        return com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"evt_admit","object":"event","api_version":"2025-12-15.clover","type":"%s",
+                 "data":{"object":{"object":"%s","id":"%s","customer":"cus_other","payment_intent":"pi_other"},
+                         "previous_attributes":{"id":"old"}}}
+                """.formatted(type, kind, objectId), com.stripe.model.Event.class);
+    }
+
+    private static SubscriptionPaymentRecoveryService stubRecovery(InboxFixture fixture) {
+        var recovery = org.mockito.Mockito.mock(SubscriptionPaymentRecoveryService.class);
+        ReflectionTestUtils.setField(fixture.inbox(), "paymentRecoveryService", recovery);
+        return recovery;
+    }
+
+    @ParameterizedTest
+    @CsvSource({"charge.refunded,charge,ch_test","charge.refund.updated,refund,re_test","refund.failed,refund,re_test",
+            "customer.updated,customer,cus_test","customer.subscription.deleted,subscription,sub_test",
+            "invoice_payment.paid,invoice_payment,inpay_test","subscription_schedule.canceled,subscription_schedule,sub_sched_test",
+            "invoice.paid,invoice,in_test","checkout.session.completed,checkout.session,cs_test",
+            "charge.dispute.created,dispute,dp_test","credit_note.created,credit_note,cn_test"})
+    void inboxIndexesOnlyTheCloverEventObject(String type, String kind, String id) throws Exception {
+        var fixture = incompleteScheduleInboxFixture();
+        var recovery = stubRecovery(fixture);
+        var event = inboxEvent(type, kind, id);
+        org.mockito.Mockito.when(recovery.tryProcessEvent(event)).thenReturn(true);
+        assertTrue(fixture.inbox().process(event));
+        assertFalse(fixture.inbox().process(event));
+        assertEquals(id, inboxRow().getObjectId());
+        assertEquals(1, inboxRow().getAttemptCount());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"success,review_required", "failed,succeeded", "review,succeeded", "failed,processing"})
+    void supersededInboxAttemptCannotOverwriteOrAlert(String outcome, String winner) throws Exception {
+        var fixture = incompleteScheduleInboxFixture();
+        var recovery = stubRecovery(fixture);
+        var event = "review".equals(outcome) ? inboxEvent("charge.dispute.created","dispute","dp_test")
+                : inboxEvent("charge.refunded","charge","ch_test");
+        var db = new JdbcTemplate(ds);
+        org.mockito.Mockito.when(recovery.tryProcessEvent(event)).thenAnswer(call -> {
+            // Simulate a timeout reclaim by a different worker while the original request is away.
+            assertEquals(1, db.update("UPDATE stripe_webhook_events SET status=?,attempt_count=8,last_error='winner' WHERE event_id='evt_admit' AND status='processing'",winner));
+            if ("failed".equals(outcome)) throw new IllegalStateException("late error");
+            return !"review".equals(outcome);
+        });
+
+        if ("failed".equals(outcome)) assertThrows(IllegalStateException.class, () -> fixture.inbox().process(event));
+        else assertFalse(fixture.inbox().process(event));
+        assertEquals(winner,inboxRow().getStatus());
+        assertEquals("winner",inboxRow().getLastError());
+        org.mockito.Mockito.verifyNoInteractions(fixture.robot());
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"json","null","id","type","object","missing"})
+    void invalidInboxRetryIsQuarantinedWithoutDispatch(String mismatch) throws Exception {
+        var fixture = incompleteScheduleInboxFixture();
+        var recovery = stubRecovery(fixture);
+        var event = inboxEvent("charge.refunded","charge","ch_test");
+        String json = com.stripe.net.ApiResource.GSON.toJson(event);
+        String payload = switch (mismatch) {
+            case "json" -> "{";
+            case "null" -> "null";
+            case "id" -> json.replace("evt_admit","evt_foreign");
+            case "type" -> json.replace("charge.refunded","refund.failed");
+            case "missing" -> "{}";
+            default -> json.replace("ch_test","ch_other");
+        };
+        var db = new JdbcTemplate(ds);
+        db.update("""
+                INSERT INTO stripe_webhook_events(event_id,event_type,object_id,status,attempt_count,payload_json,next_retry_at)
+                VALUES ('evt_admit','charge.refunded','ch_test','failed',1,?,DATE_SUB(NOW(),INTERVAL 1 DAY))
+                """,payload);
+        assertEquals(0,fixture.inbox().retryDueEvents(1));
+        assertEquals("review_required",inboxRow().getStatus());
+        assertEquals(2,inboxRow().getAttemptCount());
+        assertNull(inboxRow().getNextRetryAt());
+        assertEquals(1,scalar("SELECT COUNT(*) FROM stripe_webhook_events"));
+        assertEquals(0,fixture.inbox().retryDueEvents(1));
+        org.mockito.Mockito.verifyNoInteractions(recovery);
+        org.mockito.Mockito.verify(fixture.robot()).notifyBillingReviewRequired(org.mockito.ArgumentMatchers.any());
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"empty","long","foreign_kind","legacy_conflict","legacy_same","legacy_retry","legacy_foreign_kind"})
+    void deliveryAndRetryRequireTheSameNativeObject(String scenario) throws Exception {
+        var fixture = incompleteScheduleInboxFixture();
+        var recovery = stubRecovery(fixture);
+        org.mockito.Mockito.when(recovery.tryProcessEvent(org.mockito.ArgumentMatchers.any())).thenReturn(true);
+        var event = inboxEvent("charge.refunded","foreign_kind".equals(scenario) ? "refund" : "charge",
+                switch (scenario) { case "empty" -> ""; case "long" -> "x".repeat(256); default -> "ch_test"; });
+        if (scenario.startsWith("legacy_")) {
+            var saved = inboxEvent("charge.refunded","legacy_foreign_kind".equals(scenario) ? "refund" : "charge",
+                    "legacy_conflict".equals(scenario) ? "ch_other" : "ch_test");
+            new JdbcTemplate(ds).update("""
+                    INSERT INTO stripe_webhook_events(event_id,event_type,status,attempt_count,payload_json,next_retry_at)
+                    VALUES ('evt_admit','charge.refunded','failed',1,?,DATE_SUB(NOW(),INTERVAL 1 DAY))
+                    """,com.stripe.net.ApiResource.GSON.toJson(saved));
+        }
+        boolean expected = "legacy_same".equals(scenario) || "legacy_retry".equals(scenario);
+        boolean retry = "legacy_retry".equals(scenario) || "legacy_foreign_kind".equals(scenario);
+        assertEquals(expected, retry ? fixture.inbox().retryDueEvents(1) == 1 : fixture.inbox().process(event));
+        assertEquals(expected ? "succeeded" : "review_required",inboxRow().getStatus());
+        if (!expected) org.mockito.Mockito.verifyNoInteractions(recovery);
+        if (scenario.startsWith("legacy_")) assertNull(inboxRow().getObjectId());
+    }
+
+    @Test
+    void twoWorkersCannotClaimTheSameFailedAttemptEvenAfterAnotherFailure() throws Exception {
+        var fixture = incompleteScheduleInboxFixture();
+        var recovery = stubRecovery(fixture);
+        var event = inboxEvent("charge.refunded","charge","ch_test");
+        org.mockito.Mockito.when(recovery.tryProcessEvent(org.mockito.ArgumentMatchers.any()))
+                .thenThrow(new IllegalStateException("temporary read error"));
+        assertThrows(IllegalStateException.class, () -> fixture.inbox().process(event));
+        makeInboxDue();
+        var snapshot = inboxRow();
+        var start = new CyclicBarrier(2);
+        var workers = Executors.newFixedThreadPool(2);
+        Callable<Boolean> task = () -> {
+            start.await(5, TimeUnit.SECONDS);
+            try {
+                return ReflectionTestUtils.invokeMethod(fixture.inbox(),"processInbox",snapshot,null);
+            } catch (IllegalStateException expected) {
+                assertEquals("temporary read error",expected.getMessage());
+                return true;
+            }
+        };
+        try {
+            var a = workers.submit(task);
+            var b = workers.submit(task);
+            assertNotEquals(a.get(10,TimeUnit.SECONDS), b.get(10,TimeUnit.SECONDS));
+            assertEquals("failed",inboxRow().getStatus());
+            assertFalse((Boolean)ReflectionTestUtils.invokeMethod(fixture.inbox(),"processInbox",snapshot,null));
+            assertEquals(2,inboxRow().getAttemptCount());
+            org.mockito.Mockito.verify(recovery,org.mockito.Mockito.times(2)).tryProcessEvent(org.mockito.ArgumentMatchers.any());
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"refund.failed,failed","refund.updated,failed","refund.created,canceled","charge.refund.updated,failed"})
+    void unownedRefundFailureNeedsReviewWithoutReversingEntitlements(String type,String status) throws Exception {
+        var fixture = incompleteScheduleInboxFixture();
+        stubRecovery(fixture);
+        var event = inboxEvent(type,"refund","re_test");
+        var json = com.stripe.net.ApiResource.GSON.toJson(event)
+                .replace("\"id\":\"re_test\"","\"id\":\"re_test\",\"status\":\""+status+"\"");
+        assertFalse(fixture.inbox().process(com.stripe.net.ApiResource.GSON.fromJson(json,com.stripe.model.Event.class)));
+        assertEquals("review_required",inboxRow().getStatus());
+        assertEquals("re_test",inboxRow().getObjectId());
+        assertEquals(0,scalar("SELECT COUNT(*) FROM quota_ledger"));
+        assertEquals(0,scalar("SELECT COUNT(*) FROM recharge_orders"));
+        org.mockito.Mockito.verify(fixture.robot()).notifyBillingReviewRequired(org.mockito.ArgumentMatchers.any());
+    }
+
     private static void assertDualCashKeptNewMembership(String orderNo)throws Exception{
         try(var session=factory.openSession(true)){
             var user=session.getMapper(UserSubscriptionMapper.class).selectByUser("test_user");assertEquals("sub_replacement",user.getStripeSubscriptionId());assertEquals("pro_monthly",user.getPlanCode());assertEquals(NOW.plusDays(28),user.getCurrentPeriodStart());assertEquals(NOW.plusDays(28).plusMonths(1),user.getCurrentPeriodEnd());assertNull(user.getPaymentRecoveryId());

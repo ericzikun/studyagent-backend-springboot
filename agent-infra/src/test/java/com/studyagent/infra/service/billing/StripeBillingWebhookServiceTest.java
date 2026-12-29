@@ -2011,6 +2011,39 @@ class StripeBillingWebhookServiceTest {
     }
 
     @Test
+    void addonUsesVerifiedInvoiceRatherThanCheckoutStartOrDelivery() throws Exception {
+        var receipt = com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"in_original","payment_intent":"pi_paid","amount_paid":9900,"amount_remaining":0,"currency":"usd",
+                 "customer":"cus_1","paid":true,"status":"paid","status_transitions":{"paid_at":1700000293}}
+                """, Invoice.class);
+        var handler = org.mockito.Mockito.spy(service());
+        org.mockito.Mockito.doReturn(receipt).when(handler).retrieveStripeInvoice("in_original");
+        var page = new Session();
+        page.setId("cs_addon"); page.setMode("payment"); page.setStatus("complete"); page.setInvoice("in_original");
+        page.setPaymentStatus("paid"); page.setCreated(1700000000L); page.setCurrency("usd");
+        page.setAmountTotal(9900L); page.setCustomer("cus_1"); page.setPaymentIntent("pi_paid");
+        page.setMetadata(Map.of("clerk_user_id","user_1"));
+        var order = addonOrder("cs_addon");
+        assertEquals(Instant.ofEpochSecond(1700000293L),handler.resolveAddonPaidAt("user_1",page,order));
+        receipt.setPaymentIntent("pi_other");
+        var before = Instant.now().minusSeconds(1);
+        assertFalse(handler.resolveAddonPaidAt("user_1",page,order).isBefore(before));
+        org.mockito.Mockito.doThrow(new com.stripe.exception.ApiConnectionException("timeout"))
+                .when(handler).retrieveStripeInvoice("in_original");
+        assertFalse(handler.resolveAddonPaidAt("user_1",page,order).isBefore(before));
+    }
+
+    @Test
+    void missingAddonPaymentTimeStartsAtFirstFulfillmentInsteadOfPageCreation() {
+        var page = new Session();
+        page.setCreated(1600000000L);
+        var before = Instant.now().minusSeconds(1);
+        var time = service().resolveAddonPaidAt("user_1",page,addonOrder("cs_missing"));
+        assertFalse(time.isBefore(before));
+        assertFalse(time.isAfter(Instant.now()));
+    }
+
+    @Test
     void asyncAddonPaymentSuccessUsesNormalFulfillment() throws Exception {
         when(rechargeOrderMapper.selectOne(any())).thenReturn(addonOrder("cs_test_async_paid"));
         when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(activeSubscription());

@@ -273,6 +273,15 @@ public class StripeBillingWebhookService {
                         if (refund != null) applyVerifiedRefund(event.getId(), refund);
                         else handle(event, subscription -> checkProjection(subscription, null));
                     });
+                } catch (BillingDomainServiceImpl.StudyPaymentCheckRequired needed) {
+                    // The first transaction rolled back before granting or canceling anything.
+                    verifyNoRefund(needed.invoiceId, needed.payment);
+                    transaction.executeWithoutResult(status -> {
+                        var service = billingDomainServiceProvider.getIfAvailable();
+                        if (service == null || !service.syncStudyPassSubscription(
+                                needed.subscriptionId, needed.invoiceId, needed.payment))
+                            throw new ReviewRequiredException("Study Pass binding changed: " + needed.invoiceId);
+                    });
                 } catch (NeedInvoiceCheck needed) {
                     // No external mutation precedes this signal. Release the user lock
                     // for the Stripe read, then re-lock and compare the actual invoice.
@@ -282,7 +291,8 @@ public class StripeBillingWebhookService {
                 }
             }
             return markSucceeded(row, attempt);
-        } catch (ReviewRequiredException | SubscriptionPaymentRecoveryService.ReplacementReviewRequiredException e) {
+        } catch (ReviewRequiredException | SubscriptionPaymentRecoveryService.ReplacementReviewRequiredException
+                 | BillingDomainServiceImpl.StudyPaymentReviewRequired e) {
             markReviewRequired(row, attempt, e.getMessage());
             return false;
         } catch (RuntimeException e) {
@@ -564,12 +574,17 @@ public class StripeBillingWebhookService {
         long cumulativeRefund = Math.min(charge.getAmountRefunded(), charge.getAmount());
         boolean fullRefund = cumulativeRefund >= charge.getAmount();
         if ("study_pass".equals(order.getOrderType())) {
-            if (fullRefund) {
-                BillingDomainService service = billingDomainServiceProvider.getIfAvailable();
-                if (service == null) throw new IllegalStateException("Study Pass billing service unavailable");
-                service.revokeStudyPassPayment(charge.getPaymentIntent());
+            if (!fullRefund) {
+                if (!"review_required".equals(order.getStatus())) {
+                    markOrderReviewRequired(order, stripeEventId, "charge.refunded", charge.getId(),
+                            "study_pass_partial_refund:" + charge.getId());
+                }
+                return;
             }
-            updateOrderRefundState(order, fullRefund ? "refunded" : "partially_refunded", charge.getId());
+            BillingDomainService service = billingDomainServiceProvider.getIfAvailable();
+            if (service == null) throw new IllegalStateException("Study Pass billing service unavailable");
+            service.revokeStudyPassPayment(charge.getPaymentIntent());
+            updateOrderRefundState(order, "refunded", charge.getId());
             return;
         }
         if ("addon".equals(order.getOrderType())) {
@@ -581,6 +596,8 @@ public class StripeBillingWebhookService {
             updateOrderRefundState(order, fullRefund ? "refunded" : "partially_refunded", charge.getId());
             return;
         }
+        // A partial refund must not replace a different open review or re-notify on sibling events.
+        if (!fullRefund && "review_required".equals(order.getStatus())) return;
         if (fullRefund && cancelCurrentSubscriptionForRefund(order, charge)) {
             updateOrderRefundState(order, "refunded", "subscription_full_refund:" + charge.getId());
             return;
@@ -1152,7 +1169,7 @@ public class StripeBillingWebhookService {
                     snapshot,
                     session.getId(),
                     session.getPaymentIntent(),
-                    resolveAddonPaidAt(clerkUserId, session));
+                    resolveAddonPaidAt(clerkUserId, session, order));
             completeOrderBySession(session, addonCode, null);
             capturePaymentSucceeded(
                     clerkUserId,
@@ -1200,6 +1217,8 @@ public class StripeBillingWebhookService {
             // Recurring Pass invoices are handled separately from membership quota grants.
             // Historical one-time sessions keep their existing idempotent fulfillment.
             if (hasText(session.getSubscription())) {
+                if (!hasText(session.getInvoice()))
+                    throw new ReviewRequiredException("Study Pass payment missing invoice: " + session.getId());
                 if (!billingDomainService.syncStudyPassSubscription(session.getSubscription(), session.getInvoice())) {
                     throw new IllegalStateException("Study Pass Checkout subscription mismatch");
                 }
@@ -1288,8 +1307,18 @@ public class StripeBillingWebhookService {
         }
     }
 
-    Instant resolveAddonPaidAt(String clerkUserId, Session session) {
-        Instant fallbackPaidAt = Instant.ofEpochSecond(session.getCreated());
+    Instant resolveAddonPaidAt(String clerkUserId, Session session, RechargeOrderEntity order) {
+        Invoice original = session.getInvoiceObject();
+        if (original == null && hasText(session.getInvoice())) {
+            try {
+                original = retrieveStripeInvoice(session.getInvoice());
+            } catch (StripeException unavailable) {
+                // The actual payment was checked independently before the grant.
+                log.warn("No invoice time for add-on order {}", order.getId());
+            }
+        }
+        Long paid = CheckoutPaymentTime.verifiedSeconds(session.getId(), session, order, original);
+        Instant fallbackPaidAt = paid == null ? Instant.now() : Instant.ofEpochSecond(paid);
         if (clerkUserId == null || clerkUserId.isBlank()) {
             return fallbackPaidAt;
         }
@@ -1313,7 +1342,7 @@ public class StripeBillingWebhookService {
                 return fallbackPaidAt;
             }
             Instant simulatedPaidAt = Instant.ofEpochSecond(frozenTime);
-            return simulatedPaidAt.isAfter(fallbackPaidAt)
+            return paid == null || simulatedPaidAt.isAfter(fallbackPaidAt)
                     ? simulatedPaidAt
                     : fallbackPaidAt;
         } catch (StripeException e) {

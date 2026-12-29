@@ -163,6 +163,7 @@ public class StripeBillingWebhookService {
             "checkout.session.async_payment_failed"
     );
     private static final Set<String> PAYMENT_REVERSAL_EVENTS = Set.of(
+            "refund.created", "refund.updated", "refund.failed", "charge.refund.updated",
             "charge.refunded",
             "charge.dispute.created",
             "charge.dispute.funds_withdrawn",

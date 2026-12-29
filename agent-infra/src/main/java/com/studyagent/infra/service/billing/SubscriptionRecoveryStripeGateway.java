@@ -140,6 +140,18 @@ public class SubscriptionRecoveryStripeGateway {
         catch (StripeException e) { throw readFailure(id, e); }
     }
     public Charge readCharge(String id){outsideTransaction();try{return Charge.retrieve(id);}catch(StripeException e){throw readFailure(id,e);}}
+    public List<Refund> listChargeRefunds(String chargeId) {
+        outsideTransaction();
+        try {
+            List<Refund> refunds = new ArrayList<>();
+            for (Refund refund : Refund.list(Map.of("charge", chargeId, "limit", 100L)).autoPagingIterable()) {
+                refunds.add(refund);
+            }
+            return List.copyOf(refunds);
+        } catch (StripeException e) {
+            throw readFailure(chargeId, e);
+        }
+    }
     public Dispute readDispute(String id){outsideTransaction();try{return Dispute.retrieve(id);}catch(StripeException e){throw readFailure(id,e);}}
     public Session findCheckout(String customerId,String orderNo){
         outsideTransaction();try{

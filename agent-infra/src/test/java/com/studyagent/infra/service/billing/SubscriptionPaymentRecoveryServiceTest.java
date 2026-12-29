@@ -2370,8 +2370,17 @@ class SubscriptionPaymentRecoveryServiceTest {
         var snap=paidSnapshot();snap.invoice().setPaidOutOfBand(true);var root=existingRoot();root.setStatus("PAID");root.setGrantState("GRANTED");root.setEntitlementInvoiceId("in_child");ownedFixture(root,snap);stubGrantedChildSource(root);
         assertTrue(service.tryProcessEvent(event()));assertEquals("GRANTED",root.getGrantState());assertEquals("in_child",root.getEntitlementInvoiceId());
     }
+    private void paidReplacementRefundReceipt() {
+        var charge = stripe.readInvoice("in_new").charge();
+        var receipt = new com.stripe.model.Refund();
+        receipt.setId("re_replacement"); receipt.setCharge(charge.getId());
+        receipt.setPaymentIntent(charge.getPaymentIntent()); receipt.setCurrency(charge.getCurrency());
+        receipt.setStatus("succeeded"); receipt.setAmount(charge.getAmountCaptured());
+        when(stripe.listChargeRefunds(charge.getId())).thenReturn(List.of(receipt));
+    }
     @Test void fullyRefundedReplacementCashIsHeldBeforeTheNewPlanCanGrant() {
         var order=replacementPaymentFixture(2900L,"cus_old");var snap=stripe.readInvoice("in_new");snap.charge().setAmountRefunded(2900L);snap.charge().setRefunded(true);var quota=injectQuota();
+        paidReplacementRefundReceipt();
         assertTrue(service.tryProcessEvent(replacementPaidEvent()));assertEquals("refunded",order.getStatus());verify(quota,never()).resetFromPaidInvoiceAt(anyString(),anyString(),anyString(),any(),any(),anyString(),any());
     }
     @Test void disputeArrivingBeforeTheChildRecordNeverGrantsQuotaEvenTransiently() {
@@ -2434,6 +2443,7 @@ class SubscriptionPaymentRecoveryServiceTest {
     }
     @Test void aLateRefundedReplacementKeepsItsFinancialStatusAfterOwnershipChanged() {
         var order=replacementPaymentFixture(2900L,"cus_old");recoveries.selectById(1L).setAccountClosedAt(com.studyagent.common.datetime.DateTimeFormats.now());stripe.readInvoice("in_new").charge().setAmountRefunded(2900L);var quota=injectQuota();
+        paidReplacementRefundReceipt();
         assertTrue(service.tryProcessEvent(replacementPaidEvent()));assertEquals("refunded",order.getStatus());verifyNoInteractions(quota);
     }
     @Test void replacementSubscriptionMetadataMustMatchTheReservedOrder() {
@@ -2526,7 +2536,15 @@ class SubscriptionPaymentRecoveryServiceTest {
         var rep=new SubscriptionRecoveryReplacementEntity();rep.setRecoveryId(1L);rep.setClerkUserId("user");rep.setOrderNo("order_new");rep.setState("OPEN");rep.setOldSubscriptionId("sub_old");rep.setCheckoutSessionId("cs_new");rep.setTargetPlanCode("pro_monthly");rep.setQuoteSnapshot("{\"line_items\":[{\"price\":\"price_old\",\"quantity\":1}],\"currency\":\"usd\"}");
         when(replacements.selectBySession("cs_new")).thenReturn(rep);when(replacements.selectByOrder("order_new")).thenReturn(rep);
         var session=new com.stripe.model.checkout.Session();session.setId("cs_new");session.setCustomer("cus_old");session.setSubscription("sub_new");session.setInvoice("in_new");session.setStatus("complete");session.setPaymentStatus("paid");session.setAmountSubtotal(2900L);session.setAmountTotal(actual);session.setCurrency("usd");session.setMetadata(Map.of("order_no","order_new","purchase_type","subscription_replacement","recovery_id","1","clerk_user_id","user","old_subscription_id","sub_old"));when(stripe.readCheckout("cs_new")).thenReturn(session);
-        var paid=paidSnapshot();paid.invoice().setId("in_new");paid.invoice().setSubscription("sub_new");paid.invoice().setAmountPaid(actual);paid.invoice().setAmountDue(actual);paid.paymentIntent().setAmountReceived(actual);paid.paymentIntent().setCustomer(paymentCustomer);paid.charge().setAmount(actual);paid.charge().setAmountCaptured(actual);paid.charge().setInvoice("in_new");paid.subscription().setId("sub_new");paid.subscription().setMetadata(session.getMetadata());paid.subscription().setCurrentPeriodEnd(now.plusSeconds(30*86400).getEpochSecond());paid.lines().get(0).setSubscription("sub_new");when(stripe.readInvoice("in_new")).thenReturn(paid);
+        var paid=paidSnapshot();paid.invoice().setId("in_new");paid.invoice().setSubscription("sub_new");paid.invoice().setAmountPaid(actual);paid.invoice().setAmountDue(actual);paid.paymentIntent().setAmountReceived(actual);paid.paymentIntent().setCustomer(paymentCustomer);paid.charge().setAmount(actual);paid.charge().setAmountCaptured(actual);paid.charge().setInvoice("in_new");paid.subscription().setId("sub_new");paid.subscription().setMetadata(session.getMetadata());paid.subscription().setCurrentPeriodEnd(now.plusSeconds(30*86400).getEpochSecond());paid.lines().get(0).setSubscription("sub_new");
+        paid.subscription().setStatus("active");
+        paid.subscription().setCurrentPeriodStart(now.getEpochSecond());
+        paid.lines().get(0).getPeriod().setStart(paid.subscription().getCurrentPeriodStart());
+        paid.lines().get(0).getPeriod().setEnd(paid.subscription().getCurrentPeriodEnd());
+        paid.invoice().setBillingReason("subscription_create");
+        paid.charge().setAmountRefunded(0L);
+        paid.charge().setDisputed(false);
+        when(stripe.readInvoice("in_new")).thenReturn(paid);
         var order=new RechargeOrderEntity();order.setOrderNo("order_new");order.setClerkUserId("user");order.setOrderType("subscription_replacement");order.setTargetPlanCode("pro_monthly");order.setPriceCents(2900);order.setQuotedAmountCents(2900);order.setCurrency("usd");when(orders.selectOne(any())).thenReturn(order);
         var plan=new SubscriptionPlanEntity();plan.setPlanCode("pro_monthly");plan.setTier("pro");plan.setBillingInterval("month");when(plans.selectOne(any())).thenReturn(plan);return order;
     }

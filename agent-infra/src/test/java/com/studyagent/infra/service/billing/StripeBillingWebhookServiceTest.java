@@ -350,6 +350,12 @@ class StripeBillingWebhookServiceTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"refund.created","refund.updated","refund.failed","charge.refund.updated"})
+    void acceptsRefundProgressForRecovery(String type) {
+        assertTrue(service().supports(event(type, "refund", null)));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"open", "partial", "unpaid", "missing", "wrong_invoice"})
     void invoicePaymentRequiresTheSettledOriginalInvoice(String scenario) throws Exception {
         var handler = org.mockito.Mockito.spy(service());

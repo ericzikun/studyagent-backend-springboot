@@ -2127,8 +2127,13 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         boolean recurring = hasText(pass.getPurchaseKey()) || hasText(pass.getStripeSubscriptionId());
         boolean managed = hasText(pass.getStripeSubscriptionId())
                 && !List.of("canceled", "superseded", "refunded").contains(pass.getStatus());
+        // Paid subscription periods are stored as UTC by syncStudyPassSubscription.
+        // The API serializer expects application time. Replaced/refunded passes have local cutoffs.
+        String periodZone = hasText(pass.getStripeSubscriptionId()) && hasText(pass.getLastPaidInvoiceId())
+                && ("active".equals(pass.getStatus()) || "canceled".equals(pass.getStatus())) ? "UTC" : null;
         StudyPassAccount account = StudyPassAccount.builder().active(active != null)
-                .startedAt(pass.getStartedAt()).expiresAt(pass.getExpiresAt())
+                .startedAt(subscriptionApiTime(pass.getStartedAt(), periodZone))
+                .expiresAt(subscriptionApiTime(pass.getExpiresAt(), periodZone))
                 .upgradeCreditAvailable(false).purchasable(active == null && !managed)
                 .billingType(recurring ? "subscription" : "one_time")
                 .cancelAtPeriodEnd(Boolean.TRUE.equals(pass.getCancelAtPeriodEnd()))

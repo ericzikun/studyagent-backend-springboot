@@ -10,6 +10,26 @@ import org.apache.ibatis.annotations.Select;
  */
 public interface RechargeOrderMapper extends BaseMapper<RechargeOrderEntity> {
     @Select("""
+            SELECT COUNT(*)
+            FROM recharge_orders o
+            JOIN user_addon_grants g ON g.source_order_id = o.id
+              AND CAST(g.clerk_user_id AS BINARY) = CAST(o.clerk_user_id AS BINARY)
+              AND CAST(g.addon_code AS BINARY) = CAST(o.addon_code AS BINARY)
+              AND CAST(g.feature_code AS BINARY) = CAST(o.feature_code AS BINARY)
+              AND CAST(g.stripe_session_id AS BINARY) = CAST(o.stripe_session_id AS BINARY)
+              AND CAST(g.stripe_payment_intent_id AS BINARY) = CAST(o.stripe_payment_intent_id AS BINARY)
+            JOIN quota_ledger q ON q.idempotency_key = #{ledgerKey} AND q.ledger_type = 'addon_refund_adjustment'
+              AND CAST(q.clerk_user_id AS BINARY) = CAST(o.clerk_user_id AS BINARY)
+              AND CAST(q.feature_code AS BINARY) = CAST(o.feature_code AS BINARY)
+              AND q.source_type = 'refund' AND CAST(q.source_id AS BINARY) = CAST(#{adjustment} AS BINARY)
+            WHERE o.id = #{orderId} AND g.grant_type = 'addon' AND g.status = 'refunded'
+              AND g.remaining_amount = 0 AND g.reversed_amount = g.initial_amount AND g.initial_amount > 0
+              AND g.initial_amount = o.quota_amount AND q.amount = -g.initial_amount
+            """)
+    int countReversedAddonReceipts(@Param("orderId") Long orderId, @Param("adjustment") String adjustment,
+                                   @Param("ledgerKey") String ledgerKey);
+
+    @Select("""
             SELECT COUNT(*) FROM recharge_orders
             WHERE clerk_user_id = #{userId} AND stripe_subscription_id = #{subscriptionId}
               AND order_type = 'subscription_upgrade_manual' AND order_no != #{orderNo}

@@ -2121,9 +2121,12 @@ class SubscriptionPaymentRecoveryMysqlIT {
             var observed = new CountDownLatch(1);
             var release = new CountDownLatch(1);
             var executor = Executors.newSingleThreadExecutor();
+            var firstRead = new java.util.concurrent.atomic.AtomicBoolean(true);
             org.mockito.Mockito.doAnswer(call -> {
-                observed.countDown();
-                assertTrue(release.await(10,TimeUnit.SECONDS));
+                if (firstRead.getAndSet(false)) {
+                    observed.countDown();
+                    assertTrue(release.await(10,TimeUnit.SECONDS));
+                }
                 return java.util.List.of(r);
             }).when(f.stripe()).listChargeRefunds("ch_async");
             try {
@@ -2308,6 +2311,177 @@ class SubscriptionPaymentRecoveryMysqlIT {
         String expected="failed".equals(scenario)?"GRANTED":"HELD";
         assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recoveries WHERE grant_state='"+expected+"' AND refund_state='FAILED' AND review_state='OPEN' AND refunded_amount_minor=0"));
         assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders WHERE status='review_required'"));
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"pending","returned","failed_first","duplicate","concurrent","charge_first","different_order","rollback","canceled","stale_success","previous_failure","stale_partial",
+            "charge_failure","late_success","late_dispute","wrong_customer","wrong_invoice","other_refund","inconsistent_amount",
+            "no_ledger","unrelated_grant","different_sku","partial_return","mixed","no_failure_receipt","concurrent_return",
+            "processing_failure","received_canceled","processing_success","other_processing_failure"})
+    void linkedAddonRefundIsIsolatedByOrder(String scenario) throws Exception {
+        var f=incompleteScheduleInboxFixture();
+        stubRecovery(f);
+        var db=new JdbcTemplate(ds);
+        db.update("UPDATE user_subscriptions SET stripe_customer_id='cus_test', status='trialing' WHERE clerk_user_id='test_user'");
+        db.update("""
+              INSERT INTO recharge_orders(id,order_no,clerk_user_id,order_type,status,paid_at,price_cents,currency,stripe_payment_intent_id,stripe_session_id,feature_code,quota_amount,addon_code)
+              VALUES (41,'pack1','test_user','addon','completed',NOW(),100,'sgd','pi_async','cs_paid1','ai_detection',20000,'addon_detection_5'),
+                     (42,'pack2','test_user','addon','completed',NOW(),100,'sgd','pi_unrelated','cs_paid2','ai_detection',20000,'addon_detection_5')
+              """);
+        db.update("UPDATE recharge_orders SET stripe_invoice_id='in_async' WHERE id=41");
+        var sessions=new SqlSessionTemplate(factory);
+        var addons=new com.studyagent.infra.service.AddonGrantServiceImpl(
+                org.mockito.Mockito.mock(AddonPackageDefMapper.class),sessions.getMapper(UserAddonGrantMapper.class),
+                sessions.getMapper(QuotaLedgerMapper.class),sessions.getMapper(UserSubscriptionMapper.class));
+        var quota=new BillingQuotaGatewayImpl(null,addons);
+        var provider=org.mockito.Mockito.mock(ObjectProvider.class);
+        org.mockito.Mockito.when(provider.getIfAvailable()).thenReturn(quota);
+        ReflectionTestUtils.setField(f.inbox(),"quotaGatewayProvider",provider);
+        ReflectionTestUtils.setField(f.inbox(),"refundGateway",f.stripe());
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
+        for (int i=1;i<=2;i++) {
+            var pack=new com.studyagent.service.domain.quota.AddonGrantSnapshot(40L+i,"addon_detection_5","ai_detection",20000L,2);
+            String session="cs_paid"+i;String pi=i==1?"pi_async":"pi_unrelated";
+            tx.executeWithoutResult(status -> quota.grantAddonFromCheckout("test_user",pack,session,pi,java.time.Instant.now()));
+        }
+        assertEquals(40000,scalar("SELECT SUM(remaining_amount) FROM user_addon_grants"));
+        var ch=com.stripe.net.ApiResource.GSON.fromJson(refundInboxEvent("evt_admit","charge.refunded","succeeded").getDataObjectDeserializer().getRawJson(),com.stripe.model.Charge.class);
+        ch.setInvoice("in_async");
+        ch.setCaptured(true);ch.setPaid(true);ch.setAmountCaptured(100L);
+        var r = new com.stripe.model.Refund();
+        r.setId("re_async");r.setPaymentIntent("pi_async");r.setCharge("ch_async");r.setAmount(100L);r.setCurrency("sgd");r.setStatus("succeeded");
+        org.mockito.Mockito.when(f.stripe().readCharge("ch_async")).thenReturn(ch);
+        org.mockito.Mockito.when(f.stripe().listChargeRefunds("ch_async")).thenReturn(java.util.List.of(r));
+        var primary=refundInboxEvent("evt_admit","charge.refunded","succeeded");
+        var updated=refundInboxEvent("evt_new","refund.updated","succeeded");
+        var sibling=refundInboxEvent("evt_other","charge.refund.updated","succeeded");
+        var failure=refundInboxEvent("evt_failed","refund.failed","failed");
+        boolean reversed=true;
+        boolean review=java.util.Set.of("returned","charge_failure","late_success","late_dispute","concurrent_return").contains(scenario);
+        switch(scenario){
+            case "pending" -> {
+                r.setStatus("pending");
+                assertThrows(IllegalStateException.class,()->f.inbox().process(primary));
+                assertEquals(40000,scalar("SELECT SUM(remaining_amount) FROM user_addon_grants"));
+                assertEquals(0,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='addon_refund_adjustment'"));
+                r.setStatus("succeeded");
+                assertTrue(f.inbox().process(updated));
+                makeInboxDue();assertEquals(1,f.inbox().retryDueEvents(10));
+                assertTrue(f.inbox().process(sibling));
+            }
+            case "returned","charge_failure","late_success","late_dispute","wrong_customer","wrong_invoice","other_refund",
+                    "inconsistent_amount","no_ledger","unrelated_grant","different_sku","partial_return","mixed",
+                    "no_failure_receipt","concurrent_return" -> {
+                assertTrue(f.inbox().process(primary));
+                assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders WHERE id=41 AND status='refunded'"));
+                ch.setAmountRefunded(0L);ch.setRefunded(false);r.setStatus("failed");r.setFailureBalanceTransaction("txn_return");
+                var update=refundInboxEvent("evt_returned","charge.refund.updated","failed");
+                switch (scenario) {
+                    case "wrong_customer" -> ch.setCustomer("cus_other");
+                    case "wrong_invoice" -> ch.setInvoice("in_other");
+                    case "other_refund" -> r.setId("re_other");
+                    case "inconsistent_amount" -> r.setAmount(99L);
+                    case "partial_return" -> ch.setAmountRefunded(50L);
+                    case "no_failure_receipt" -> r.setFailureBalanceTransaction(null);
+                    case "no_ledger" -> db.update("UPDATE quota_ledger SET source_id='unrelated' WHERE ledger_type='addon_refund_adjustment'");
+                    case "unrelated_grant" -> db.update("UPDATE user_addon_grants SET stripe_payment_intent_id='pi_bad' WHERE source_order_id=41");
+                    case "different_sku" -> db.update("UPDATE user_addon_grants SET addon_code='unrelated' WHERE source_order_id=41");
+                    case "mixed" -> org.mockito.Mockito.when(f.stripe().listChargeRefunds("ch_async")).thenReturn(java.util.List.of(r,r));
+                    default -> {}
+                }
+                if ("concurrent_return".equals(scenario)) {
+                    var pool = Executors.newFixedThreadPool(2);
+                    try {
+                        var left=pool.submit(()->f.inbox().process(failure));
+                        var right=pool.submit(()->f.inbox().process(update));
+                        assertFalse(left.get(8,TimeUnit.SECONDS));assertFalse(right.get(8,TimeUnit.SECONDS));
+                    } finally {pool.shutdownNow();}
+                } else {
+                    assertFalse(f.inbox().process("charge_failure".equals(scenario)?update:"late_success".equals(scenario)?updated:failure));
+                }
+                assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders WHERE id=41 AND status='"+(review?"review_required":"refunded")+"'"));
+                assertFalse(f.inbox().process(primary));
+                if (review) {
+                    assertFalse(f.inbox().process(refundInboxEvent("evt_repeat","refund.failed","failed")));
+                    if ("late_dispute".equals(scenario)) {
+                        var won=oldFinancialEvent("charge.dispute.closed","\"id\":\"dp_test\",\"object\":\"dispute\",\"charge\":\"ch_async\",\"status\":\"won\",\"payment_intent\":\"pi_async\"");
+                        assertFalse(f.inbox().process(won));
+                    }
+                    assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders WHERE id=41 AND status='review_required' AND failure_reason='checkout_refund_returned:re_async' AND stripe_payment_intent_id='pi_async' AND paid_at IS NOT NULL"));
+                    tx.executeWithoutResult(status -> {
+                        var service=org.mockito.Mockito.mock(BillingDomainServiceImpl.class,org.mockito.Mockito.CALLS_REAL_METHODS);
+                        ReflectionTestUtils.setField(service,"rechargeOrderMapper",sessions.getMapper(RechargeOrderMapper.class));
+                        var member=sessions.getMapper(UserSubscriptionMapper.class).selectByUserForUpdate("test_user");
+                        var product=new com.studyagent.infra.entity.AddonPackageDefEntity();
+                        product.setAddonCode("addon_detection_5");
+                        var ex=assertThrows(com.studyagent.service.domain.billing.BillingDomainException.class,
+                                () -> ReflectionTestUtils.invokeMethod(service,"reusableAddon",member,product,null));
+                        assertEquals("PAYMENT_PROCESSING",ex.getCode());
+                        product.setAddonCode("addon_assignment_3");
+                        assertNull(ReflectionTestUtils.invokeMethod(service,"reusableAddon",member,product,null));
+                    });
+                }
+            }
+            case "failed_first","stale_success","canceled" -> {
+                reversed=false;
+                r.setStatus(scenario.equals("canceled")?"canceled":"failed");ch.setAmountRefunded(0L);ch.setRefunded(false);
+                assertFalse(f.inbox().process(scenario.equals("canceled")?refundInboxEvent("evt_failed","refund.updated","canceled"):failure));
+                if(scenario.equals("stale_success")) { r.setStatus("succeeded");ch.setRefunded(true);ch.setAmountRefunded(100L); }
+                assertFalse(f.inbox().process(primary));assertFalse(f.inbox().process(updated));
+            }
+            case "previous_failure" -> {
+                reversed=false;var other = new com.stripe.model.Refund();
+                other.setId("re_old");other.setCharge("ch_async");other.setAmount(100L);other.setCurrency("sgd");
+                other.setPaymentIntent("pi_async");other.setStatus("failed");
+                org.mockito.Mockito.when(f.stripe().listChargeRefunds("ch_async")).thenReturn(java.util.List.of(r,other));
+                assertFalse(f.inbox().process(primary));
+            }
+            case "processing_failure","received_canceled","processing_success","other_processing_failure" -> {
+                var other = "other_processing_failure".equals(scenario);
+                String incoming = "received_canceled".equals(scenario) ? "canceled" : "processing_success".equals(scenario) ? "succeeded" : "failed";
+                var payload=com.stripe.net.ApiResource.GSON.toJson(refundInboxEvent("evt_early","charge.refund.updated",incoming));
+                String id = other ? "re_other" : "re_async";
+                db.update("""
+                        INSERT INTO stripe_webhook_events(event_id,event_type,object_id,status,attempt_count,payload_json)
+                        VALUES ('evt_early','charge.refund.updated',?,?,1,?)
+                        """,id,"received_canceled".equals(scenario)?"received":"processing",payload.replace("re_async",id));
+                reversed=other || "processing_success".equals(scenario);
+                assertEquals(reversed,f.inbox().process(updated));
+            }
+            case "concurrent" -> concurrently(()->f.inbox().process(primary),()->f.inbox().process(sibling));
+            case "different_order" -> {
+                reversed=false;ch.setPaymentIntent("pi_unrelated");
+                assertFalse(f.inbox().process(primary));
+            }
+            case "rollback" -> {
+                db.execute("ALTER TABLE quota_ledger ADD CONSTRAINT fail_quota_9 CHECK (ledger_type <> 'addon_refund_adjustment')");
+                try {
+                    assertThrows(RuntimeException.class,()->f.inbox().process(primary));
+                } finally {db.execute("ALTER TABLE quota_ledger DROP CHECK fail_quota_9");}
+                assertEquals(40000,scalar("SELECT SUM(remaining_amount) FROM user_addon_grants"));
+                assertEquals(2,scalar("SELECT COUNT(*) FROM recharge_orders WHERE status='completed'"));
+                makeInboxDue();assertEquals(1,f.inbox().retryDueEvents(10));
+            }
+            case "stale_partial" -> {
+                assertTrue(f.inbox().process(primary));
+                ch.setAmountRefunded(50L);ch.setRefunded(false);r.setAmount(50L);
+                assertTrue(f.inbox().process(refundInboxEvent("evt_stale","charge.refunded","succeeded")));
+            }
+            default -> {
+                var first="charge_first".equals(scenario)?primary:updated;
+                assertTrue(f.inbox().process(first));
+                assertFalse(f.inbox().process(first));
+                assertTrue(f.inbox().process(sibling));
+            }
+        }
+        assertEquals(1,scalar("SELECT COUNT(*) FROM user_addon_grants WHERE source_order_id=42 AND remaining_amount=20000 AND reversed_amount=0 AND status='active'"));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders WHERE id=42 AND status='completed'"));
+        assertEquals(2,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='addon_grant'"));
+        assertEquals(reversed?1:0,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='addon_refund_adjustment'"));
+        assertEquals(reversed?20000:40000,scalar("SELECT SUM(remaining_amount) FROM user_addon_grants"));
+        assertEquals(0,scalar("SELECT SUM(quota_debt_amount) FROM user_addon_grants"));
+        assertEquals(reversed?20000:0,scalar("SELECT SUM(reversed_amount) FROM user_addon_grants"));
+        assertEquals(reversed&&!review?1:0,scalar("SELECT COUNT(*) FROM recharge_orders WHERE status='refunded' AND id=41"));
     }
 
     private static void assertDualCashKeptNewMembership(String orderNo)throws Exception{

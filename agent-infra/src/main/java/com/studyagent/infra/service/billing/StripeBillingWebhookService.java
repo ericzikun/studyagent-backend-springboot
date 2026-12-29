@@ -381,10 +381,12 @@ public class StripeBillingWebhookService {
     // from that counter alone. Read all receipts before opening the local transaction.
     private VerifiedRefund prepareRefund(Event event) {
         boolean primary = "charge.refunded".equals(event.getType());
-        if (!primary && !"refund.updated".equals(event.getType())
-                && !"charge.refund.updated".equals(event.getType())) return null;
+        if (!primary && !"refund.updated".equals(event.getType()) && !"refund.created".equals(event.getType())
+                && !"refund.failed".equals(event.getType()) && !"charge.refund.updated".equals(event.getType())) return null;
         JsonObject raw = invoiceEventData(event);
-        if (!primary && !"succeeded".equals(readString(raw, "status"))) return null;
+        boolean failed = "refund.failed".equals(event.getType()) || "failed".equals(readString(raw, "status"));
+        if (!primary && !failed && ("refund.created".equals(event.getType())
+                || !"succeeded".equals(readString(raw, "status")))) return null;
         String id = readString(raw, primary ? "id" : "charge");
         String payment = readString(raw, "payment_intent");
         String currency = readString(raw, "currency");
@@ -417,8 +419,9 @@ public class StripeBillingWebhookService {
         } catch (IllegalStateException inconsistent) {
             throw new ReviewRequiredException("Conflicting refund receipts: " + id);
         }
-        if (!totals.failed().isEmpty() || (!primary && !Objects.equals(
+        if (failed || !totals.failed().isEmpty() || (!primary && !Objects.equals(
                 totals.succeeded().get(expected), readLong(raw,"amount")))) {
+            reviewReturnedAddon(sale, charge, receipts, expected, primary ? null : readLong(raw, "amount"));
             throw new ReviewRequiredException("Verify failed or changed refund: " + id);
         }
         if ("PENDING".equals(totals.state())) {
@@ -430,6 +433,49 @@ public class StripeBillingWebhookService {
         }
         return new VerifiedRefund(charge, sale, Set.copyOf(totals.succeeded().keySet()));
     }
+
+    // The first full refund already reversed this grant. A later return changes
+    // the financial review state only; it must never grant quota or send money.
+    private void reviewReturnedAddon(RechargeOrderEntity sale, Charge charge, List<Refund> receipts,
+                                     String refundId, Long refundAmount) {
+        if (!"addon".equals(sale.getOrderType()) || receipts.size() != 1
+                || !Long.valueOf(0).equals(charge.getAmountRefunded()) || !Boolean.FALSE.equals(charge.getRefunded())
+                || !hasText(charge.getCustomer()) || !hasText(charge.getInvoice())) return;
+        Refund receipt = receipts.get(0);
+        if (!"failed".equals(receipt.getStatus()) || !hasText(receipt.getFailureBalanceTransaction())
+                || !receipt.getAmount().equals(charge.getAmount())
+                || (refundId != null && (!refundId.equals(receipt.getId()) || !receipt.getAmount().equals(refundAmount)))) return;
+
+        // Commit the order hold before processInbox records the event as review_required.
+        // Throwing the review exception inside this transaction would roll the hold back.
+        var tx = new TransactionTemplate(transactionManager);
+        tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        tx.executeWithoutResult(status -> {
+            var owner = userSubscriptionMapper.selectByUserForUpdate(sale.getClerkUserId());
+            if (owner == null || !charge.getCustomer().equals(owner.getStripeCustomerId())) return;
+            var locked = rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                    .eq(RechargeOrderEntity::getId, sale.getId()).last("FOR UPDATE"));
+            if (locked == null || !"addon".equals(locked.getOrderType()) || !"refunded".equals(locked.getStatus())
+                    || !charge.getId().equals(locked.getFailureReason()) || !matchesCharge(locked, charge)
+                    || !charge.getInvoice().equals(locked.getStripeInvoiceId()) || locked.getPaidAt() == null
+                    || !sale.getClerkUserId().equals(locked.getClerkUserId()) || !hasText(locked.getAddonCode())
+                    || !Objects.equals(sale.getAddonCode(), locked.getAddonCode())
+                    || !Objects.equals(sale.getStripeSessionId(), locked.getStripeSessionId())
+                    || !locked.getId().equals(resolveRefundOrder(charge).getId())) return;
+            String adjustment = "charge:" + charge.getId() + ":" + charge.getAmount();
+            if (rechargeOrderMapper.countReversedAddonReceipts(locked.getId(), adjustment, "addon-refund:" + adjustment) != 1) return;
+            int updated = rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
+                    .eq(RechargeOrderEntity::getId, locked.getId())
+                    .eq(RechargeOrderEntity::getStatus, "refunded")
+                    .eq(RechargeOrderEntity::getFailureReason, charge.getId())
+                    .set(RechargeOrderEntity::getStatus, "review_required")
+                    .set(RechargeOrderEntity::getFailureReason, RETURNED_ADDON + receipt.getId())
+                    .set(RechargeOrderEntity::getUpdatedAt, LocalDateTime.now()));
+            if (updated != 1) throw new IllegalStateException("Returned add-on refund review was not recorded");
+        });
+    }
+
+    private static final String RETURNED_ADDON = "checkout_refund_returned:";
 
     private void applyVerifiedRefund(String eventId, VerifiedRefund evidence) {
         var sale = evidence.order();
@@ -458,7 +504,11 @@ public class StripeBillingWebhookService {
                                 .in(StripeWebhookEventEntity::getEventType, "refund.failed", "refund.created",
                                         "refund.updated", "charge.refund.updated")
                                 .and(s -> s.eq(StripeWebhookEventEntity::getEventType, "refund.failed")
-                                        .or().eq(StripeWebhookEventEntity::getStatus, "review_required")))
+                                        .or().eq(StripeWebhookEventEntity::getStatus, "review_required")
+                                        // A signed update is durable before the worker releases the user
+                                        // lock and marks its inbox row for review.
+                                        .or().apply("JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(payload_json),"
+                                                + " payload_json, NULL), '$.data.object.status')) IN ('failed','canceled')")))
                         .or(q -> q.eq(StripeWebhookEventEntity::getObjectId, charge.getId())
                                 .eq(StripeWebhookEventEntity::getEventType, "charge.refunded")
                                 .eq(StripeWebhookEventEntity::getStatus, "review_required")))
@@ -678,6 +728,9 @@ public class StripeBillingWebhookService {
         return rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
                 .eq(RechargeOrderEntity::getId, order.getId())
                 .ne(guardFullRefund, RechargeOrderEntity::getStatus, "refunded")
+                .and("addon".equals(order.getOrderType()), q -> q
+                        .isNull(RechargeOrderEntity::getFailureReason).or()
+                        .notLikeRight(RechargeOrderEntity::getFailureReason, RETURNED_ADDON))
                 // A concurrent refund attempt can commit after the initial PI lookup.
                 // Its response or retry marker owns the outcome, not a cumulative charge event.
                 .and(guardFullRefund && isOrderType(order, "subscription_upgrade_manual"), q -> q
@@ -726,6 +779,8 @@ public class StripeBillingWebhookService {
         boolean fundsRestored = "charge.dispute.funds_reinstated".equals(eventType)
                 || ("charge.dispute.closed".equals(eventType) && "won".equals(dispute.getStatus()));
         if ("addon".equals(order.getOrderType())) {
+            if (CheckoutRefundEvidence.protectedReceipt(order))
+                throw new ReviewRequiredException("Dispute on protected add-on: " + dispute.getId());
             if (fundsRestored) {
                 quotaGateway().restoreAddonAfterDispute(dispute.getPaymentIntent(), dispute.getId());
                 updateOrderRefundState(order, "completed", "dispute_won:" + dispute.getId());

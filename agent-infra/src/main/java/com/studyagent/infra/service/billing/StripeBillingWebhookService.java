@@ -243,7 +243,8 @@ public class StripeBillingWebhookService {
         try {
             if (paymentRecoveryService == null || !paymentRecoveryService.tryProcessEvent(event)) {
                 TransactionTemplate transaction = new TransactionTemplate(transactionManager);
-                if (PAID_INVOICE_EVENTS.contains(event.getType()) || "checkout.session.expired".equals(event.getType())) {
+                if (PAID_INVOICE_EVENTS.contains(event.getType()) || "invoice.payment_failed".equals(event.getType())
+                        || "invoice.payment_action_required".equals(event.getType()) || "checkout.session.expired".equals(event.getType())) {
                     // Invoices must see the order, quota and ledger committed during a user lock wait.
                     // On expiry, deleting an absent attempt under REPEATABLE READ can gap-lock
                     // a different checkout's independent INSERT, even for an unrelated user.
@@ -281,8 +282,21 @@ public class StripeBillingWebhookService {
                     handleSubscriptionScheduleEvent(resolveRequired(event, SubscriptionSchedule.class));
             case "invoice.paid", "invoice.payment_succeeded" -> {
                 JsonObject raw = invoiceEventData(event);
-                handleInvoicePaid(resolveRequired(event, Invoice.class), resolveInvoiceSubscriptionId(raw),
-                        event.getCreated(), raw);
+                Invoice invoice = resolveRequired(event, Invoice.class);
+                String subscriptionId = resolveInvoiceSubscriptionId(raw);
+                // Older event versions can omit settlement flags. A contradictory snapshot
+                // cannot become current by retrying the same immutable payload.
+                if (hasUnsettledEvidence(invoice)) {
+                    Invoice settled = readSettledInvoice(invoice.getId());
+                    if ((hasText(subscriptionId) && !subscriptionId.equals(resolveInvoiceSubscriptionId(settled)))
+                            || (hasText(invoice.getCustomer()) && !invoice.getCustomer().equals(settled.getCustomer()))
+                            || (hasText(invoice.getCurrency()) && !invoice.getCurrency().equalsIgnoreCase(settled.getCurrency()))) {
+                        throw new ReviewRequiredException("Conflicting settled invoice: " + invoice.getId());
+                    }
+                    handleInvoicePaid(settled, subscriptionId, event.getCreated());
+                } else {
+                    handleInvoicePaid(invoice, subscriptionId, event.getCreated(), raw);
+                }
             }
             case "invoice_payment.paid" -> handleInvoicePaymentPaid(event);
             case "invoice.payment_failed", "invoice.payment_action_required" ->
@@ -732,10 +746,30 @@ public class StripeBillingWebhookService {
             log.info("invoice_payment.paid has no invoice id, ignored: event={}", event.getId());
             return;
         }
+        handleInvoicePaid(readSettledInvoice(invoiceId), null, event.getCreated());
+    }
+
+    private boolean hasUnsettledEvidence(Invoice invoice) {
+        return (hasText(invoice.getStatus()) && !"paid".equals(invoice.getStatus()))
+                || Boolean.FALSE.equals(invoice.getPaid())
+                || (invoice.getAmountRemaining() != null && invoice.getAmountRemaining() > 0);
+    }
+
+    // A single paid payment need not settle the invoice. Re-read on each inbox retry.
+    private Invoice readSettledInvoice(String invoiceId) {
+        if (!hasText(invoiceId)) throw new ReviewRequiredException("Missing invoice ID on payment");
         try {
-            handleInvoicePaid(Invoice.retrieve(invoiceId), null, event.getCreated());
+            Invoice invoice = retrieveStripeInvoice(invoiceId);
+            if (invoice != null && hasText(invoice.getId()) && !invoiceId.equals(invoice.getId())) {
+                throw new ReviewRequiredException("Invoice payment returned a different invoice: " + invoiceId);
+            }
+            if (invoice == null || !invoiceId.equals(invoice.getId()) || !"paid".equals(invoice.getStatus())
+                    || hasUnsettledEvidence(invoice)) {
+                throw new IllegalStateException("Awaiting full settlement of invoice: " + invoiceId);
+            }
+            return invoice;
         } catch (StripeException e) {
-            throw new IllegalStateException("Retrieve invoice failed from invoice_payment.paid: " + invoiceId, e);
+            throw new IllegalStateException("Cannot confirm invoice settlement: " + invoiceId, e);
         }
     }
 
@@ -2233,6 +2267,9 @@ public class StripeBillingWebhookService {
             selectedInitialOrder = initialCheckoutOrder(invoice, subscription, clerkUserId,
                     plan.getPlanCode(), existingInvoiceOrder, repurchase);
         }
+        // Existing invoice rows were checked before the early backfill paths. For an unbound
+        // invoice the target is only known now, after matching the original Checkout.
+        if (existingInvoiceOrder == null) verifyPaymentOwner(selectedInitialOrder, invoice);
         if (repurchase && (existingInvoiceOrder != null || selectedInitialOrder == null
                 || !hasText(selectedInitialOrder.getStripeSessionId())
                 || hasText(selectedInitialOrder.getStripeInvoiceId())
@@ -3414,7 +3451,8 @@ public class StripeBillingWebhookService {
                 || !subscriptionId.equals(resolveInvoiceSubscriptionId(paid))
                 || !hasText(invoice.getCustomer()) || !invoice.getCustomer().equals(paid.getCustomer())
                 || !hasText(invoice.getCurrency()) || !invoice.getCurrency().equalsIgnoreCase(paid.getCurrency())
-                || !invoice.getAmountPaid().equals(paid.getAmountPaid()) || !"paid".equals(paid.getStatus())) {
+                || !invoice.getAmountPaid().equals(paid.getAmountPaid()) || !"paid".equals(paid.getStatus())
+                || hasUnsettledEvidence(paid)) {
             throw new ReviewRequiredException("Cannot confirm invoice payment: " + invoice.getId());
         }
         if (hasText(paid.getPaymentIntent())) invoice.setPaymentIntent(paid.getPaymentIntent());
@@ -3432,6 +3470,24 @@ public class StripeBillingWebhookService {
             throw new ReviewRequiredException("Conflicting order for invoice: " + invoice.getId());
         }
         verifyInvoiceIntent(order, invoice);
+        verifyPaymentOwner(order, invoice);
+    }
+
+    // Never appropriate a different order's PaymentIntent, including a failed legacy recharge.
+    // The manual-upgrade exception in resolveRefundOrder is only for existing reversals.
+    private void verifyPaymentOwner(RechargeOrderEntity order, Invoice invoice) {
+        String known = order == null ? null : order.getStripePaymentIntentId();
+        String intent = firstNonBlank(invoice.getPaymentIntent(), known);
+        if (!hasText(intent) || (order != null && "completed".equals(order.getStatus()) && hasText(known))) return;
+        Long target = order == null ? null : order.getId();
+        var conflicts = rechargeOrderMapper.selectObjs(new LambdaQueryWrapper<RechargeOrderEntity>()
+                .select(RechargeOrderEntity::getId)
+                .eq(RechargeOrderEntity::getStripePaymentIntentId, intent)
+                .ne(target != null, RechargeOrderEntity::getId, target)
+                .last("LIMIT 1"));
+        if (!conflicts.isEmpty()) {
+            throw new ReviewRequiredException("Payment already linked to another order for invoice: " + invoice.getId());
+        }
     }
 
     // The session ID is known when we insert the order, even when the subscription ID
@@ -3476,6 +3532,8 @@ public class StripeBillingWebhookService {
         if (order == null || !session.getId().equals(order.getStripeSessionId())
                 || !user.equals(order.getClerkUserId()) || !type.equals(order.getOrderType())
                 || !plan.equals(order.getPlanCode()) || !invoice.getCurrency().equalsIgnoreCase(order.getCurrency())
+                || (hasText(session.getPaymentIntent()) && hasText(order.getStripePaymentIntentId())
+                    && !session.getPaymentIntent().equals(order.getStripePaymentIntentId()))
                 || (session.getAmountSubtotal() != null && (order.getPriceCents() == null
                     || session.getAmountSubtotal().longValue() != order.getPriceCents().longValue()))
                 || (bound != null && !Objects.equals(bound.getId(), order.getId()))
@@ -3506,8 +3564,7 @@ public class StripeBillingWebhookService {
         if (!order.getStripeSessionId().equals(page.getId()) || !hasText(order.getCurrency())
                 || !invoice.getCurrency().equalsIgnoreCase(order.getCurrency())
                 || invoice.getAmountPaid() == null || order.getPriceCents() == null
-                || invoice.getAmountPaid().longValue() != order.getPriceCents().longValue()
-                || (page.getAmountTotal() != null && !page.getAmountTotal().equals(invoice.getAmountPaid()))) {
+                || invoice.getAmountPaid().longValue() != order.getPriceCents().longValue()) {
             throw new ReviewRequiredException("Conflicting original Checkout for invoice: " + invoice.getId());
         }
     }
@@ -3528,7 +3585,12 @@ public class StripeBillingWebhookService {
         var meta = session.getMetadata();
         String expectedPurchase = IntroTrialPlans.isIntroTrialPlanCode(plan)
                 ? IntroTrialPlans.PURCHASE_TYPE_INTRO_TRIAL : "subscription";
+        // Compare discounted totals, not the list price or a balance-adjusted cash payment.
+        Long total = invoice.getTotal() != null ? invoice.getTotal() : invoice.getAmountPaid();
         if (!"subscription".equals(session.getMode()) || !hasText(session.getId())
+                || (session.getAmountTotal() != null && total != null && !session.getAmountTotal().equals(total))
+                || (hasText(session.getPaymentIntent()) && hasText(invoice.getPaymentIntent())
+                    && !session.getPaymentIntent().equals(invoice.getPaymentIntent()))
                 || !subscription.getId().equals(session.getSubscription())
                 || !invoice.getId().equals(session.getInvoice())
                 || !hasText(subscription.getCustomer()) || !subscription.getCustomer().equals(session.getCustomer())

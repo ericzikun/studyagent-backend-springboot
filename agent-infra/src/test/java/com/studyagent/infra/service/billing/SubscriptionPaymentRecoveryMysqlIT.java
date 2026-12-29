@@ -230,6 +230,193 @@ class SubscriptionPaymentRecoveryMysqlIT {
                 """);
         }
     }
+    // Real inbox, transaction, subscription, order and quota mappers. No live Stripe or mail.
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "activation", "discount", "legacy_failure", "foreign_sale", "pending_other", "preconsumed",
+            "late_backfill", "renewal", "failed", "action", "amount", "checkout_pi", "same_order", "partial_invoice",
+            "balance_credit", "known_conflict", "page_local_conflict", "open_paid", "open_succeeded", "trial"})
+    @SuppressWarnings("unchecked")
+    void firstInvoiceAttribution(String scenario) throws Exception {
+        assertNull(com.stripe.Stripe.apiKey);
+        var db = new JdbcTemplate(ds);
+        var sessions = new SqlSessionTemplate(factory);
+        var users = sessions.getMapper(UserSubscriptionMapper.class);
+        boolean consumed = scenario.equals("preconsumed");
+        boolean activation = scenario.equals("activation") || consumed;
+        boolean failure = scenario.equals("failed") || scenario.equals("action");
+        boolean renewal = scenario.equals("renewal");
+        boolean backfill = scenario.equals("late_backfill");
+        boolean same = scenario.equals("same_order");
+        boolean discount = scenario.equals("discount");
+        boolean partial = scenario.equals("partial_invoice");
+        boolean balance = scenario.equals("balance_credit");
+        boolean knownConflict = scenario.equals("known_conflict");
+        boolean pageConflict = scenario.equals("page_local_conflict");
+        boolean open = scenario.startsWith("open_");
+        boolean trial = scenario.equals("trial");
+        boolean review = !(activation || discount || same || partial || balance || open || trial);
+        boolean occupied = review && !scenario.equals("amount") && !scenario.equals("checkout_pi") && !pageConflict;
+        db.update("""
+                UPDATE user_subscriptions SET tier='pro', plan_code='pro_monthly', status=?,
+                    stripe_subscription_id='sub_b32',stripe_customer_id='cus_b32' WHERE id=1
+                """, activation || failure ? "incomplete" : "active");
+        db.update("""
+                INSERT INTO recharge_orders(id,clerk_user_id,order_type,plan_code,status,currency,price_cents,stripe_session_id)
+                VALUES (10,'test_user','subscription_initial','pro_monthly','pending','usd',2999,'cs_original'),
+                       (11,'test_user','subscription_initial','pro_monthly','pending','usd',2999,'cs_later')
+                """);
+        if (failure || backfill) db.update("""
+                UPDATE recharge_orders SET stripe_invoice_id='in_b32',stripe_subscription_id='sub_b32',status=? WHERE id=10
+                """, backfill ? "completed" : "pending");
+        if (same || knownConflict || pageConflict)
+            db.update("UPDATE recharge_orders SET stripe_payment_intent_id='pi_b32' WHERE id=10");
+        if (occupied) db.update("""
+                INSERT INTO recharge_orders(id,clerk_user_id,order_type,status,stripe_payment_intent_id,package_code,quota_amount)
+                VALUES (12,?,'legacy_recharge',?,'pi_b32','unknown',0)
+                """, scenario.equals("foreign_sale") ? "other" : "test_user",
+                scenario.equals("foreign_sale") ? "completed" : scenario.equals("pending_other") ? "pending" : "failed");
+
+        var plan = new com.studyagent.infra.entity.SubscriptionPlanEntity();
+        plan.setPlanCode("pro_monthly"); plan.setTier("pro"); plan.setBillingInterval("month");
+        plan.setStripePriceId("price_b32"); plan.setDetectionQuota(100L);
+        var plans = org.mockito.Mockito.mock(SubscriptionPlanMapper.class);
+        org.mockito.Mockito.when(plans.selectOne(org.mockito.ArgumentMatchers.any())).thenReturn(plan);
+        var quotaService = new com.studyagent.infra.service.PlanQuotaServiceImpl(plans, org.mockito.Mockito.mock(AiFeatureDefsMapper.class),
+                sessions.getMapper(UserAiQuotaMapper.class), sessions.getMapper(QuotaLedgerMapper.class), users);
+        var quota = new BillingQuotaGatewayImpl(quotaService,
+                org.mockito.Mockito.mock(com.studyagent.service.domain.quota.AddonGrantService.class));
+        var quotas = org.mockito.Mockito.mock(ObjectProvider.class);
+        org.mockito.Mockito.when(quotas.getIfAvailable()).thenReturn(quota);
+        var webhook = org.mockito.Mockito.spy(new StripeBillingWebhookService(sessions.getMapper(StripeWebhookEventMapper.class),
+                users, plans, null, sessions.getMapper(RechargeOrderMapper.class), org.mockito.Mockito.mock(AnalyticsService.class),
+                quotas, org.mockito.Mockito.mock(ObjectProvider.class), org.mockito.Mockito.mock(ObjectProvider.class),
+                new DataSourceTransactionManager(ds), org.mockito.Mockito.mock(BillingPricingService.class),
+                org.mockito.Mockito.mock(ZonePricingSelectionService.class)));
+        var sub = com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"sub_b32","customer":"cus_b32","status":"active","currency":"usd","latest_invoice":"in_b32",
+                 "metadata":{"clerk_user_id":"test_user","plan_code":"pro_monthly","purchase_type":"subscription"},
+                 "current_period_start":1803643200,"current_period_end":1806062400,
+                 "items":{"data":[{"id":"si_b32","price":{"id":"price_b32","recurring":{"interval":"month"}}}]}}
+                """, com.stripe.model.Subscription.class);
+        if (activation || failure) sub.setStatus("incomplete");
+        org.mockito.Mockito.doReturn(sub).when(webhook).retrieveStripeSubscription("sub_b32");
+        var page = new com.stripe.model.checkout.Session();
+        page.setId("cs_original"); page.setInvoice("in_b32"); page.setStatus("complete"); page.setMode("subscription");
+        page.setPaymentStatus("paid"); page.setCurrency("usd"); page.setAmountSubtotal(2999L);
+        page.setAmountTotal(discount || scenario.equals("amount") ? 1999L : 2999L);
+        page.setCustomer("cus_b32"); page.setSubscription("sub_b32"); page.setMetadata(sub.getMetadata());
+        if (scenario.equals("checkout_pi") || pageConflict) page.setPaymentIntent("pi_other");
+        if (trial) {
+            db.update("""
+                    UPDATE recharge_orders SET order_type='subscription_intro_trial',
+                      plan_code='pro_trial_to_monthly',price_cents=299 WHERE id=10
+                    """);
+            plan.setPlanCode("pro_trial_to_monthly");
+            sub.setMetadata(java.util.Map.of("purchase_type", "subscription_intro_trial",
+                    "clerk_user_id", "test_user", "plan_code", plan.getPlanCode()));
+            page.setMetadata(sub.getMetadata());
+            page.setAmountSubtotal(299L);
+            page.setAmountTotal(299L);
+        }
+        org.mockito.Mockito.doReturn(page).when(webhook).initialSession("sub_b32");
+        String type = failure ? (scenario.equals("action") ? "invoice.payment_action_required" : "invoice.payment_failed") : "invoice.paid";
+        String json = """
+                {"id":"evt_b32","object":"event","type":"%s","created":1803643201,"api_version":"2023-10-16",
+                 "data":{"object":{"id":"in_b32","object":"invoice","customer":"cus_b32","subscription":"sub_b32",
+                   "billing_reason":"%s","payment_intent":"pi_b32","amount_paid":%d,"total":%d,"subtotal":2999,"currency":"usd",
+                   "lines":{"data":[{"id":"il_b32","type":"subscription","price":{"id":"price_b32"},
+                   "period":{"start":1803643200,"end":1806062400}}]}}}}
+                """.formatted(type, renewal ? "subscription_cycle" : "subscription_create",
+                        failure ? 0 : discount ? 1999 : 2999, discount ? 1999 : 2999);
+        if (balance) json = json.replace("\"amount_paid\":2999", "\"starting_balance\":-1000,\"amount_paid\":1999");
+        if (trial) json = json.replace("2999", "299");
+        String first = balance || knownConflict || pageConflict ? json.replace("\"payment_intent\":\"pi_b32\",", "") : json;
+        var event = com.stripe.net.ApiResource.GSON.fromJson(first, com.stripe.model.Event.class);
+        if (open) {
+            String stale = json.replace("evt_b32", "evt_open")
+                    .replace("\"amount_paid\":2999", "\"amount_paid\":999,\"amount_remaining\":2000,\"paid\":false,\"status\":\"open\"");
+            if (scenario.equals("open_succeeded")) stale = stale.replace("invoice.paid", "invoice.payment_succeeded");
+            var staleEvent = com.stripe.net.ApiResource.GSON.fromJson(stale, com.stripe.model.Event.class);
+            var live = com.stripe.model.StripeObject.deserializeStripeObject(
+                    staleEvent.getDataObjectDeserializer().getRawJson(), com.stripe.model.Invoice.class, null);
+            org.mockito.Mockito.doReturn(live).when(webhook).retrieveStripeInvoice("in_b32");
+            assertThrows(IllegalStateException.class, () -> webhook.process(staleEvent));
+            assertEquals(0, scalar("SELECT COUNT(*) FROM quota_ledger"));
+            live.setPaid(true); live.setStatus("paid"); live.setAmountPaid(2999L); live.setAmountRemaining(0L);
+            db.update("UPDATE stripe_webhook_events SET next_retry_at=DATE_SUB(NOW(),INTERVAL 1 SECOND)");
+            assertTrue(webhook.process(staleEvent));
+            assertEquals(2999, scalar("SELECT price_cents FROM recharge_orders WHERE id=10 AND status='completed'"));
+        }
+        if (partial) {
+            var payment = com.stripe.net.ApiResource.GSON.fromJson("""
+                    {"id":"evt_partial","object":"event","type":"invoice_payment.paid","created":1803643201,
+                    "data":{"object":{"id":"inpay_partial","object":"invoice_payment","invoice":"in_b32"}}}
+                    """, com.stripe.model.Event.class);
+            var invoice = com.stripe.model.StripeObject.deserializeStripeObject(
+                    event.getDataObjectDeserializer().getRawJson(), com.stripe.model.Invoice.class, null);
+            invoice.setPaid(false); invoice.setStatus("open"); invoice.setAmountPaid(999L); invoice.setAmountRemaining(2000L);
+            try (var stripe = org.mockito.Mockito.mockStatic(com.stripe.model.Invoice.class)) {
+                stripe.when(() -> com.stripe.model.Invoice.retrieve("in_b32")).thenReturn(invoice);
+                assertThrows(IllegalStateException.class, () -> webhook.process(payment));
+                assertEquals(0, scalar("SELECT COUNT(*) FROM quota_ledger"));
+                assertEquals(0, scalar("SELECT COUNT(*) FROM recharge_orders WHERE status='completed'"));
+                invoice.setPaid(true); invoice.setStatus("paid"); invoice.setAmountPaid(2999L); invoice.setAmountRemaining(0L);
+                db.update("UPDATE stripe_webhook_events SET next_retry_at=DATE_SUB(NOW(),INTERVAL 1 SECOND)");
+                assertTrue(webhook.process(payment));
+                assertEquals(2, scalar("SELECT attempt_count FROM stripe_webhook_events WHERE event_id='evt_partial'"));
+            }
+        }
+        if (activation) {
+            assertThrows(IllegalStateException.class, () -> webhook.process(event));
+            assertEquals(1, scalar("SELECT COUNT(*) FROM stripe_webhook_events WHERE status='failed'"));
+            assertEquals(0, scalar("SELECT COUNT(*) FROM quota_ledger"));
+            assertEquals(2, scalar("SELECT COUNT(*) FROM recharge_orders WHERE status='pending'"));
+            sub.setStatus("active");
+            if (consumed) {
+                var start = LocalDateTime.ofEpochSecond(1803643200, 0, java.time.ZoneOffset.UTC);
+                var end = LocalDateTime.ofEpochSecond(1806062400, 0, java.time.ZoneOffset.UTC);
+                db.update("""
+                        INSERT INTO user_ai_quotas(clerk_user_id,feature_code,plan_period_start,plan_period_end,plan_balance)
+                        VALUES('test_user','ai_detection',?,?,44)
+                        """, start, end);
+                db.update("""
+                        INSERT INTO quota_ledger(clerk_user_id,feature_code,ledger_type,subscription_id,source_type,source_id,biz_context)
+                        VALUES('test_user','ai_detection','plan_refresh','sub_b32','subscription','sub_b32',
+                          JSON_OBJECT('plan_code','pro_monthly','quota_period_start',?,'quota_period_end',?))
+                        """, start.toString(), end.toString());
+            }
+            db.update("UPDATE stripe_webhook_events SET next_retry_at=DATE_SUB(NOW(),INTERVAL 1 SECOND)");
+        }
+        boolean processed = webhook.process(event);
+        assertEquals(review ? "review_required" : "succeeded",
+                db.queryForObject("SELECT status FROM stripe_webhook_events WHERE event_id='evt_b32'", String.class));
+        assertEquals(!review, processed);
+        assertEquals(1, scalar("SELECT COUNT(*) FROM recharge_orders WHERE id=11 AND status='pending' AND stripe_invoice_id IS NULL"));
+        if (review) {
+            assertEquals(0, scalar("SELECT COUNT(*) FROM quota_ledger"));
+            assertEquals(knownConflict || pageConflict ? 1 : 0, scalar("SELECT COUNT(*) FROM recharge_orders WHERE id<>12 AND stripe_payment_intent_id IS NOT NULL"));
+            assertEquals(backfill ? 1 : 0, scalar("SELECT COUNT(*) FROM recharge_orders WHERE id=10 AND status='completed'"));
+            assertEquals(occupied ? 1 : 0, scalar("SELECT COUNT(*) FROM recharge_orders WHERE id=12 AND stripe_payment_intent_id='pi_b32'"));
+        } else {
+            assertEquals(1, scalar("SELECT COUNT(*) FROM recharge_orders WHERE id=10 AND status='completed' AND stripe_invoice_id='in_b32'"));
+            assertEquals(balance ? 0 : 1, scalar("SELECT COUNT(stripe_payment_intent_id) FROM recharge_orders WHERE id=10"));
+            assertEquals(trial ? 299 : discount || balance ? 1999 : 2999, scalar("SELECT price_cents FROM recharge_orders WHERE id=10"));
+            if (!consumed) assertEquals(1, db.update("UPDATE user_ai_quotas SET plan_balance=44 WHERE feature_code='ai_detection' AND plan_balance=100"));
+            assertEquals(44, scalar("SELECT plan_balance FROM user_ai_quotas WHERE feature_code='ai_detection'"));
+            assertFalse(webhook.process(event));
+            var sibling = com.stripe.net.ApiResource.GSON.fromJson(json.replace("evt_b32", "evt_second")
+                    .replace("invoice.paid", "invoice.payment_succeeded"), com.stripe.model.Event.class);
+            assertTrue(webhook.process(sibling));
+            assertEquals(1, scalar("SELECT COUNT(*) FROM recharge_orders WHERE id=10 AND stripe_payment_intent_id='pi_b32'"));
+            assertEquals(44, scalar("SELECT plan_balance FROM user_ai_quotas WHERE feature_code='ai_detection'"));
+            assertEquals(1, scalar("SELECT COUNT(*) FROM quota_ledger WHERE feature_code='ai_detection'"));
+            assertEquals(consumed ? 0 : 1, scalar("SELECT COUNT(*) FROM quota_ledger WHERE feature_code='ai_detection' AND ledger_type='plan_reset'"));
+            assertEquals(com.studyagent.common.datetime.DateTimeFormats.fromInstant(java.time.Instant.ofEpochSecond(1806062400)),
+                    db.queryForObject("SELECT plan_period_end FROM user_ai_quotas WHERE feature_code='ai_detection'", LocalDateTime.class));
+        }
+    }
+
     // B39: separate buyers can both hold next-key locks on the same empty order range.
     // Align the inserts after both scans, as when both provider calls have just returned.
     @ParameterizedTest
@@ -623,7 +810,7 @@ class SubscriptionPaymentRecoveryMysqlIT {
         var root=roots.selectById(1L);assertEquals("PAID",root.getStatus());assertEquals("GRANTED",root.getGrantState());assertEquals("NONE",root.getReviewState());
         assertNotNull(root.getAccountClosedAt());assertNull(root.getNextReconcileAt());assertEquals("PAID_PERIOD_ENDED",root.getCloseReason());
         assertEquals(admission,root.getContractSnapshot());assertEquals(original.getEntitlementEndAt(),root.getEntitlementEndAt());assertEquals("in_test",root.getEntitlementInvoiceId());
-        assertEquals(3,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='plan_clear' AND idempotency_key='recovery:1:paid-period-ended'"));
+        assertEquals(PLAN_FEATURE_COUNT,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='plan_clear' AND idempotency_key='recovery:1:paid-period-ended'"));
         assertEquals(0,scalar("SELECT COALESCE(SUM(plan_balance),0) FROM user_ai_quotas"));
         assertEquals(1,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='addon_pause' AND idempotency_key='recovery:1:paid-period-ended:addons'"));
         assertEquals(1,scalar("SELECT COUNT(*) FROM user_addon_grants WHERE id=1 AND status='paused' AND remaining_amount=700"));
@@ -647,7 +834,7 @@ class SubscriptionPaymentRecoveryMysqlIT {
         assertEquals(30012,scalar("SELECT SUM(plan_balance) FROM user_ai_quotas"));
         org.mockito.Mockito.when(provider.getIfAvailable()).thenReturn(fixture.quota());fixture.service().reconcile(1L);
         assertEquals("free",sessions.getMapper(UserSubscriptionMapper.class).selectByUser("test_user").getTier());
-        assertEquals(3,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='plan_clear'"));
+        assertEquals(PLAN_FEATURE_COUNT,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='plan_clear'"));
     }
 
     private PaymentFixture paidExpiryFixture() throws Exception {
@@ -903,7 +1090,7 @@ class SubscriptionPaymentRecoveryMysqlIT {
             var event=com.stripe.net.ApiResource.GSON.fromJson("{\"id\":\"evt_registered_"+type+"\",\"type\":\""+type+"\",\"data\":{\"object\":{\"id\":\"in_technical\",\"object\":\"invoice\",\"parent\":{\"type\":\"subscription_details\",\"subscription_details\":{\"subscription\":\"sub_test\"}}}}}",com.stripe.model.Event.class);
             assertTrue(fixture.service().tryProcessEvent(event));
         }
-        assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders"));assertEquals(4,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='plan_reset'"));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders"));assertEquals(PLAN_FEATURE_COUNT,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='plan_reset'"));
         assertEquals(0,scalar("SELECT COUNT(*) FROM quota_ledger WHERE invoice_id='in_technical'"));
         org.mockito.Mockito.verify(fixture.stripe(),org.mockito.Mockito.never()).execute(org.mockito.ArgumentMatchers.any());
     }
@@ -1082,7 +1269,7 @@ class SubscriptionPaymentRecoveryMysqlIT {
         try(var sql=factory.openSession(true)){var root=sql.getMapper(SubscriptionPaymentRecoveryMapper.class).selectById(1L);assertEquals("PAID",root.getStatus());assertEquals("GRANTED",root.getGrantState());assertEquals("in_test",root.getEntitlementInvoiceId());assertEquals(NOW.plusDays(28),root.getEntitlementStartAt());assertEquals(NOW.plusDays(28).plusMonths(1),root.getEntitlementEndAt());assertNull(root.getAccountClosedAt());
             var user=sql.getMapper(UserSubscriptionMapper.class).selectByUser("test_user");assertEquals("pro_monthly",user.getPlanCode());assertEquals(root.getEntitlementEndAt(),user.getCurrentPeriodEnd());assertEquals(1L,user.getPaymentRecoveryId());
             for(var quota:sql.getMapper(UserAiQuotaMapper.class).selectList(null)){assertEquals(root.getQuotaPeriodEndAt(),quota.getPlanPeriodEnd());assertEquals(expectedPaidQuota(quota.getFeatureCode()),quota.getPlanBalance());}}
-        assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders WHERE status='completed' AND stripe_invoice_id='in_test'"));assertEquals(4,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='plan_reset' AND invoice_id='in_test'"));org.mockito.Mockito.verify(fixture.stripe(),org.mockito.Mockito.times(1)).execute(org.mockito.ArgumentMatchers.any());
+        assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders WHERE status='completed' AND stripe_invoice_id='in_test'"));assertEquals(PLAN_FEATURE_COUNT,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='plan_reset' AND invoice_id='in_test'"));org.mockito.Mockito.verify(fixture.stripe(),org.mockito.Mockito.times(1)).execute(org.mockito.ArgumentMatchers.any());
     }
     @Test void aRemotePassCleanupReadFailureKeepsTheCommittedPaidMembershipAndQuota() throws Exception {
         var fixture=paymentFixture(false);var expires=NOW.plusDays(40);insertPass(1,"test_user","active",expires);
@@ -1120,7 +1307,7 @@ class SubscriptionPaymentRecoveryMysqlIT {
             var sessions=new org.mybatis.spring.SqlSessionTemplate(factory);
             assertEquals("active",sessions.getMapper(UserAddonGrantMapper.class).selectById(1L).getStatus());
             assertEquals("expired",sessions.getMapper(UserAddonGrantMapper.class).selectById(2L).getStatus());
-            assertEquals(6L,sessions.getMapper(QuotaLedgerMapper.class).selectCount(null));
+            assertEquals(PLAN_FEATURE_COUNT + 2L,sessions.getMapper(QuotaLedgerMapper.class).selectCount(null));
             assertEquals("superseded",sessions.getMapper(StudyPassMapper.class).selectById(1L).getStatus());
             assertEquals(1,sessions.getMapper(SubscriptionRecoveryActionMapper.class).selectByRecovery(1L).stream().filter(a->"END_STUDY_PASS".equals(a.getActionType())).count());
             throw new IllegalStateException("TEST_AFTER_REAL_ADDON_FAILURE");
@@ -1162,7 +1349,7 @@ class SubscriptionPaymentRecoveryMysqlIT {
         });
         assertAddon(1,"active",700,NOW.plusDays(60),null,1);
         var main=paidSnapshot("in_test","hkd",18900,false);main.invoice().setStatus("open");main.invoice().setAmountPaid(0L);main.invoice().setAmountRemaining(18900L);var child=paidSnapshot("in_child","hkd",18900,false);paymentReads(fixture.stripe(),java.util.Map.of("in_test",main,"in_child",child),false);
-        assertTrue(fixture.service().tryProcessEvent(paidEvent("in_child")));assertEquals(4,scalar("SELECT COUNT(*) FROM quota_ledger WHERE invoice_id='in_new'"));assertEquals(0,scalar("SELECT COUNT(*) FROM quota_ledger WHERE invoice_id='in_child'"));assertEquals(2,scalar("SELECT COUNT(*) FROM recharge_orders"));assertEquals(0,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE action_type='SHIFT_RENEWAL'"));
+        assertTrue(fixture.service().tryProcessEvent(paidEvent("in_child")));assertEquals(PLAN_FEATURE_COUNT,scalar("SELECT COUNT(*) FROM quota_ledger WHERE invoice_id='in_new'"));assertEquals(0,scalar("SELECT COUNT(*) FROM quota_ledger WHERE invoice_id='in_child'"));assertEquals(2,scalar("SELECT COUNT(*) FROM recharge_orders"));assertEquals(0,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE action_type='SHIFT_RENEWAL'"));
         assertAddon(1,"active",700,NOW.plusDays(60),null,1);
         assertEquals(1,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='addon_resume' AND idempotency_key='replacement:new_paid_order:addons' AND subscription_id='sub_new'"));
         assertEquals(0,scalar("SELECT COUNT(*) FROM quota_ledger WHERE idempotency_key='recovery:in_child:addons'"));
@@ -1210,7 +1397,7 @@ class SubscriptionPaymentRecoveryMysqlIT {
                 assertEquals("active",sessions.getMapper(UserAddonGrantMapper.class).selectById(1L).getStatus());
                 assertEquals("expired",sessions.getMapper(UserAddonGrantMapper.class).selectById(2L).getStatus());
                 assertEquals("superseded",sessions.getMapper(StudyPassMapper.class).selectById(1L).getStatus());
-                assertEquals(6L,sessions.getMapper(QuotaLedgerMapper.class).selectCount(null));
+                assertEquals(PLAN_FEATURE_COUNT + 2L,sessions.getMapper(QuotaLedgerMapper.class).selectCount(null));
                 throw new IllegalStateException("TEST_AFTER_REPLACEMENT_ADDON_PASS_MUTATIONS");
             }
             return inserted;
@@ -1245,7 +1432,7 @@ class SubscriptionPaymentRecoveryMysqlIT {
         if("concurrent".equals(order))concurrently(()->fixture.service().tryProcessEvent(oldEvent),()->fixture.service().tryProcessEvent(newEvent));
         else{assertTrue(fixture.service().tryProcessEvent("old_first".equals(order)?oldEvent:newEvent));assertTrue(fixture.service().tryProcessEvent("old_first".equals(order)?newEvent:oldEvent));}
         assertTrue(fixture.service().tryProcessEvent(oldEvent));assertTrue(fixture.service().tryProcessEvent(newEvent));
-        assertEquals(2,scalar("SELECT COUNT(*) FROM recharge_orders WHERE status='completed'"));assertEquals(4,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='plan_reset' AND invoice_id='in_replacement' AND subscription_id='sub_replacement'"));
+        assertEquals(2,scalar("SELECT COUNT(*) FROM recharge_orders WHERE status='completed'"));assertEquals(PLAN_FEATURE_COUNT,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='plan_reset' AND invoice_id='in_replacement' AND subscription_id='sub_replacement'"));
         assertEquals(2,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE action_type='END_STUDY_PASS'"));
         assertDualCashKeptNewMembership(orderNo);
         fixture.service().reconcile(1L);
@@ -1306,13 +1493,22 @@ class SubscriptionPaymentRecoveryMysqlIT {
             var root=session.getMapper(SubscriptionPaymentRecoveryMapper.class).selectById(1L);assertEquals("PAID",root.getStatus());assertEquals("GRANTED",root.getGrantState());assertEquals("in_test",root.getEntitlementInvoiceId());assertEquals(NOW.plusDays(28).plusMonths(1),root.getEntitlementEndAt());
             var user=session.getMapper(UserSubscriptionMapper.class).selectByUser("test_user");assertEquals("pro_monthly",user.getPlanCode());assertEquals(root.getEntitlementEndAt(),user.getCurrentPeriodEnd());
         }
-        assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders WHERE status='completed'"));assertEquals(4,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='plan_reset' AND invoice_id='in_test'"));org.mockito.Mockito.verify(fixture.stripe(),org.mockito.Mockito.never()).execute(org.mockito.ArgumentMatchers.any());
+        assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders WHERE status='completed'"));assertEquals(PLAN_FEATURE_COUNT,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='plan_reset' AND invoice_id='in_test'"));org.mockito.Mockito.verify(fixture.stripe(),org.mockito.Mockito.never()).execute(org.mockito.ArgumentMatchers.any());
+    }
+
+    private static void openReplacementWindow(Statement statement) throws SQLException {
+        // Checkout expiry uses real time even when the Stripe fixture runs on a frozen clock.
+        // Keep both clocks inside this test-only window. Other deadline tests retain the original cutoff.
+        statement.executeUpdate("""
+                UPDATE subscription_payment_recoveries SET protection_state='ACTIVE',
+                    deadline_at=GREATEST(deadline_at,DATE_ADD(NOW(), INTERVAL 1 DAY)) WHERE id=1
+                """);
     }
 
     private void prepareReplacement(PaymentFixture fixture,String orderNo)throws Exception{
         paymentReads(fixture.stripe(),java.util.Map.of("in_test",unpaidSnapshot()),false);
         try(Connection c=ds.getConnection();Statement q=c.createStatement()){
-            q.executeUpdate("UPDATE subscription_payment_recoveries SET protection_state='ACTIVE' WHERE id=1");
+            openReplacementWindow(q);
             q.executeUpdate("UPDATE user_subscriptions SET stripe_schedule_id='sched_old',grace_end_at='2026-12-10 10:00:00' WHERE id=1");
             insertAction(q,1,"replacement-retry",4);
         }
@@ -1349,8 +1545,8 @@ class SubscriptionPaymentRecoveryMysqlIT {
         org.mockito.Mockito.when(fixture.stripe().readCheckout("cs_replacement")).thenAnswer(call->{assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());return replacementSession(orderNo);});
     }
     private static void assertReplacementGranted(String orderNo)throws Exception{
-        assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders"));assertEquals(4,scalar("SELECT COUNT(*) FROM user_ai_quotas"));assertEquals(6,scalar("SELECT COUNT(*) FROM quota_ledger"));
-        assertEquals(4,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='plan_reset' AND invoice_id='in_replacement' AND subscription_id='sub_replacement' AND source_id='in_replacement'"));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders"));assertEquals(PLAN_FEATURE_COUNT,scalar("SELECT COUNT(*) FROM user_ai_quotas"));assertEquals(PLAN_FEATURE_COUNT + 2,scalar("SELECT COUNT(*) FROM quota_ledger"));
+        assertEquals(PLAN_FEATURE_COUNT,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='plan_reset' AND invoice_id='in_replacement' AND subscription_id='sub_replacement' AND source_id='in_replacement'"));
         assertEquals(1,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='addon_expired' AND source_id='2'"));
         assertEquals(1,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='addon_resume' AND subscription_id='sub_replacement' AND idempotency_key='replacement:"+orderNo+":addons'"));
         assertEquals(2,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE action_type='END_STUDY_PASS'"));
@@ -1370,7 +1566,7 @@ class SubscriptionPaymentRecoveryMysqlIT {
     @Test void concurrentReplacementReservationsCreateOnlyOneCheckoutAndCoverTheRetrySlot() throws Exception {
         var fixture=paymentFixture(false);var unpaid=unpaidSnapshot();paymentReads(fixture.stripe(),java.util.Map.of("in_test",unpaid),true);
         ((PaymentRecoveryProperties)org.springframework.test.util.ReflectionTestUtils.getField(fixture.service(),"config")).setAutomaticPayEnabled(true);
-        try(Connection c=ds.getConnection();Statement q=c.createStatement()){q.executeUpdate("UPDATE subscription_payment_recoveries SET protection_state='ACTIVE' WHERE id=1");insertAction(q,1,"retry-at-d28",4);q.executeUpdate("UPDATE subscription_payment_recovery_actions SET scheduled_at='2026-12-09 10:00:00',next_run_at='2026-12-09 10:00:00' WHERE id=1");}
+        try(Connection c=ds.getConnection();Statement q=c.createStatement()){openReplacementWindow(q);insertAction(q,1,"retry-at-d28",4);q.executeUpdate("UPDATE subscription_payment_recovery_actions SET scheduled_at='2026-12-09 10:00:00',next_run_at='2026-12-09 10:00:00' WHERE id=1");}
         ExecutorService pool=Executors.newFixedThreadPool(2);
         try{
             Callable<Boolean> first=()->reserveOne(fixture.service(),"replacement_a");Callable<Boolean> second=()->reserveOne(fixture.service(),"replacement_b");var a=pool.submit(first);var b=pool.submit(second);assertNotEquals(a.get(10,TimeUnit.SECONDS),b.get(10,TimeUnit.SECONDS));
@@ -1382,7 +1578,7 @@ class SubscriptionPaymentRecoveryMysqlIT {
     }
     @Test void anUnknownOrDispatchedRetryBlocksReplacementBeforeAnyOrderIsInserted() throws Exception {
         var fixture=paymentFixture(false);paymentReads(fixture.stripe(),java.util.Map.of("in_test",unpaidSnapshot()),false);
-        try(Connection c=ds.getConnection();Statement q=c.createStatement()){q.executeUpdate("UPDATE subscription_payment_recoveries SET protection_state='ACTIVE' WHERE id=1");insertAction(q,1,"inflight-retry",4);q.executeUpdate("UPDATE subscription_payment_recovery_actions SET status='DISPATCHING',lease_token='worker-pay',lease_until=NOW()+INTERVAL 2 MINUTE WHERE id=1");}
+        try(Connection c=ds.getConnection();Statement q=c.createStatement()){openReplacementWindow(q);insertAction(q,1,"inflight-retry",4);q.executeUpdate("UPDATE subscription_payment_recovery_actions SET status='DISPATCHING',lease_token='worker-pay',lease_until=NOW()+INTERVAL 2 MINUTE WHERE id=1");}
         assertFalse(reserveOne(fixture.service(),"must_not_reserve"));assertEquals(0,scalar("SELECT COUNT(*) FROM recharge_orders"));assertEquals(0,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_replacements"));assertEquals(0,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE action_type='CREATE_CHECKOUT'"));org.mockito.Mockito.verify(fixture.stripe(),org.mockito.Mockito.never()).execute(org.mockito.ArgumentMatchers.any());
     }
     @org.junit.jupiter.params.ParameterizedTest
@@ -1571,19 +1767,21 @@ class SubscriptionPaymentRecoveryMysqlIT {
     private static com.stripe.model.Event paidEvent(String invoice){return com.stripe.net.ApiResource.GSON.fromJson("{\"id\":\"evt_paid_"+invoice+"\",\"type\":\"invoice.paid\",\"data\":{\"object\":{\"id\":\""+invoice+"\",\"object\":\"invoice\",\"subscription\":\"sub_test\"}}}",com.stripe.model.Event.class);}
     private static void concurrently(Callable<Boolean> first,Callable<Boolean> second)throws Exception{ExecutorService pool=Executors.newFixedThreadPool(2);try{var a=pool.submit(first);var b=pool.submit(second);assertTrue(a.get(10,TimeUnit.SECONDS));assertTrue(b.get(10,TimeUnit.SECONDS));}finally{pool.shutdownNow();}}
     private static long scalar(String sql)throws Exception{try(Connection c=ds.getConnection();Statement q=c.createStatement();ResultSet r=q.executeQuery(sql)){assertTrue(r.next());return r.getLong(1);}}
+    // These fixtures wire the five SQL quota features. Simulation Lab has a separate ledger.
+    private static final int PLAN_FEATURE_COUNT = 5;
     private static long expectedPaidQuota(String feature) {
         return switch (feature) {
             case "task_create" -> 12L;
             case "ai_detection" -> 20000L;
             case "humanizer" -> 10000L;
-            case "note_infographic" -> 0L;
+            case "note_infographic", "exam_prep_infographic" -> 0L;
             default -> throw new AssertionError("Unexpected paid quota feature: " + feature);
         };
     }
     private static void assertGranted(String source,int orderCount,int anchorCount,boolean annual)throws Exception{
         assertEquals(1,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='addon_resume'"));
         assertEquals(1,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='addon_resume' AND source_type='subscription' AND source_id='sub_test' AND subscription_id='sub_test' AND idempotency_key='recovery:"+source+":addons'"));
-        assertEquals(orderCount,scalar("SELECT COUNT(*) FROM recharge_orders"));assertEquals(4,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='plan_reset'"));assertEquals(4,scalar("SELECT COUNT(*) FROM quota_ledger WHERE invoice_id='"+source+"'"));assertEquals(4,scalar("SELECT COUNT(*) FROM user_ai_quotas"));assertEquals(anchorCount,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE action_type='SHIFT_RENEWAL'"));
+        assertEquals(orderCount,scalar("SELECT COUNT(*) FROM recharge_orders"));assertEquals(PLAN_FEATURE_COUNT,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='plan_reset'"));assertEquals(PLAN_FEATURE_COUNT,scalar("SELECT COUNT(*) FROM quota_ledger WHERE invoice_id='"+source+"'"));assertEquals(PLAN_FEATURE_COUNT,scalar("SELECT COUNT(*) FROM user_ai_quotas"));assertEquals(anchorCount,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE action_type='SHIFT_RENEWAL'"));
         try(var session=factory.openSession(true)){
             var root=session.getMapper(SubscriptionPaymentRecoveryMapper.class).selectById(1L);assertEquals("PAID",root.getStatus());assertEquals("GRANTED",root.getGrantState());assertEquals(source,root.getEntitlementInvoiceId());assertEquals(NOW.plusDays(28),root.getEntitlementStartAt());assertEquals(annual?NOW.plusDays(28).plusYears(1):NOW.plusDays(28).plusMonths(1),root.getEntitlementEndAt());assertEquals(NOW.plusDays(28).plusMonths(1),root.getQuotaPeriodEndAt());
             var member=session.getMapper(UserSubscriptionMapper.class).selectByUser("test_user");

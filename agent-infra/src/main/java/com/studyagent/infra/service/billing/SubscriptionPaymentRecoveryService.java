@@ -939,7 +939,7 @@ public class SubscriptionPaymentRecoveryService {
         Map<String,Object> proof=new LinkedHashMap<>();proof.put("invoice_id",row.getStripeInvoiceId());proof.put("payment_intent_id",snapshot.invoice().getPaymentIntent());
         proof.put("charge_id",snapshot.charge()==null?null:snapshot.charge().getId());proof.put("paid_at",paidEpoch);proof.put("paid_at_source","invoice.status_transitions.paid_at");proof.put("amount_paid",snapshot.invoice().getAmountPaid());
         boolean cash=verifiedCash(snapshot);
-        if (switched(root) && row.getPaymentEvidence() != null) {
+        if (row.getPaymentEvidence() != null && (switched(root) || row.getPaymentEvidence().contains("\"refund_receipts\""))) {
             var prior = JsonParser.parseString(row.getPaymentEvidence()).getAsJsonObject();
             for (String key : List.of("payment_intent_id", "charge_id", "paid_at", "amount_paid")) {
                 String original = string(prior,key);
@@ -952,11 +952,7 @@ public class SubscriptionPaymentRecoveryService {
                 row.setPaidAt(local(epoch(prior.get("paid_at").getAsLong())));
         }
         row.setPaymentEvidence(JSON.toJson(proof));
-        // An invoice replay cannot supersede the refund receipts for an old, replaced contract.
-        if(!switched(root) && snapshot.charge()!=null && snapshot.charge().getAmountRefunded()!=null){
-            long refunded=Math.max(row.getRefundedAmountMinor()==null?0:row.getRefundedAmountMinor(),snapshot.charge().getAmountRefunded());row.setRefundedAmountMinor(refunded);
-            row.setRefundState(refunded<=0?"NONE":snapshot.charge().getAmount()!=null && refunded>=snapshot.charge().getAmount()?"FULL":"PARTIAL");
-        }
+        if (!switched(root)) reconcilePaidRefund(row, snapshot);
         if(snapshot.charge()!=null && Boolean.TRUE.equals(snapshot.charge().getDisputed())
                 && (row.getDisputeState()==null || "NONE".equals(row.getDisputeState())))row.setDisputeState("OPEN");
         recordPaidOrder(root,row,snapshot);
@@ -975,11 +971,23 @@ public class SubscriptionPaymentRecoveryService {
         if(!cash){review(root,"CASH_PAYMENT_UNVERIFIED");root.setGrantState("HELD");return;}
         if(!equivalentPaidLine(root,snapshot)){review(root,"PAID_CONTRACT_UNVERIFIED");root.setGrantState("HELD");return;}
         root.setEntitlementInvoiceId(row.getStripeInvoiceId());
-        if("PAYMENT_REFUNDED".equals(root.getCloseReason())&&"FULL".equals(row.getRefundState())){root.setStatus("CLOSING");root.setGrantState("HELD");return;}
+        if ("PAYMENT_REFUNDED".equals(root.getCloseReason())) {
+            root.setStatus("CLOSING");
+            root.setGrantState("HELD");
+            if (unresolvedRefund(row.getRefundState()) && !activeReview(root)) review(root,"RETURNED_REFUND");
+            return;
+        }
         root.setStatus("PAID");
         var openReplacement=replacements.selectActive(root.getStripeSubscriptionId());
         if(openReplacement!=null&&openReplacement.getCheckoutSessionId()!=null&&"OPEN".equals(openReplacement.getState()))
             addAction(root,"EXPIRE_CHECKOUT","recovery:"+root.getId()+":expire:"+openReplacement.getCheckoutSessionId(),openReplacement.getCheckoutSessionId(),Map.of(),null,Instant.now());
+        // Even while a refund is unresolved this invoice was paid. Retain its identity
+        // and expire a competing page before holding any new grant.
+        if (unresolvedRefund(row.getRefundState())) {
+            if (!"GRANTED".equals(root.getGrantState())) root.setGrantState("HELD");
+            if (!activeReview(root)) review(root, "PAYMENT_REFUND_" + row.getRefundState());
+            return;
+        }
         if(paidEpoch==null){root.setGrantState("HELD");review(root,"PAID_TIME_UNVERIFIED");return;}
         if("OPEN".equals(row.getDisputeState())||"LOST".equals(row.getDisputeState())||"FULL".equals(row.getRefundState())){root.setGrantState("HELD");review(root,"PAID_FINANCIAL_HOLD");return;}
         if("GRANTED".equals(root.getGrantState())){planRenewal(root,snapshot,renewalScopeKnown);return;}
@@ -2846,7 +2854,7 @@ public class SubscriptionPaymentRecoveryService {
         return "REPLACEMENT_PAID".equals(root.getCloseReason()) || "SWITCHED".equals(root.getStatus());
     }
 
-    private record RefundTotals(long confirmed, String state, Map<String,Long> succeeded, Map<String,Long> failed) {}
+    record RefundTotals(long confirmed, String state, Map<String,Long> succeeded, Map<String,Long> failed) {}
 
     // Read every page before taking the membership lock. The charge counter alone cannot
     // distinguish a completed refund from a pending or subsequently failed transfer.
@@ -2854,7 +2862,7 @@ public class SubscriptionPaymentRecoveryService {
         return confirmedRefunds(charge, expectedRefund, stripe.listChargeRefunds(charge.getId()));
     }
 
-    private RefundTotals confirmedRefunds(Charge charge, String expectedRefund, List<Refund> receipts) {
+    static RefundTotals confirmedRefunds(Charge charge, String expectedRefund, List<Refund> receipts) {
         var seen = new HashSet<String>();
         Map<String,Long> successful = new LinkedHashMap<>(), returned = new LinkedHashMap<>();
         long total = 0, inFlight = 0;
@@ -2919,7 +2927,51 @@ public class SubscriptionPaymentRecoveryService {
                 || order.getPriceCents().longValue() != snapshot.invoice().getAmountPaid()) throw incomplete(row.getStripeInvoiceId());
     }
 
-    private void applyOldRefund(SubscriptionPaymentRecoveryEntity row, RechargeOrderEntity order, RefundTotals totals) {
+    // All pages are fetched by the gateway before the membership lock is acquired.
+    private RefundTotals snapshotRefunds(SubscriptionRecoveryStripeGateway.Snapshot snapshot) {
+        Charge charge = snapshot.charge();
+        if (charge == null) return null;
+        var collection = charge.getRefunds();
+        boolean empty = collection == null || collection.getData() == null || collection.getData().isEmpty();
+        if (empty && !Boolean.TRUE.equals(charge.getRefunded())
+                && (charge.getAmountRefunded() == null || charge.getAmountRefunded() == 0)
+                && (collection == null || Boolean.FALSE.equals(collection.getHasMore()))) return null;
+        if (!empty && Boolean.FALSE.equals(collection.getHasMore()) && verifiedCash(snapshot)) {
+            try {
+                var totals = confirmedRefunds(charge, null, collection.getData());
+                if (!totals.failed().isEmpty()) return new RefundTotals(totals.confirmed(), "FAILED",
+                        totals.succeeded(), totals.failed());
+                return totals;
+            } catch (IllegalStateException inconsistent) {
+                // Hold this receipt for review without using the charge counter as cash.
+            }
+        }
+        return new RefundTotals(0, "UNVERIFIED", Map.of(), Map.of());
+    }
+
+    private static boolean unresolvedRefund(String state) {
+        return "PENDING".equals(state) || "FAILED".equals(state) || "UNVERIFIED".equals(state);
+    }
+
+    private void reconcilePaidRefund(SubscriptionPaymentRecoveryEntity row,
+                                     SubscriptionRecoveryStripeGateway.Snapshot snapshot) {
+        var totals = snapshotRefunds(snapshot);
+        if (totals == null) return;
+        if ("UNVERIFIED".equals(row.getRefundState()) && !"FAILED".equals(totals.state())) return;
+        if ("UNVERIFIED".equals(totals.state())) {
+            if (!"FULL".equals(row.getRefundState())) row.setRefundState("UNVERIFIED");
+            return;
+        }
+        try {
+            saveRefundEvidence(row, totals);
+        } catch (IllegalStateException conflict) {
+            // A stale snapshot cannot undo a confirmed refund or its subsequent return.
+            if (!"FULL".equals(row.getRefundState()) && !"FAILED".equals(row.getRefundState()))
+                row.setRefundState("UNVERIFIED");
+        }
+    }
+
+    private void saveRefundEvidence(SubscriptionPaymentRecoveryEntity row, RefundTotals totals) {
         var proof = JsonParser.parseString(row.getPaymentEvidence()).getAsJsonObject();
         long returned = 0;
         if (proof.has("refund_receipts")) {
@@ -2943,6 +2995,10 @@ public class SubscriptionPaymentRecoveryService {
         row.setPaymentEvidence(JSON.toJson(proof));
         row.setRefundedAmountMinor(totals.confirmed());
         row.setRefundState(totals.state());
+    }
+
+    private void applyOldRefund(SubscriptionPaymentRecoveryEntity row, RechargeOrderEntity order, RefundTotals totals) {
+        saveRefundEvidence(row, totals);
         order.setStatus(switch (totals.state()) {
             case "FULL" -> "refunded";
             case "PARTIAL" -> "partially_refunded";
@@ -2973,6 +3029,23 @@ public class SubscriptionPaymentRecoveryService {
         return true;
     }
 
+    private static boolean refundConflict(Event event, JsonObject object, Charge paid, Charge current) {
+        if (!Objects.equals(paid.getAmountRefunded(), current.getAmountRefunded())
+                || !Objects.equals(paid.getRefunded(), current.getRefunded())
+                || !Objects.equals(paid.getPaymentIntent(), current.getPaymentIntent())
+                || !Objects.equals(paid.getInvoice(), current.getInvoice())
+                || !Objects.equals(paid.getCustomer(), current.getCustomer())
+                || !Objects.equals(paid.getCurrency(), current.getCurrency())
+                || !Objects.equals(paid.getAmountCaptured(), current.getAmountCaptured())) return true;
+        if ("charge.refunded".equals(event.getType())) return paid.getRefunds() == null
+                || paid.getRefunds().getData() == null || paid.getRefunds().getData().isEmpty();
+        boolean failed = "refund.failed".equals(event.getType()) || "failed".equals(string(object,"status"))
+                || "canceled".equals(string(object,"status"));
+        return failed && paid.getRefunds().getData().stream().noneMatch(receipt -> receipt != null
+                && Objects.equals(receipt.getId(), string(object,"id"))
+                && ("failed".equals(receipt.getStatus()) || "canceled".equals(receipt.getStatus())));
+    }
+
     private boolean processFinancialEvent(Event event,JsonObject object){
         String chargeId=event.getType().equals("charge.refunded")?string(object,"id"):string(object,"charge");
         String invoiceId=string(object,"invoice");
@@ -2985,12 +3058,21 @@ public class SubscriptionPaymentRecoveryService {
         if (owned == null && refundEvent && holdUnsettledReplacement(invoice, event)) return true;
         var parent=owned==null?latestRoot(invoice.getSubscription()):owned.getOwnerRecoveryId()==null?owned:recoveries.selectById(owned.getOwnerRecoveryId());
         if(parent==null)return false;
-        if (refundObject && !switched(parent)) return false;
         var snapshot=stripe.readInvoice(invoice.getId());
         if(owned==null && !belongsToWindow(parent,snapshot))return false;
         if(!Objects.equals(parent.getStripeCustomerId(),snapshot.invoice().getCustomer()) || !Objects.equals(parent.getStripeSubscriptionId(),snapshot.invoice().getSubscription()))throw incomplete(invoice.getId());
         Charge charge=chargeId==null?snapshot.charge():stripe.readCharge(chargeId);
         Dispute dispute=event.getType().startsWith("charge.dispute.")?stripe.readDispute(string(object,"id")):null;
+        if (!switched(parent) && refundEvent) {
+            Charge paid = snapshot.charge();
+            if (!isPaid(snapshot) || !verifiedCash(snapshot) || charge == null || !paid.getId().equals(chargeId)
+                    || !paid.getId().equals(charge.getId())
+                    || (string(object,"payment_intent") != null && !paid.getPaymentIntent().equals(string(object,"payment_intent"))))
+                throw incomplete(invoice.getId());
+            if (refundObject && (paid.getRefunds() == null || paid.getRefunds().getData() == null
+                    || paid.getRefunds().getData().stream().noneMatch(item -> item != null
+                        && item.getId() != null && item.getId().equals(string(object,"id"))))) throw incomplete(invoice.getId());
+        }
         if (switched(parent)) {
             verifyOldCharge(parent, snapshot, charge, object, chargeId, invoice.getId(), refundObject);
             if (event.getType().startsWith("charge.dispute.") && (dispute == null
@@ -2999,6 +3081,7 @@ public class SubscriptionPaymentRecoveryService {
                     || (dispute.getPaymentIntent()!=null && !charge.getPaymentIntent().equals(dispute.getPaymentIntent()))))
                 throw incomplete(invoice.getId());
         }
+        boolean conflict = !switched(parent) && refundEvent && refundConflict(event, object, snapshot.charge(), charge);
         RefundTotals receipts = switched(parent) && refundEvent
                 ? confirmedRefunds(charge, refundObject ? string(object,"id") : null) : null;
         locked(parent.getId(),(user,root)->{
@@ -3008,7 +3091,10 @@ public class SubscriptionPaymentRecoveryService {
             if(row==null){insertChild(root,snapshot,event);row=recoveries.selectByInvoice(invoice.getId());}
             if(row==null || row!=root && !Objects.equals(row.getOwnerRecoveryId(),root.getId()))throw incomplete(invoice.getId());
             fillInvoice(row,snapshot);
-            if(!switched(root) && charge!=null){long refunded=Math.max(row.getRefundedAmountMinor()==null?0:row.getRefundedAmountMinor(),charge.getAmountRefunded()==null?0:charge.getAmountRefunded());row.setRefundedAmountMinor(refunded);row.setRefundState(refunded<=0?"NONE":charge.getAmount()!=null&&refunded>=charge.getAmount()?"FULL":"PARTIAL");}
+            if (conflict) {
+                row.setRefundState("UNVERIFIED");
+                if (!activeReview(root)) review(root, "REFUND_EVIDENCE_CONFLICT");
+            }
             if(dispute!=null){
                 String incoming="won".equals(dispute.getStatus())?"WON":"lost".equals(dispute.getStatus())?"LOST":"OPEN";
                 boolean same=Objects.equals(row.getLastDisputeId(),dispute.getId());
@@ -3029,13 +3115,22 @@ public class SubscriptionPaymentRecoveryService {
                         quota.pauseAddonsAt(user.getClerkUserId(),root.getStripeSubscriptionId(),"recovery:financial:"+event.getId(),requiredBusinessTime(snapshot));
                         if("FULL".equals(row.getRefundState())){root.setCloseReason("PAYMENT_REFUNDED");root.setStatus("CLOSING");root.setNextReconcileAt(DateTimeFormats.now());}
                     }
-                }else if(dispute!=null && currentRecovery(user,root) && "WON".equals(row.getDisputeState())&&root.getEntitlementStartAt()!=null&&root.getEntitlementEndAt()!=null&&!"FULL".equals(row.getRefundState())){
+                } else if (dispute != null && currentRecovery(user, root) && "WON".equals(row.getDisputeState())
+                        && "PAID".equals(root.getStatus()) && !"PAYMENT_REFUNDED".equals(root.getCloseReason())
+                        && root.getEntitlementStartAt() != null && root.getEntitlementEndAt() != null
+                        && !unresolvedRefund(row.getRefundState()) && !"FULL".equals(row.getRefundState())) {
                     root.setGrantState("GRANTED");var quota=quotaProvider.getIfAvailable();if(quota!=null&&Objects.equals(user.getStripeSubscriptionId(),root.getStripeSubscriptionId()))quota.resumeEligibleAddonsAt(user.getClerkUserId(),root.getStripeSubscriptionId(),"recovery:dispute-won:"+dispute.getId(),requiredBusinessTime(snapshot));
                 }
             }else review(root,"NON_ENTITLEMENT_PAYMENT_FINANCIAL_REVIEW");
             var order=orders.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>().eq(RechargeOrderEntity::getStripeInvoiceId,row.getStripeInvoiceId()).last("LIMIT 1 FOR UPDATE"));
-            if (switched(root)) verifyOldOrder(root, row, order, snapshot);
-            if (receipts != null) {
+            if (switched(root) || refundEvent) verifyOldOrder(root, row, order, snapshot);
+            if (!switched(root) && unresolvedRefund(row.getRefundState())) {
+                if (order != null && !"PENDING".equals(row.getRefundState())) {
+                    order.setStatus("review_required");
+                    order.setFailureReason("recovery_refund_" + row.getRefundState().toLowerCase(Locale.ROOT));
+                    orders.updateById(order);
+                }
+            } else if (receipts != null) {
                 applyOldRefund(row, order, receipts);
                 orders.updateById(order);
             } else if(order!=null && !(switched(root) && "review_required".equals(order.getStatus()))){
@@ -3104,7 +3199,10 @@ public class SubscriptionPaymentRecoveryService {
         if(insert){order=new RechargeOrderEntity();order.setOrderNo("recovery_pass_"+payment.invoice().getId());order.setOrderType("study_pass");order.setClerkUserId(root.getClerkUserId());order.setPackageCode(pass.getPassCode());}
         if(!Objects.equals(root.getClerkUserId(),order.getClerkUserId()) || !"study_pass".equals(order.getOrderType()))throw incomplete(payment.invoice().getId());
         if (!insert && CheckoutRefundEvidence.protectedReceipt(order)) return;
-        String incoming=payment.charge().getAmountRefunded()!=null && payment.charge().getAmountRefunded()>=payment.charge().getAmountCaptured()?"refunded":Boolean.TRUE.equals(payment.charge().getDisputed())?"disputed":"completed";
+        var totals = snapshotRefunds(payment);
+        String incoming = totals != null && "FULL".equals(totals.state()) ? "refunded"
+                : totals != null && unresolvedRefund(totals.state()) ? "review_required"
+                : Boolean.TRUE.equals(payment.charge().getDisputed()) ? "disputed" : "completed";
         if("refunded".equals(incoming) || !Set.of("refunded","partially_refunded","disputed").contains(Objects.toString(order.getStatus(),"")))order.setStatus(incoming);
         order.setCurrency(payment.invoice().getCurrency());order.setPriceCents(Math.toIntExact(payment.invoice().getAmountPaid()));order.setPaidAt(payment.invoice().getStatusTransitions()==null?null:local(epoch(payment.invoice().getStatusTransitions().getPaidAt())));
         order.setStripeInvoiceId(payment.invoice().getId());order.setStripeSubscriptionId(expectedSub);order.setStripePaymentIntentId(payment.invoice().getPaymentIntent());if(session!=null)order.setStripeSessionId(session.getId());order.setFailureReason("superseded_pass_paid_review");

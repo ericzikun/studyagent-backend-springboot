@@ -8,6 +8,7 @@ import com.studyagent.common.analytics.AnalyticsService;
 import com.stripe.Stripe;
 import com.stripe.exception.InvalidRequestException;
 import com.stripe.model.checkout.Session;
+import com.stripe.model.Charge;
 import com.stripe.model.Event;
 import com.stripe.model.Invoice;
 import com.stripe.model.Price;
@@ -5234,7 +5235,9 @@ class StripeBillingWebhookServiceTest {
         processing.setAttemptCount(1);
         when(webhookEventMapper.selectById(event.getId()))
                 .thenReturn(null, received, processing);
-        when(transactionManager.getTransaction(any())).thenReturn(transactionStatus);
+        if (!"charge.refunded".equals(event.getType())) {
+            when(transactionManager.getTransaction(any())).thenReturn(transactionStatus);
+        }
         List<Object> updateValues = new ArrayList<>();
         when(webhookEventMapper.update(isNull(), any())).thenAnswer(invocation -> {
             LambdaUpdateWrapper<?> wrapper = invocation.getArgument(1);
@@ -5332,6 +5335,17 @@ class StripeBillingWebhookServiceTest {
     }
 
     private void invokeHandle(StripeBillingWebhookService service, Event event) throws Exception {
+        if ("charge.refunded".equals(event.getType())) {
+            // These unit fixtures exercise the local application step. Receipt verification
+            // runs through the public inbox in SubscriptionPaymentRecoveryMysqlIT.
+            var charge = com.stripe.net.ApiResource.GSON.fromJson(
+                    event.getDataObjectDeserializer().getRawJson(), Charge.class);
+            var apply = StripeBillingWebhookService.class.getDeclaredMethod(
+                    "handleChargeRefunded", String.class, Charge.class);
+            apply.setAccessible(true);
+            apply.invoke(service, event.getId(), charge);
+            return;
+        }
         var method = StripeBillingWebhookService.class.getDeclaredMethod("handle", Event.class);
         method.setAccessible(true);
         method.invoke(service, event);

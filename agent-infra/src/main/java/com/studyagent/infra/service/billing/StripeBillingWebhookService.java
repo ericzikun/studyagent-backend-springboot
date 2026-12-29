@@ -177,6 +177,9 @@ public class StripeBillingWebhookService {
     private SubscriptionPaymentRecoveryService paymentRecoveryService;
 
     @org.springframework.beans.factory.annotation.Autowired
+    private SubscriptionRecoveryStripeGateway refundGateway;
+
+    @org.springframework.beans.factory.annotation.Autowired
     private CheckoutCreationGuard checkoutGuard;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -248,15 +251,19 @@ public class StripeBillingWebhookService {
         try {
             Event event = validatedDelivery(row, delivery);
             if (paymentRecoveryService == null || !paymentRecoveryService.tryProcessEvent(event)) {
+                VerifiedRefund refund = prepareRefund(event);
                 TransactionTemplate transaction = new TransactionTemplate(transactionManager);
-                if (PAID_INVOICE_EVENTS.contains(event.getType()) || "invoice.payment_failed".equals(event.getType())
+                if (refund != null || PAID_INVOICE_EVENTS.contains(event.getType()) || "invoice.payment_failed".equals(event.getType())
                         || "invoice.payment_action_required".equals(event.getType()) || "checkout.session.expired".equals(event.getType())) {
                     // Invoices must see the order, quota and ledger committed during a user lock wait.
                     // On expiry, deleting an absent attempt under REPEATABLE READ can gap-lock
                     // a different checkout's independent INSERT, even for an unrelated user.
                     transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
                 }
-                transaction.executeWithoutResult(status -> handle(event));
+                transaction.executeWithoutResult(status -> {
+                    if (refund != null) applyVerifiedRefund(event.getId(), refund);
+                    else handle(event);
+                });
             }
             return markSucceeded(row, attempt);
         } catch (ReviewRequiredException e) {
@@ -352,9 +359,7 @@ public class StripeBillingWebhookService {
                     throw new ReviewRequiredException("Verify unsuccessful refund: " + resolveObjectId(event));
                 }
             }
-            case "charge.refunded" -> handleChargeRefunded(
-                    event.getId(),
-                    resolveRequired(event, Charge.class));
+            case "charge.refunded" -> throw new IllegalStateException("Missing verified refund");
             case "charge.dispute.created", "charge.dispute.funds_withdrawn",
                     "charge.dispute.funds_reinstated", "charge.dispute.closed" ->
                     handleChargeDispute(
@@ -368,6 +373,101 @@ public class StripeBillingWebhookService {
                             resolveRequired(event, CreditNote.class));
             default -> log.info("Ignored Stripe billing event: {}", event.getType());
         }
+    }
+
+    private record VerifiedRefund(Charge charge, RechargeOrderEntity order, Set<String> receipts) {}
+
+    // A pending transfer can already set charge.refunded=true. Never decide entitlement
+    // from that counter alone. Read all receipts before opening the local transaction.
+    private VerifiedRefund prepareRefund(Event event) {
+        boolean primary = "charge.refunded".equals(event.getType());
+        if (!primary && !"refund.updated".equals(event.getType())
+                && !"charge.refund.updated".equals(event.getType())) return null;
+        JsonObject raw = invoiceEventData(event);
+        if (!primary && !"succeeded".equals(readString(raw, "status"))) return null;
+        String id = readString(raw, primary ? "id" : "charge");
+        String payment = readString(raw, "payment_intent");
+        String currency = readString(raw, "currency");
+        if (!hasText(id) || !hasText(payment)) throw new ReviewRequiredException("Unbound refund event");
+        Charge original = primary ? resolveRequired(event, Charge.class) : null;
+        RechargeOrderEntity sale = primary ? resolveRefundOrder(original) : null;
+        if (!hasText(currency)) throw new ReviewRequiredException("Refund currency missing: " + id);
+        Charge charge = refundGateway.readCharge(id);
+        if (charge == null || !id.equals(charge.getId()) || !payment.equals(charge.getPaymentIntent())
+                || !currency.equalsIgnoreCase(charge.getCurrency()) || !"succeeded".equals(charge.getStatus())
+                || !Boolean.TRUE.equals(charge.getCaptured()) || !Boolean.TRUE.equals(charge.getPaid())
+                || charge.getAmount() == null || charge.getAmount() <= 0
+                || !charge.getAmount().equals(charge.getAmountCaptured())
+                || (primary && (!charge.getAmount().equals(original.getAmount())
+                    || original.getAmountRefunded() == null || original.getAmountRefunded() <= 0
+                    || original.getAmountRefunded() > charge.getAmount()
+                    || (hasText(original.getInvoice()) && !original.getInvoice().equals(charge.getInvoice()))
+                    || !Objects.equals(charge.getCustomer(), original.getCustomer())))) {
+            throw new ReviewRequiredException("Refund charge mismatch: " + id);
+        }
+        if (!primary) sale = resolveRefundOrder(charge);
+        if (sale.getId() == null || !hasText(sale.getClerkUserId()) || !matchesCharge(sale, charge)) {
+            throw new ReviewRequiredException("Refund sale mismatch: " + id);
+        }
+        var receipts = refundGateway.listChargeRefunds(id);
+        String expected = primary ? null : resolveObjectId(event);
+        SubscriptionPaymentRecoveryService.RefundTotals totals;
+        try {
+            totals = SubscriptionPaymentRecoveryService.confirmedRefunds(charge, expected, receipts);
+        } catch (IllegalStateException inconsistent) {
+            throw new ReviewRequiredException("Conflicting refund receipts: " + id);
+        }
+        if (!totals.failed().isEmpty() || (!primary && !Objects.equals(
+                totals.succeeded().get(expected), readLong(raw,"amount")))) {
+            throw new ReviewRequiredException("Verify failed or changed refund: " + id);
+        }
+        if ("PENDING".equals(totals.state())) {
+            throw new IllegalStateException("Refund still pending: " + id);
+        }
+        if (totals.confirmed() <= 0 || !Objects.equals(charge.getAmountRefunded(), totals.confirmed())
+                || !Objects.equals(charge.getRefunded(), "FULL".equals(totals.state()))) {
+            throw new ReviewRequiredException("Unverified refund total: " + id);
+        }
+        return new VerifiedRefund(charge, sale, Set.copyOf(totals.succeeded().keySet()));
+    }
+
+    private void applyVerifiedRefund(String eventId, VerifiedRefund evidence) {
+        var sale = evidence.order();
+        var charge = evidence.charge();
+        var owner = userSubscriptionMapper.selectByUserForUpdate(sale.getClerkUserId());
+        var current = rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getId, sale.getId()).last("LIMIT 1 FOR UPDATE"));
+        if (current == null || !Objects.equals(current.getClerkUserId(), sale.getClerkUserId())
+                || !Objects.equals(current.getOrderType(), sale.getOrderType())
+                || !matchesCharge(current, charge)
+                || (owner != null && hasText(owner.getStripeCustomerId()) && hasText(charge.getCustomer())
+                    && !owner.getStripeCustomerId().equals(charge.getCustomer()))
+                || (hasText(current.getStripeInvoiceId()) && hasText(charge.getInvoice())
+                    && !current.getStripeInvoiceId().equals(charge.getInvoice()))
+                || !Objects.equals(current.getStripeSubscriptionId(), sale.getStripeSubscriptionId())
+                || !Objects.equals(current.getStripeInvoiceId(), sale.getStripeInvoiceId())
+                || !Objects.equals(resolveRefundOrder(charge).getId(), current.getId())) {
+            throw new ReviewRequiredException("Refund order changed: " + charge.getId());
+        }
+        // Stripe was read before taking this lock. A failure for one of the very
+        // same refunds may have arrived since, even while this event was in flight.
+        var conflicts = webhookEventMapper.selectList(new LambdaQueryWrapper<StripeWebhookEventEntity>()
+                .ne(StripeWebhookEventEntity::getEventId, eventId)
+                .and(scope -> scope
+                        .and(q -> q.in(StripeWebhookEventEntity::getObjectId, evidence.receipts())
+                                .in(StripeWebhookEventEntity::getEventType, "refund.failed", "refund.created",
+                                        "refund.updated", "charge.refund.updated")
+                                .and(s -> s.eq(StripeWebhookEventEntity::getEventType, "refund.failed")
+                                        .or().eq(StripeWebhookEventEntity::getStatus, "review_required")))
+                        .or(q -> q.eq(StripeWebhookEventEntity::getObjectId, charge.getId())
+                                .eq(StripeWebhookEventEntity::getEventType, "charge.refunded")
+                                .eq(StripeWebhookEventEntity::getStatus, "review_required")))
+                .last("LIMIT 1 FOR UPDATE"));
+        if (!conflicts.isEmpty()) {
+            throw new ReviewRequiredException("Newer refund conflict: " + charge.getId());
+        }
+        if ("refunded".equals(current.getStatus())) return;
+        handleChargeRefunded(eventId, charge);
     }
 
     private void handleChargeRefunded(String stripeEventId, Charge charge) {

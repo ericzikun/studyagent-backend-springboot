@@ -149,6 +149,55 @@ class PaymentDomainServiceImplTest {
         };
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"payment","subscription","missing","no_time","zero",
+            "unpaid","out_of_band","wrong_invoice","wrong_pi","wrong_customer","wrong_currency","wrong_amount","wrong_subscription",
+            "before_creation","wrong_local_pi","wrong_local_session","wrong_local_invoice","wrong_local_subscription"})
+    void displaysOnlyThePaidTimeOfThisCheckout(String kind) {
+        boolean recurring = kind.equals("subscription") || kind.endsWith("_subscription");
+        var order = new RechargeOrderEntity();
+        order.setClerkUserId("user_paid");
+        order.setStripeSessionId("wrong_local_session".equals(kind) ? "cs_other" : "cs_paid");
+        order.setStripePaymentIntentId("wrong_local_pi".equals(kind) ? "pi_other" : "pi_paid");
+        order.setStripeInvoiceId("wrong_local_invoice".equals(kind) ? "in_other" : "in_paid");
+        if (recurring) order.setStripeSubscriptionId("wrong_local_subscription".equals(kind) ? "sub_other" : "sub_paid");
+        when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(order);
+        var receipt = com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"in_paid","object":"invoice","payment_intent":"pi_paid","amount_paid":599,"amount_remaining":0,
+                 "currency":"sgd","customer":"cus_paid","status":"paid","paid":true,"status_transitions":{"paid_at":1700000300}}
+                """,com.stripe.model.Invoice.class);
+        if (recurring) receipt.setSubscription("sub_paid");
+        var session = new Session();
+        session.setId("cs_paid"); session.setStatus("complete"); session.setPaymentStatus("paid");
+        session.setMode(recurring ? "subscription" : "payment"); session.setCustomer("cus_paid");
+        session.setCreated(1700000000L); session.setCurrency("sgd"); session.setAmountTotal(599L);
+        session.setMetadata(java.util.Map.of("clerk_user_id","user_paid"));
+        if (recurring) session.setSubscription("sub_paid"); else session.setPaymentIntent("pi_paid");
+        session.setInvoiceObject(receipt);
+        switch (kind) {
+            case "missing" -> session.setInvoice(null);
+            case "no_time" -> receipt.setStatusTransitions(null);
+            case "zero" -> { session.setAmountTotal(0L); receipt.setAmountPaid(0L); }
+            case "unpaid" -> session.setPaymentStatus("unpaid");
+            case "out_of_band" -> receipt.setPaidOutOfBand(true);
+            case "wrong_invoice" -> receipt.setId("in_other");
+            case "wrong_pi" -> receipt.setPaymentIntent("pi_other");
+            case "wrong_customer" -> receipt.setCustomer("cus_other");
+            case "wrong_currency" -> receipt.setCurrency("usd");
+            case "wrong_amount" -> receipt.setAmountPaid(500L);
+            case "wrong_subscription" -> receipt.setSubscription("sub_other");
+            case "before_creation" -> receipt.getStatusTransitions().setPaidAt(1699999999L);
+        }
+        var service = new PaymentDomainServiceImpl(aiFeaturePackageMapper, rechargeOrderMapper,
+                org.mockito.Mockito.mock(com.studyagent.infra.service.billing.BillingPricingService.class),
+                org.mockito.Mockito.mock(com.studyagent.service.domain.user.ClerkClient.class)) {
+            @Override Session retrieveStripeCheckoutSession(String id) { return session; }
+        };
+        var result = service.getSessionStatus("cs_paid");
+        assertEquals(1700000000L, result.getCreatedAt());
+        assertEquals(("payment".equals(kind) || "subscription".equals(kind)) ? 1700000300L : null, result.getPaidAt());
+    }
+
     @Test
     void sessionStatusReturnsAuthoritativeStudyPassPurchaseType() {
         PaymentDomainServiceImpl service = new PaymentDomainServiceImpl(aiFeaturePackageMapper, rechargeOrderMapper,

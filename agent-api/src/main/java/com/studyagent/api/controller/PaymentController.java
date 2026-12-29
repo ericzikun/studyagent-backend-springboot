@@ -314,6 +314,7 @@ public class PaymentController {
             data.put("amountTotal", result.getAmountTotal());
             data.put("currency", result.getCurrency());
             data.put("createdAt", result.getCreatedAt());
+            data.put("paidAt", result.getPaidAt());
             return Result.success(data);
         } catch (PaymentDomainException e) {
             if ("STRIPE_ERROR".equals(e.getCode())) {

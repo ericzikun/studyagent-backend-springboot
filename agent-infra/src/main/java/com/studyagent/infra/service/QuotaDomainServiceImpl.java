@@ -487,6 +487,7 @@ public class QuotaDomainServiceImpl implements QuotaDomainService {
         long addToPlan = 0L;
         long addToPaid = 0L;
         List<QuotaLedgerAllocationEntity> refundAllocations = new ArrayList<>();
+        List<Map<String, Long>> addonAdjustments = new ArrayList<>();
         if (allocations == null || allocations.isEmpty()) {
             JsonObject obj = parseBizContext(consumeLedger.getBizContext());
             addToFree = obj != null && obj.has("from_free_amount") ? obj.get("from_free_amount").getAsLong() : 0L;
@@ -542,12 +543,14 @@ public class QuotaDomainServiceImpl implements QuotaDomainService {
                                 allocationAmount,
                                 now));
                     }
-                    case POOL_TYPE_ADDON, POOL_TYPE_COMPENSATION -> refundAllocations.add(
-                            restoreAddonGrantOrCompensate(
-                                    consumeLedger.getClerkUserId(),
-                                    consumeLedger.getFeatureCode(),
-                                    allocation,
-                                    now));
+                    case POOL_TYPE_ADDON, POOL_TYPE_COMPENSATION -> {
+                        var restored = restoreAddonGrantOrCompensate(consumeLedger.getClerkUserId(),
+                                consumeLedger.getFeatureCode(), allocation, now, addonAdjustments);
+                        long credited = restored == null ? 0L : restored.getAmount();
+                        refundAmount -= allocationAmount - credited;
+                        if (refundAmount < 0) throw new IllegalStateException("Refund exceeds debit: " + ledgerId);
+                        if (restored != null) refundAllocations.add(restored);
+                    }
                     default -> log.warn("Unknown allocation pool type on refund: ledgerId={}, poolType={}",
                             ledgerId, allocation.getPoolType());
                 }
@@ -569,12 +572,14 @@ public class QuotaDomainServiceImpl implements QuotaDomainService {
         ctx.put("refund_reason", reason);
         ctx.put("original_ledger_id", ledgerId);
         ctx.put("refunded", refundAmount);
+        if (!addonAdjustments.isEmpty()) ctx.put("addon_refund_adjustments", addonAdjustments);
 
         QuotaLedgerEntity refundLedger = new QuotaLedgerEntity();
         refundLedger.setLedgerNo(generateLedgerNo());
         refundLedger.setClerkUserId(consumeLedger.getClerkUserId());
         refundLedger.setFeatureCode(consumeLedger.getFeatureCode());
         refundLedger.setLedgerType(LEDGER_TYPE_REFUND);
+        // A return fully offset by a cash refund still needs the original idempotency key.
         refundLedger.setAmount(refundAmount);
         refundLedger.setSourceType(consumeLedger.getSourceType());
         refundLedger.setSourceId(consumeLedger.getSourceId());
@@ -588,10 +593,16 @@ public class QuotaDomainServiceImpl implements QuotaDomainService {
         refundLedger.setPaidBalanceAfter(displayPaidAfter);
         refundLedger.setBizContext(GSON.toJson(ctx));
         refundLedger.setCreatedAt(now);
-        quotaLedgerMapper.insert(refundLedger);
+        int inserted = quotaLedgerMapper.insert(refundLedger);
+        if (!addonAdjustments.isEmpty() && (inserted != 1 || refundLedger.getId() == null)) {
+            throw new IllegalStateException("Missing adjusted refund ledger: " + ledgerId);
+        }
         for (QuotaLedgerAllocationEntity allocation : refundAllocations) {
             allocation.setQuotaLedgerId(refundLedger.getId());
-            quotaLedgerAllocationMapper.insert(allocation);
+            int allocated = quotaLedgerAllocationMapper.insert(allocation);
+            if (!addonAdjustments.isEmpty() && allocated != 1) {
+                throw new IllegalStateException("Missing adjusted refund allocation: " + ledgerId);
+            }
         }
 
         log.info("额度回滚: ledger_id={}, clerk_user_id={}, feature={}, amount={}, reason={}",
@@ -1189,7 +1200,8 @@ public class QuotaDomainServiceImpl implements QuotaDomainService {
             String clerkUserId,
             String featureCode,
             QuotaLedgerAllocationEntity allocation,
-            LocalDateTime now) {
+            LocalDateTime now,
+            List<Map<String, Long>> adjustments) {
         if (allocation.getGrantId() == null) {
             log.warn("Skip add-on refund allocation without grant id: ledgerAllocationId={}", allocation.getId());
             return createCompensationGrant(clerkUserId, featureCode, allocation.getAmount(), now);
@@ -1199,20 +1211,52 @@ public class QuotaDomainServiceImpl implements QuotaDomainService {
             log.warn("Skip add-on refund allocation because grant missing: grantId={}", allocation.getGrantId());
             return createCompensationGrant(clerkUserId, featureCode, allocation.getAmount(), now);
         }
-        if (isAllocationExpired(allocation, now)
+        long amount = allocation.getAmount();
+        long reversed = grant.getReversedAmount() == null ? 0L : grant.getReversedAmount();
+        long debt = grant.getQuotaDebtAmount() == null ? 0L : grant.getQuotaDebtAmount();
+        boolean fullyRefunded = "refunded".equals(grant.getStatus())
+                || (reversed > 0 && grant.getInitialAmount() != null && reversed >= grant.getInitialAmount());
+        boolean adjusted = fullyRefunded || reversed > 0 || debt > 0;
+        if (adjusted) {
+            if (!allocation.getGrantId().equals(grant.getId()) || !clerkUserId.equals(grant.getClerkUserId())
+                    || !featureCode.equals(grant.getFeatureCode()) || !POOL_TYPE_ADDON.equals(grant.getGrantType())) {
+                throw new IllegalStateException("Refunded add-on allocation mismatch: " + allocation.getGrantId());
+            }
+            // Only this allocation can settle this grant's shortfall. A full cash refund
+            // can never issue quota again, including through the expiry compensation path.
+            long offset = Math.min(amount, Math.max(0L, debt));
+            amount = fullyRefunded ? 0L : amount - offset;
+            adjustments.add(Map.of("grant_id", grant.getId(), "allocated", allocation.getAmount(),
+                    "debt_offset", offset, "restored", amount));
+            if (offset > 0) grant.setQuotaDebtAmount(debt - offset);
+            if (fullyRefunded) {
+                if (offset > 0 || !"refunded".equals(grant.getStatus())) {
+                    grant.setStatus("refunded");
+                    grant.setUpdatedAt(now);
+                    updateAddonGrantOrThrow(grant, "settle fully refunded add-on");
+                }
+                return null;
+            }
+        }
+        if (isAllocationExpired(allocation, now) || (adjusted && "expired".equals(grant.getStatus()))
                 || (grant.getExpiresAt() != null && !grant.getExpiresAt().isAfter(now))) {
             grant.setStatus("expired");
             grant.setUpdatedAt(now);
             updateAddonGrantOrThrow(grant, "expire refunded add-on grant");
-            return createCompensationGrant(clerkUserId, featureCode, allocation.getAmount(), now);
+            return amount == 0 ? null : createCompensationGrant(clerkUserId, featureCode, amount, now);
         }
-        long currentRemaining = grant.getRemainingAmount() != null ? grant.getRemainingAmount() : 0L;
-        grant.setRemainingAmount(currentRemaining + allocation.getAmount());
-        grant.setStatus("active");
-        grant.setPausedAt(null);
+        if (amount > 0) {
+            long currentRemaining = grant.getRemainingAmount() != null ? grant.getRemainingAmount() : 0L;
+            grant.setRemainingAmount(currentRemaining + amount);
+            // A task can span several packs. Its return cannot lift a separate payment hold.
+            if (!"paused".equals(grant.getStatus()) && !"disputed".equals(grant.getStatus())) {
+                grant.setStatus("active");
+                grant.setPausedAt(null);
+            }
+        }
         grant.setUpdatedAt(now);
         updateAddonGrantOrThrow(grant, "restore add-on grant");
-        return newAllocation(grant.getGrantType(), grant.getId(), allocation.getAmount(), now, grant.getExpiresAt());
+        return amount == 0 ? null : newAllocation(grant.getGrantType(), grant.getId(), amount, now, grant.getExpiresAt());
     }
 
     private QuotaLedgerAllocationEntity createCompensationGrant(

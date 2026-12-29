@@ -243,12 +243,15 @@ public class PaymentDomainServiceImpl implements PaymentDomainService {
                 .currency(session.getCurrency())
                 .customerEmail(session.getCustomerDetails() != null ? session.getCustomerDetails().getEmail() : null)
                 .createdAt(session.getCreated())
+                .paidAt(com.studyagent.infra.service.billing.CheckoutPaymentTime.verifiedSeconds(
+                        sessionId, session, localOrder, session.getInvoiceObject()))
                 .clerkUserId(verifiedOwner)
                 .build();
     }
 
     Session retrieveStripeCheckoutSession(String sessionId) throws StripeException {
-        return Session.retrieve(sessionId);
+        return Session.retrieve(sessionId, com.stripe.param.checkout.SessionRetrieveParams.builder()
+                .addExpand("invoice").build(), null);
     }
 
     private static boolean hasText(String value) {

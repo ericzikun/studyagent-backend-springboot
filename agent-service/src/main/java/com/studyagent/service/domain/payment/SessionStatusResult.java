@@ -23,5 +23,7 @@ public class SessionStatusResult {
     private String currency;
     private String customerEmail;
     private Long createdAt;
+    /** Confirmed payment time, in Unix seconds. Absent when payment cannot be dated. */
+    private Long paidAt;
     private String clerkUserId;
 }

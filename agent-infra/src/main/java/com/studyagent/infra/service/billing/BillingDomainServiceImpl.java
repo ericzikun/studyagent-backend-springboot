@@ -107,6 +107,9 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private SubscriptionPaymentRecoveryMapper subscriptionPaymentRecoveryMapper;
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.studyagent.infra.mapper.StripeWebhookEventMapper studyPaymentEvents;
+
     private static final Set<String> BLOCKING_SUBSCRIPTION_STATUSES = Set.of(
             "active", "trialing", "past_due", "unpaid", "incomplete", "paused"
     );
@@ -1852,6 +1855,43 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public boolean syncStudyPassSubscription(String subscriptionId, String paidInvoiceId) {
+        return syncStudyPassSubscription(subscriptionId, paidInvoiceId, null);
+    }
+
+    static final class StudyPaymentCheckRequired extends RuntimeException {
+        final String subscriptionId;
+        final String invoiceId;
+        final String payment;
+        StudyPaymentCheckRequired(com.stripe.model.Invoice invoice) {
+            subscriptionId = invoice.getSubscription();
+            invoiceId = invoice.getId();
+            payment = invoice.getPaymentIntent();
+        }
+    }
+
+    static final class StudyPaymentReviewRequired extends RuntimeException {
+        StudyPaymentReviewRequired(String invoiceId) {
+            super("Unverified or refunded Study Pass payment for " + invoiceId);
+        }
+    }
+
+    private void requireStudyPayment(com.stripe.model.Invoice invoice, String checkedPayment) {
+        if (!hasText(invoice.getPaymentIntent())) {
+            // Only a genuine zero-total invoice can settle without a payment.
+            if (checkedPayment == null && Long.valueOf(0L).equals(invoice.getAmountPaid())
+                    && Long.valueOf(0L).equals(invoice.getTotal())
+                    && !studyPaymentEvents.hasInvoiceRefund(invoice.getId(), null)) return;
+            throw new StudyPaymentReviewRequired(invoice.getId());
+        }
+        if (checkedPayment == null) throw new StudyPaymentCheckRequired(invoice);
+        if (!checkedPayment.equals(invoice.getPaymentIntent())
+                || studyPaymentEvents.hasInvoiceRefund(invoice.getId(), checkedPayment))
+            throw new StudyPaymentReviewRequired(invoice.getId());
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public boolean syncStudyPassSubscription(String subscriptionId, String paidInvoiceId, String checkedPaymentIntentId) {
         try {
             Subscription probe = retrieveStudySubscription(subscriptionId);
             if (probe.getMetadata() == null || !"study_pass".equals(probe.getMetadata().get("purchase_type"))) return false;
@@ -1861,7 +1901,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             UserSubscriptionEntity member = userSubscriptionMapper.selectByUserForUpdate(user);
             if (member == null) throw new IllegalStateException("Study Pass owner lock unavailable");
             Subscription remote = retrieveStudySubscription(subscriptionId);
-            if (!user.equals(remote.getMetadata().get("clerk_user_id"))
+            if (!subscriptionId.equals(remote.getId()) || !user.equals(remote.getMetadata().get("clerk_user_id"))
                     || !remote.getCustomer().equals(member.getStripeCustomerId())) {
                 throw new IllegalStateException("Study Pass subscription owner mismatch");
             }
@@ -1875,28 +1915,33 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             pass.setStripeSubscriptionId(subscriptionId);
             pass.setCancelAtPeriodEnd(Boolean.TRUE.equals(remote.getCancelAtPeriodEnd()));
             com.stripe.model.Invoice invoice = hasText(paidInvoiceId) ? retrieveStudyInvoice(paidInvoiceId) : null;
+            if (hasText(paidInvoiceId) && (invoice == null || !paidInvoiceId.equals(invoice.getId())
+                    || (hasText(invoice.getCustomer()) && !remote.getCustomer().equals(invoice.getCustomer()))))
+                throw new StudyPaymentReviewRequired(paidInvoiceId);
             if (invoice != null && (!Boolean.TRUE.equals(invoice.getPaid()) || !subscriptionId.equals(invoice.getSubscription()))) {
                 throw new IllegalStateException("Study Pass invoice is not paid for this subscription");
             }
             // A late first payment from a replaced checkout is refunded, even if
             // subscription.created already marked its reservation superseded.
             if (List.of("superseded", "refunded").contains(pass.getStatus()) || hasStudyMembership(member)) {
+                RechargeOrderEntity receipt = invoice == null ? null : recordStudyInvoice(pass, invoice);
+                boolean refundFirst = receipt != null && pass.getLastPaidInvoiceId() == null
+                        && "completed".equals(receipt.getStatus());
+                if (refundFirst) requireStudyPayment(invoice, checkedPaymentIntentId);
                 cancelStudyStripe(subscriptionId, false);
-                if (invoice != null) {
-                    RechargeOrderEntity receipt = recordStudyInvoice(pass, invoice);
-                    if (pass.getLastPaidInvoiceId() == null && "completed".equals(receipt.getStatus())) {
-                        String review;
-                        try {
-                            var refund = refundConflictingStudyInvoice(invoice, subscriptionId);
-                            review = CheckoutRefundEvidence.reviewReason(refund, invoice.getPaymentIntent(),
-                                    invoice.getAmountPaid(),invoice.getCurrency());
-                        } catch (StripeException unknown) {
-                            review = "checkout_refund_unconfirmed:" + unknown.getClass().getSimpleName();
-                        }
-                        receipt.setStatus(review == null ? "refunded" : "review_required");
-                        receipt.setFailureReason(review == null ? "study_pass_replaced_before_payment" : review);
-                        rechargeOrderMapper.updateById(receipt);
+                // A fully discounted first invoice has no money to return.
+                if (refundFirst && invoice.getAmountPaid() > 0) {
+                    String review;
+                    try {
+                        var refund = refundConflictingStudyInvoice(invoice, subscriptionId);
+                        review = CheckoutRefundEvidence.reviewReason(refund, invoice.getPaymentIntent(),
+                                invoice.getAmountPaid(),invoice.getCurrency());
+                    } catch (StripeException unknown) {
+                        review = "checkout_refund_unconfirmed:" + unknown.getClass().getSimpleName();
                     }
+                    receipt.setStatus(review == null ? "refunded" : "review_required");
+                    receipt.setFailureReason(review == null ? "study_pass_replaced_before_payment" : review);
+                    rechargeOrderMapper.updateById(receipt);
                 }
                 if (!"refunded".equals(pass.getStatus())) pass.setStatus("superseded");
                 pass.setExpiresAt(LocalDateTime.now());
@@ -1929,6 +1974,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 RechargeOrderEntity receipt = recordStudyInvoice(pass, invoice);
                 if ("completed".equals(receipt.getStatus())
                         && !"canceled".equals(remote.getStatus()) && end.isAfter(pass.getExpiresAt())) {
+                    requireStudyPayment(invoice, checkedPaymentIntentId);
                     pass.setStartedAt(start);
                     pass.setExpiresAt(end);
                     pass.setLastPaidInvoiceId(invoice.getId());

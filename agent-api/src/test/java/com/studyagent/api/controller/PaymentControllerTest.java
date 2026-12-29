@@ -79,9 +79,10 @@ class PaymentControllerTest {
     void replacementStatusReturnsTrustedRecoveryContextAfterBrowserStorageExpires() {
         when(paymentDomainService.getSessionStatus("cs_91")).thenReturn(SessionStatusResult.builder()
                 .sessionId("cs_91").clerkUserId("user_a").purchaseType("subscription_replacement")
-                .recoveryId("91").orderNo("order_91").targetPlanCode("pro_monthly").build());
+                .recoveryId("91").orderNo("order_91").targetPlanCode("pro_monthly").createdAt(100L).paidAt(393L).build());
         assertThat(controller.getSessionStatus("cs_91", "user_a").getData()).containsEntry("recoveryId", "91")
-                .containsEntry("orderNo", "order_91").containsEntry("targetPlanCode", "pro_monthly");
+                .containsEntry("orderNo", "order_91").containsEntry("targetPlanCode", "pro_monthly")
+                .containsEntry("createdAt",100L).containsEntry("paidAt",393L);
     }
 
     @Test

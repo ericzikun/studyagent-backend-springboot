@@ -71,6 +71,9 @@ public interface BillingDomainService {
     /** Returns true only for a Study Pass subscription; member events keep their existing path. */
     boolean syncStudyPassSubscription(String subscriptionId, String paidInvoiceId);
 
+    /** Retry a Study Pass invoice under the owner lock after checking this exact payment outside it. */
+    boolean syncStudyPassSubscription(String subscriptionId, String paidInvoiceId, String checkedPaymentIntentId);
+
     StudyPassAccount cancelStudyPassAtPeriodEnd(String clerkUserId);
 
     /** Called only after membership payment succeeds; no proration, credit or restoration. */

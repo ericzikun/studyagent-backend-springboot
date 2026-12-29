@@ -992,7 +992,11 @@ public class SubscriptionPaymentRecoveryService {
             row.setGrantState("HELD");
             return;
         }
-        if(root.getEntitlementInvoiceId()!=null&&!root.getEntitlementInvoiceId().equals(row.getStripeInvoiceId())){review(root,"MULTIPLE_OLD_INVOICES_PAID");if(row!=root)row.setGrantState("HELD");return;}
+        if (root.getEntitlementInvoiceId()!=null && !root.getEntitlementInvoiceId().equals(row.getStripeInvoiceId())) {
+            if (!"PARTIAL".equals(row.getRefundState()) || !activeReview(root)) review(root,"MULTIPLE_OLD_INVOICES_PAID");
+            if (row!=root) row.setGrantState("HELD");
+            return;
+        }
         if(!cash){review(root,"CASH_PAYMENT_UNVERIFIED");root.setGrantState("HELD");return;}
         if(!equivalentPaidLine(root,snapshot)){review(root,"PAID_CONTRACT_UNVERIFIED");root.setGrantState("HELD");return;}
         root.setEntitlementInvoiceId(row.getStripeInvoiceId());
@@ -1015,6 +1019,13 @@ public class SubscriptionPaymentRecoveryService {
         }
         if(paidEpoch==null){root.setGrantState("HELD");review(root,"PAID_TIME_UNVERIFIED");return;}
         if("OPEN".equals(row.getDisputeState())||"LOST".equals(row.getDisputeState())||"FULL".equals(row.getRefundState())){root.setGrantState("HELD");review(root,"PAID_FINANCIAL_HOLD");return;}
+        // Partial cash returns require review. Preserve an existing period and its
+        // consumed balance, but never let an invoice replay create a new grant.
+        if ("PARTIAL".equals(row.getRefundState())) {
+            if (!"GRANTED".equals(root.getGrantState())) root.setGrantState("HELD");
+            if (!activeReview(root)) review(root, "PAYMENT_REFUND_PARTIAL");
+            return;
+        }
         if("GRANTED".equals(root.getGrantState())){planRenewal(root,snapshot,renewalScopeKnown);return;}
         if(root.getEntitlementStartAt()!=null && root.getEntitlementEndAt()!=null){root.setGrantState("GRANTED");planRenewal(root,snapshot,renewalScopeKnown);return;}
         Instant paid=epoch(paidEpoch);Instant end=SubscriptionRecoveryPolicy.paidPeriodEnd(paid,root.getBillingInterval(),root.getIntervalCount());
@@ -1129,6 +1140,14 @@ public class SubscriptionPaymentRecoveryService {
                     }
                 }
             }
+        }
+        // A paid sibling event can observe the refund before the financial webhook.
+        if (existing != null && !switched(root) && "completed".equals(existing.getStatus())
+                && "PARTIAL".equals(row.getRefundState()) && verifiedCash(snapshot)) {
+            verifyOldOrder(root, row, existing, snapshot);
+            existing.setStatus("partially_refunded");
+            orders.updateById(existing);
+            return;
         }
         if(existing==null){existing=new RechargeOrderEntity();existing.setOrderNo("recovery_"+row.getStripeInvoiceId());existing.setOrderType("subscription");existing.setClerkUserId(root.getClerkUserId());existing.setPlanCode(root.getPlanCode());
             existing.setFeatureCode("subscription");existing.setPackageCode(root.getPlanCode());existing.setQuotaAmount(0L);
@@ -3178,10 +3197,13 @@ public class SubscriptionPaymentRecoveryService {
                 } else if (dispute != null && currentRecovery(user, root) && "WON".equals(row.getDisputeState())
                         && "PAID".equals(root.getStatus()) && !"PAYMENT_REFUNDED".equals(root.getCloseReason())
                         && root.getEntitlementStartAt() != null && root.getEntitlementEndAt() != null
-                        && !unresolvedRefund(row.getRefundState()) && !"FULL".equals(row.getRefundState())) {
+                        && !unresolvedRefund(row.getRefundState()) && !"FULL".equals(row.getRefundState())
+                        && !"PARTIAL".equals(row.getRefundState())) {
                     root.setGrantState("GRANTED");var quota=quotaProvider.getIfAvailable();if(quota!=null&&Objects.equals(user.getStripeSubscriptionId(),root.getStripeSubscriptionId()))quota.resumeEligibleAddonsAt(user.getClerkUserId(),root.getStripeSubscriptionId(),"recovery:dispute-won:"+dispute.getId(),requiredBusinessTime(snapshot));
                 }
-            }else review(root,"NON_ENTITLEMENT_PAYMENT_FINANCIAL_REVIEW");
+            } else if (!"PARTIAL".equals(row.getRefundState()) || !activeReview(root)) {
+                review(root,"NON_ENTITLEMENT_PAYMENT_FINANCIAL_REVIEW");
+            }
             var order=orders.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>().eq(RechargeOrderEntity::getStripeInvoiceId,row.getStripeInvoiceId()).last("LIMIT 1 FOR UPDATE"));
             if (switched(root) || refundEvent) verifyOldOrder(root, row, order, snapshot);
             if (!switched(root) && unresolvedRefund(row.getRefundState())) {
@@ -3193,7 +3215,10 @@ public class SubscriptionPaymentRecoveryService {
             } else if (receipts != null) {
                 applyOldRefund(row, order, receipts);
                 orders.updateById(order);
-            } else if(order!=null && !(switched(root) && "review_required".equals(order.getStatus()))){
+            // recordPaidOrder already handled a partial refund of the selected invoice.
+            // Keep pre-existing holds, including a separate order review, unchanged.
+            } else if (order != null && (switched(root) ? !"review_required".equals(order.getStatus())
+                    : !"PARTIAL".equals(row.getRefundState()))) {
                 if("FULL".equals(row.getRefundState()))order.setStatus("refunded");else if("PARTIAL".equals(row.getRefundState()))order.setStatus("partially_refunded");else if("OPEN".equals(row.getDisputeState())||"LOST".equals(row.getDisputeState()))order.setStatus("disputed");else if("WON".equals(row.getDisputeState()))order.setStatus("completed");orders.updateById(order);}
             if(row!=root)recoveries.updateById(row);recoveries.updateById(root);return true;
         });

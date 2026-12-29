@@ -679,6 +679,8 @@ class StudyPassBillingTest {
 
     private BillingDomainServiceImpl recurringService(StudyPassEntity pass) throws Exception {
         var service = spy(service());
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "studyPaymentEvents",
+                org.mockito.Mockito.mock(com.studyagent.infra.mapper.StripeWebhookEventMapper.class));
         var owner = new UserSubscriptionEntity(); owner.setClerkUserId(USER); owner.setTier("free"); owner.setStripeCustomerId("cus_pass");
         when(userSubscriptionMapper.selectByUserForUpdate(USER)).thenReturn(owner);
         when(studyPassMapper.selectOne(any(Wrapper.class))).thenReturn(pass);
@@ -704,7 +706,7 @@ class StudyPassBillingTest {
         doReturn(expanded).when(service).retrieveStudyPrice("price_pass");
         doReturn(invoice).when(service).retrieveStudyInvoice("in_brl");
 
-        assertTrue(service.syncStudyPassSubscription("sub_pass", "in_brl"));
+        assertTrue(service.syncStudyPassSubscription("sub_pass", "in_brl", "pi_in_brl"));
 
         assertEquals("active", pass.getStatus());
         assertEquals("in_brl", pass.getLastPaidInvoiceId());
@@ -754,10 +756,10 @@ class StudyPassBillingTest {
         org.mockito.Mockito.doAnswer(call -> {
             RechargeOrderEntity receipt = call.getArgument(0); receipts.put(receipt.getStripeInvoiceId(), receipt); return 1;
         }).when(rechargeOrderMapper).insert(any(RechargeOrderEntity.class));
-        service.syncStudyPassSubscription("sub_pass", "in_new");
+        service.syncStudyPassSubscription("sub_pass", "in_new", "pi_in_new");
         LocalDateTime paidEnd = pass.getExpiresAt();
         when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(receipts.get("in_new"));
-        service.syncStudyPassSubscription("sub_pass", "in_new");
+        service.syncStudyPassSubscription("sub_pass", "in_new", "pi_in_new");
         when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(null);
         service.syncStudyPassSubscription("sub_pass", "in_old");
         assertEquals(paidEnd, pass.getExpiresAt()); assertEquals("in_new", pass.getLastPaidInvoiceId());
@@ -783,7 +785,7 @@ class StudyPassBillingTest {
         refund.setId("re_pass"); refund.setAmount(99L); refund.setCurrency("usd");
         refund.setPaymentIntent(invoice.getPaymentIntent()); refund.setStatus("succeeded");
         doReturn(refund).when(service).refundConflictingStudyInvoice(invoice, "sub_pass");
-        service.syncStudyPassSubscription("sub_pass", "in_late");
+        service.syncStudyPassSubscription("sub_pass", "in_late", "pi_in_late");
         assertEquals("superseded", pass.getStatus());
         verify(service).refundConflictingStudyInvoice(invoice, "sub_pass");
         verify(rechargeOrderMapper).updateById(org.mockito.ArgumentMatchers.argThat((RechargeOrderEntity o) -> "refunded".equals(o.getStatus())));
@@ -806,14 +808,14 @@ class StudyPassBillingTest {
             org.mockito.Mockito.doThrow(new com.stripe.exception.ApiConnectionException("timeout"))
                     .when(service).refundConflictingStudyInvoice(invoice,"sub_pass");
         else doReturn(refund).when(service).refundConflictingStudyInvoice(invoice,"sub_pass");
-        service.syncStudyPassSubscription("sub_pass","in_late");
+        service.syncStudyPassSubscription("sub_pass", "in_late", "pi_in_late");
         var receipt=ArgumentCaptor.forClass(RechargeOrderEntity.class);
         verify(rechargeOrderMapper).updateById(receipt.capture());
         assertEquals("review_required",receipt.getValue().getStatus());
         String review=receipt.getValue().getFailureReason();
         assertTrue(review.startsWith("checkout_refund_"));
         when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(receipt.getValue());
-        service.syncStudyPassSubscription("sub_pass","in_late");
+        service.syncStudyPassSubscription("sub_pass", "in_late", "pi_in_late");
         verify(service).refundConflictingStudyInvoice(invoice,"sub_pass");
         assertEquals(review,receipt.getValue().getFailureReason());
         assertEquals("superseded",pass.getStatus());
@@ -919,7 +921,7 @@ class StudyPassBillingTest {
         paidPeriod.setStart(Instant.ofEpochSecond(paidPeriod.getEnd()).atZone(java.time.ZoneOffset.UTC)
                 .minusMonths(1).toEpochSecond());
         doReturn(monthly).when(service).retrieveStudyInvoice("in_month");
-        service.syncStudyPassSubscription("sub_pass", "in_month");
+        service.syncStudyPassSubscription("sub_pass", "in_month", "pi_in_month");
         assertEquals("in_month", pass.getLastPaidInvoiceId());
         assertEquals(LocalDateTime.ofInstant(Instant.ofEpochSecond(paidPeriod.getEnd()), java.time.ZoneOffset.UTC), pass.getExpiresAt());
         var wrong = paidInvoice("in_day", 70);

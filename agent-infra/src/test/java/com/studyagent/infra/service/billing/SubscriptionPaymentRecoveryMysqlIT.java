@@ -1746,6 +1746,36 @@ class SubscriptionPaymentRecoveryMysqlIT {
         assertTrue(fixture.service().tryProcessEvent(replacementCheckoutEvent(orderNo)));assertReplacementGranted(orderNo);
         org.mockito.Mockito.verify(fixture.stripe(),org.mockito.Mockito.never()).execute(org.mockito.ArgumentMatchers.any());
     }
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"READY","UNKNOWN","DISPATCHING"})
+    void paidOriginalAfterSwitchRetiresOnlyItsOwnInvoiceClose(String state) throws Exception {
+        var fixture = s05OpenReplacementFixture();
+        var db = new JdbcTemplate(ds);
+        db.update("UPDATE subscription_payment_recovery_replacements SET state='PAID',active_subscription_key=NULL WHERE order_no='s05_order'");
+        db.update("UPDATE subscription_payment_recoveries SET status='SWITCHED',close_reason='REPLACEMENT_PAID',account_closed_at=NOW() WHERE id=1");
+        db.update("UPDATE user_subscriptions SET stripe_subscription_id='sub_new',payment_recovery_id=NULL,status='active' WHERE id=1");
+        db.update("""
+            INSERT INTO subscription_payment_recovery_actions
+            (id,recovery_id,action_type,action_key,target_id,status,scheduled_at,next_run_at,payload_json)
+            VALUES(5,1,'VOID_INVOICE','recovery:1:VOID_INVOICE:in_test','in_test',?,NOW()-INTERVAL 1 DAY,NOW()-INTERVAL 1 DAY,'{}')
+            """, state);
+        if ("DISPATCHING".equals(state)) db.update("UPDATE subscription_payment_recovery_actions SET lease_token='stale',lease_until=NOW()-INTERVAL 1 DAY WHERE id=5");
+        var paid = paidSnapshot("in_test","sgd",3499,false);
+        paid.subscription().setStatus("canceled");
+        paymentReads(fixture.stripe(),java.util.Map.of("in_test",paid),false);
+        assertTrue(fixture.service().tryProcessEvent(paidEvent("in_test")));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recoveries WHERE review_state='OPEN' AND review_reason='OLD_PAYMENT_AFTER_REPLACEMENT' AND grant_state='HELD'"));
+        org.mockito.Mockito.doThrow(new IllegalStateException("offline")).when(fixture.stripe()).readInvoice("in_test");
+        fixture.service().runDueAction(5L);
+        fixture.service().runDueAction(5L);
+        assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE id=5 AND status='SKIPPED' AND skip_reason='SKIPPED_TERMINAL' AND transport_attempts=0 AND lease_token IS NULL AND lease_until IS NULL"));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recoveries WHERE review_reason='OLD_PAYMENT_AFTER_REPLACEMENT' AND amount_paid_minor=3499 AND status='SWITCHED'"));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders WHERE stripe_invoice_id='in_test' AND status='completed'"));
+        assertEquals(0,scalar("SELECT COUNT(*) FROM quota_ledger WHERE invoice_id='in_test'"));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM user_subscriptions WHERE stripe_subscription_id='sub_new' AND status='active'"));
+        org.mockito.Mockito.verify(fixture.stripe(),org.mockito.Mockito.never()).execute(org.mockito.ArgumentMatchers.any());
+    }
+
     @Test void paidReplacementSuppressesQueuedExpiryAndExpiredLeaseInMysql() throws Exception {
         var fixture = s05OpenReplacementFixture();
         try (Connection c = ds.getConnection(); Statement sql = c.createStatement()) {

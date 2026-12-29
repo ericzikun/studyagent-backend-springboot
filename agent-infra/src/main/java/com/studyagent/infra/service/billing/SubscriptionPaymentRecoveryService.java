@@ -791,7 +791,8 @@ public class SubscriptionPaymentRecoveryService {
     private static String hash(String value){try{return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));}catch(Exception e){throw new IllegalStateException(e);}}
 
     private void applyInvoice(SubscriptionPaymentRecoveryEntity owned,SubscriptionRecoveryStripeGateway.Snapshot snapshot,Event event){
-        if(!Objects.equals(owned.getStripeSubscriptionId(),snapshot.invoice().getSubscription())||!Objects.equals(owned.getStripeCustomerId(),snapshot.invoice().getCustomer()))throw incomplete(snapshot.invoice().getId());
+        if(!Objects.equals(owned.getStripeInvoiceId(),snapshot.invoice().getId()) ||
+                !Objects.equals(owned.getStripeSubscriptionId(),snapshot.invoice().getSubscription())||!Objects.equals(owned.getStripeCustomerId(),snapshot.invoice().getCustomer()))throw incomplete(snapshot.invoice().getId());
         var failedCharge=failureCharge(snapshot,event);
         List<Invoice> invoices;boolean scopeUnknown=false;
         try{invoices=stripe.listInvoices(owned.getStripeSubscriptionId());}
@@ -808,7 +809,7 @@ public class SubscriptionPaymentRecoveryService {
             if(mergeUserStripeFacts(user,root,snapshot))saveRecoveryUser(user);
             if(isPaid(snapshot)){
                 applyPaid(user,root,row,snapshot,!incompleteScope);
-                if(incompleteScope){root.setAnchorSyncState("REVIEW");review(root,"OLD_INVOICE_SCOPE_READ_UNKNOWN");}
+                if(incompleteScope){root.setAnchorSyncState("REVIEW");reviewClose(root,"OLD_INVOICE_SCOPE_READ_UNKNOWN");}
             }
             for(var childSnapshot:knownPayments){
                 var child=Objects.equals(root.getStripeInvoiceId(),childSnapshot.invoice().getId())?root:recoveries.selectByInvoice(childSnapshot.invoice().getId());
@@ -843,7 +844,7 @@ public class SubscriptionPaymentRecoveryService {
             if(row!=root)recoveries.updateById(row);
             if(root.getAccountClosedAt()==null){
                 if("CLOSING".equals(root.getStatus())){
-                    if(windowInFlight){review(root,"WINDOW_PAYMENT_IN_FLIGHT_AT_CLOSE");root.setNextReconcileAt(DateTimeFormats.now().plusMinutes(1));}
+                    if(windowInFlight){reviewClose(root,"WINDOW_PAYMENT_IN_FLIGHT_AT_CLOSE");root.setNextReconcileAt(DateTimeFormats.now().plusMinutes(1));}
                     else closeIntents(root,snapshot,knownInvoices);
                 }
                 else if(!"PAID".equals(root.getStatus())){
@@ -1002,7 +1003,7 @@ public class SubscriptionPaymentRecoveryService {
         if(!requiredBusinessTime(snapshot).isBefore(instant(root.getEntitlementEndAt()))){
             root.setAnchorSyncState("REVIEW");review(root,"PAID_PERIOD_ELAPSED_BEFORE_RENEWAL_SYNC");return;
         }
-        if(!renewalScopeKnown){root.setAnchorSyncState("REVIEW");review(root,"OLD_INVOICE_SCOPE_READ_UNKNOWN");return;}
+        if(!renewalScopeKnown){root.setAnchorSyncState("REVIEW");reviewClose(root,"OLD_INVOICE_SCOPE_READ_UNKNOWN");return;}
         Contract latest;
         try{latest=contract(snapshot,admittedSource(root));}
         catch(RuntimeException metadataUnknown){root.setAnchorSyncState("REVIEW");review(root,"RENEWAL_CONTRACT_READ_UNKNOWN");return;}
@@ -1077,6 +1078,10 @@ public class SubscriptionPaymentRecoveryService {
     private void skipRetries(SubscriptionPaymentRecoveryEntity root,String reason){
         for(var action:actions.selectByRecovery(root.getId()))if("RETRY_PAY".equals(action.getActionType())&&"READY".equals(action.getStatus())){action.setStatus("SKIPPED");action.setSkipReason(reason);actions.updateById(action);}
     }
+    private void reviewClose(SubscriptionPaymentRecoveryEntity root, String reason) {
+        if (activeReview(root) && "OLD_PAYMENT_AFTER_REPLACEMENT".equals(root.getReviewReason())) return;
+        review(root, reason);
+    }
     private void review(SubscriptionPaymentRecoveryEntity root,String reason){
         if(root.getReviewEnteredAt()==null){root.setReviewEnteredAt(DateTimeFormats.now());root.setReviewDueAt(reviewDue(root.getReviewEnteredAt()));}
         if(!"IN_PROGRESS".equals(root.getReviewState()))root.setReviewState("OPEN");root.setReviewReason(reason);
@@ -1098,7 +1103,7 @@ public class SubscriptionPaymentRecoveryService {
             else review(root,"REPLACEMENT_RESULT_UNKNOWN_AT_CLOSE");
             return;
         }
-        if(paymentInFlight(snapshot)||hasUncertainPayment(root,null)){review(root,"PAYMENT_IN_FLIGHT_AT_CLOSE");return;}
+        if(paymentInFlight(snapshot)||hasUncertainPayment(root,null)){reviewClose(root,"PAYMENT_IN_FLIGHT_AT_CLOSE");return;}
         boolean unprotected=false;
         for(var invoice:invoices)if(Set.of("draft","open","uncollectible").contains(invoice.getStatus())&&Boolean.TRUE.equals(invoice.getAutoAdvance())){
             addAction(root,"DISABLE_ADVANCE","recovery:"+invoice.getId()+":disable-advance",invoice.getId(),Map.of("auto_advance",false),null,Instant.now());unprotected=true;
@@ -1120,11 +1125,11 @@ public class SubscriptionPaymentRecoveryService {
                     // review (§8.2); it must not hold an otherwise closed unpaid account forever.
                     boolean deferred="SKIPPED".equals(finalize.getStatus())&&"SKIPPED_UNVERIFIED_TARGET".equals(finalize.getSkipReason())
                             &&Boolean.FALSE.equals(invoice.getAutoAdvance())&&Long.valueOf(0).equals(invoice.getAmountPaid());
-                    if(deferred)review(root,"UNVERIFIED_OR_MIXED_INVOICE_CLOSE_TARGET");else allClosed=false;
-                }else review(root,"SILENT_DRAFT_CLEANUP_UNVERIFIED");
+                    if(deferred)reviewClose(root,"UNVERIFIED_OR_MIXED_INVOICE_CLOSE_TARGET");else allClosed=false;
+                }else reviewClose(root,"SILENT_DRAFT_CLEANUP_UNVERIFIED");
             }else if(Set.of("open","uncollectible").contains(invoice.getStatus())){
                 allClosed=false;addAction(root,"VOID_INVOICE","recovery:"+root.getId()+":VOID_INVOICE:"+invoice.getId(),invoice.getId(),Map.of(),null,Instant.now());
-            }else{allClosed=false;review(root,"UNKNOWN_INVOICE_CLOSE_STATUS");}
+            }else{allClosed=false;reviewClose(root,"UNKNOWN_INVOICE_CLOSE_STATUS");}
         }
         if(allClosed&&"canceled".equals(snapshot.subscription().getStatus())){
             root.setAccountClosedAt(DateTimeFormats.now());root.setStatus("REPLACEMENT_PAID".equals(root.getCloseReason())?"SWITCHED":"DEADLINE".equals(root.getCloseReason())?"EXPIRED":"CANCELED");root.setNextReconcileAt(null);
@@ -1157,18 +1162,7 @@ public class SubscriptionPaymentRecoveryService {
         var intent=snapshot.paymentIntent();var charge=snapshot.charge();
         if(intent!=null&&Set.of("processing","requires_capture").contains(intent.getStatus()))return true;
         if(isPaid(snapshot)||!Set.of("open","uncollectible").contains(snapshot.invoice().getStatus()))return false;
-        // The invoice is read before its PI/Charge. A newer cash receipt must settle before another payment or close.
-        long recorded=snapshot.invoice().getAmountPaid()==null?0:snapshot.invoice().getAmountPaid();
-        // Failed Link charges can retain captured=true and a positive amount_captured without any cash receipt.
-        // Exclude only an explicit failed/unpaid attempt confirmed by its PI; incomplete or conflicting reads still wait.
-        boolean failedWithoutReceipt=intent!=null && "requires_payment_method".equals(intent.getStatus())
-                && Long.valueOf(0).equals(intent.getAmountReceived()) && charge!=null
-                && "failed".equals(charge.getStatus()) && Boolean.FALSE.equals(charge.getPaid())
-                && charge.getBalanceTransaction()==null;
-        return intent!=null&&(("succeeded".equals(intent.getStatus())&&recorded==0)
-                ||intent.getAmountReceived()!=null&&intent.getAmountReceived()>recorded)
-                ||charge!=null&&!failedWithoutReceipt&&(charge.getAmountCaptured()!=null&&charge.getAmountCaptured()>recorded
-                ||recorded==0&&Boolean.TRUE.equals(charge.getPaid()));
+        return SubscriptionRecoveryStripeGateway.receiptPending(snapshot.invoice(),intent,charge);
     }
     private void repairProtection(SubscriptionPaymentRecoveryEntity root,SubscriptionRecoveryStripeGateway.Snapshot snapshot){
         int version=root.getVersion()==null?0:root.getVersion();
@@ -1190,6 +1184,7 @@ public class SubscriptionPaymentRecoveryService {
     public void runDueAction(long actionId){
         var candidate=actions.selectById(actionId);if(candidate==null)return;
         var record=recoveries.selectById(candidate.getRecoveryId());if(record==null)return;
+        if (retirePaidClose(candidate, record)) return;
         if("VERIFY_COLLECTION".equals(candidate.getActionType())){
             var owner=record.getOwnerRecoveryId()==null?record:recoveries.selectById(record.getOwnerRecoveryId());if(owner!=null)runCollectionCheck(candidate,owner);return;
         }
@@ -1348,16 +1343,25 @@ public class SubscriptionPaymentRecoveryService {
                 // dispatched after finalize/void completed it: Stripe rejects updates on a void
                 // invoice, which would open a human review for a no-op.
                 if(Set.of("paid","void").contains(targetSnapshot.invoice().getStatus()))skip="SKIPPED_TERMINAL";
-            }else if(Set.of("VOID_INVOICE","FINALIZE_INVOICE").contains(action.getActionType())){
-                if("PAID".equals(r.getStatus()) && genuineNextCycle(r,targetSnapshot))skip="SKIPPED_NEW_BILLING_CYCLE";
-                else if(!Objects.equals(targetSnapshot.invoice().getSubscription(),r.getStripeSubscriptionId()) || !Objects.equals(targetSnapshot.invoice().getCustomer(),r.getStripeCustomerId()))skip="SKIPPED_WRONG_SUBSCRIPTION";
-                else if(targetSnapshot.invoice().getAmountPaid()==null || targetSnapshot.invoice().getAmountPaid()>0 || paymentInFlight(targetSnapshot)){review(r,"PAYMENT_DURING_INVOICE_CLOSE");recoveries.updateById(r);return null;}
-                else if(Set.of("paid","void").contains(targetSnapshot.invoice().getStatus()))skip="SKIPPED_TERMINAL";
+            }else if(invoiceClose(action)){
+                var target = closeTarget(r, action, targetSnapshot);
+                if (target == CloseTarget.MISMATCH) skip = "SKIPPED_WRONG_SUBSCRIPTION";
+                else if ("PAID".equals(r.getStatus()) && genuineNextCycle(r,targetSnapshot)) skip = "SKIPPED_NEW_BILLING_CYCLE";
+                else if (target == CloseTarget.PAID) skip = "SKIPPED_TERMINAL";
+                else if (targetSnapshot.invoice().getAmountPaid()==null || targetSnapshot.invoice().getAmountPaid()>0
+                        || paymentInFlight(targetSnapshot) || "paid".equals(targetSnapshot.invoice().getStatus())) {
+                    if (!activeReview(r)) {
+                        review(r,"PAYMENT_DURING_INVOICE_CLOSE");
+                        recoveries.updateById(r);
+                    }
+                    return null;
+                }
+                else if("void".equals(targetSnapshot.invoice().getStatus()))skip="SKIPPED_TERMINAL";
                 else if(!equivalentPaidLine(r,targetSnapshot) && !RecoveryInvoiceCloseScope.paidTrialRollover(r,targetSnapshot)
                         && !(isTechnicalInvoice(r,targetSnapshot.invoice().getId()) && Long.valueOf(0).equals(targetSnapshot.invoice().getAmountDue()) && "subscription_update".equals(targetSnapshot.invoice().getBillingReason()))){
-                    review(r,"UNVERIFIED_OR_MIXED_INVOICE_CLOSE_TARGET");if("PAID".equals(r.getStatus()))r.setAnchorSyncState("REVIEW");recoveries.updateById(r);skip="SKIPPED_UNVERIFIED_TARGET";
+                    reviewClose(r,"UNVERIFIED_OR_MIXED_INVOICE_CLOSE_TARGET");if("PAID".equals(r.getStatus()))r.setAnchorSyncState("REVIEW");recoveries.updateById(r);skip="SKIPPED_UNVERIFIED_TARGET";
                 }else if("FINALIZE_INVOICE".equals(action.getActionType()) && (!silentDraftCleanupVerified(r) || !Boolean.FALSE.equals(SubscriptionRecoveryStripeGateway.thaw(action.getPayloadJson()).get("auto_advance")))){
-                    review(r,"SILENT_DRAFT_CLEANUP_UNVERIFIED");recoveries.updateById(r);skip="SKIPPED_UNVERIFIED_SILENCE";
+                    reviewClose(r,"SILENT_DRAFT_CLEANUP_UNVERIFIED");recoveries.updateById(r);skip="SKIPPED_UNVERIFIED_SILENCE";
                 }
             }else if(Set.of("CANCEL_SUBSCRIPTION","CANCEL_SCHEDULE").contains(action.getActionType())){
                 boolean passCleanup=action.getActionKey()!=null&&action.getActionKey().contains(":end-pass:");
@@ -1416,6 +1420,58 @@ public class SubscriptionPaymentRecoveryService {
         if(immediateResponse.get()!=null&&result.object()!=null)immediateResponse.get().accept(result.object());
         if(!Set.of("CREATE_PORTAL","CAPTURE_FAILURE","NOTIFY_INTERNAL_FAILURE","NOTIFY_REVIEW").contains(claimed.getActionType()))reconcile(root.getId());
     }
+    private boolean retirePaidClose(SubscriptionRecoveryActionEntity candidate, SubscriptionPaymentRecoveryEntity record) {
+        if (!invoiceClose(candidate) || !("READY".equals(candidate.getStatus()) || "UNKNOWN".equals(candidate.getStatus())
+                || "DISPATCHING".equals(candidate.getStatus()))) return false;
+        if (closeTarget(record, candidate, null) != CloseTarget.PAID) return false;
+        return locked(record.getId(), (user, root) -> {
+            var action = actions.selectForUpdate(candidate.getId());
+            if (action == null || !invoiceClose(action)) return true;
+            boolean expired = "DISPATCHING".equals(action.getStatus()) && action.getLeaseUntil() != null
+                    && !action.getLeaseUntil().isAfter(DateTimeFormats.now());
+            if (!expired && !"UNKNOWN".equals(action.getStatus()) && !"READY".equals(action.getStatus())) return true;
+            if (closeTarget(root, action, null) != CloseTarget.PAID) return false;
+            action.setStatus("SKIPPED");
+            action.setSkipReason("SKIPPED_TERMINAL");
+            action.setLeaseToken(null);
+            action.setLeaseUntil(null);
+            actions.updateById(action);
+            return true;
+        });
+    }
+
+    private static boolean invoiceClose(SubscriptionRecoveryActionEntity action) {
+        return "VOID_INVOICE".equals(action.getActionType()) || "FINALIZE_INVOICE".equals(action.getActionType());
+    }
+
+    private enum CloseTarget { MISMATCH, PAID, UNSETTLED }
+
+    // The remote read precedes the member and recovery locks. A callback may have
+    // committed meanwhile. A paid parent is not evidence that a child is paid.
+    private CloseTarget closeTarget(SubscriptionPaymentRecoveryEntity root, SubscriptionRecoveryActionEntity action,
+                                    SubscriptionRecoveryStripeGateway.Snapshot snapshot) {
+        String id = action.getTargetId();
+        if (id == null || id.isBlank() || !Objects.equals(action.getRecoveryId(), root.getId())) return CloseTarget.MISMATCH;
+        if (snapshot != null && (!id.equals(snapshot.invoice().getId())
+                || !Objects.equals(root.getStripeCustomerId(), snapshot.invoice().getCustomer())
+                || !Objects.equals(root.getStripeSubscriptionId(), snapshot.invoice().getSubscription()))) return CloseTarget.MISMATCH;
+        boolean primary = id.equals(root.getStripeInvoiceId());
+        var row = primary ? root : recoveries.selectByInvoice(id);
+        // A verified rollover draft need not have its own recovery row.
+        if (!primary && row != null && (!root.getId().equals(row.getOwnerRecoveryId())
+                || !id.equals(row.getStripeInvoiceId())
+                || !Objects.equals(root.getClerkUserId(), row.getClerkUserId())
+                || !Objects.equals(root.getStripeCustomerId(), row.getStripeCustomerId())
+                || !Objects.equals(root.getStripeSubscriptionId(), row.getStripeSubscriptionId()))) return CloseTarget.MISMATCH;
+        if (row != null && "paid".equals(row.getStripeInvoiceStatus()) && Long.valueOf(0).equals(row.getAmountRemainingMinor()))
+            return CloseTarget.PAID;
+        return snapshot != null && isPaid(snapshot) ? CloseTarget.PAID : CloseTarget.UNSETTLED;
+    }
+
+    private static boolean preserveActionReview(SubscriptionPaymentRecoveryEntity root, SubscriptionRecoveryActionEntity action) {
+        return activeReview(root) && (replacementExpiry(action) || invoiceClose(action));
+    }
+
     private static boolean replacementExpiry(SubscriptionRecoveryActionEntity action) {
         return "EXPIRE_CHECKOUT".equals(action.getActionType())
                 && (action.getActionKey() == null || !action.getActionKey().contains(":end-pass:"));
@@ -1602,10 +1658,21 @@ public class SubscriptionPaymentRecoveryService {
                 && RecoveryContractClassifier.sameEffectiveContract(admission.getAsJsonObject("scheduleContract"),now.getAsJsonObject("scheduleContract"));
     }
 
+    private SubscriptionRecoveryStripeGateway.Snapshot readFailedClose(SubscriptionRecoveryActionEntity action,
+                                                                         SubscriptionRecoveryStripeGateway.WriteResult result) {
+        if (!invoiceClose(action) || !("FAILED".equals(result.state()) || "UNKNOWN".equals(result.state()))) return null;
+        try {
+            return stripe.readInvoice(action.getTargetId());
+        } catch (RuntimeException unavailable) {
+            // Keep the original response and request ID. Never blindly repeat a write.
+            return null;
+        }
+    }
     private void completeAction(SubscriptionRecoveryActionEntity claimed,SubscriptionPaymentRecoveryEntity before,SubscriptionRecoveryStripeGateway.WriteResult result){
         completeAction(claimed,before,result,null);
     }
     private void completeAction(SubscriptionRecoveryActionEntity claimed,SubscriptionPaymentRecoveryEntity before,SubscriptionRecoveryStripeGateway.WriteResult result,SubscriptionRecoveryStripeGateway.Snapshot beforeSnapshot){
+        var closeReadback = readFailedClose(claimed, result);
         locked(before.getId(),(user,root)->{
             var action=actions.selectForUpdate(claimed.getId());
             if(action==null||!"DISPATCHING".equals(action.getStatus())||!Objects.equals(action.getLeaseToken(),claimed.getLeaseToken())||!Objects.equals(action.getVersion(),claimed.getVersion()))return null;
@@ -1622,8 +1689,10 @@ public class SubscriptionPaymentRecoveryService {
             if(result.object() instanceof Invoice invoice){details.put("payment_intent_id",invoice.getPaymentIntent());details.put("charge_id",invoice.getCharge());}
             if(result.object() instanceof Subscription sub){details.put("subscription_id",sub.getId());details.put("latest_invoice",sub.getLatestInvoice());details.put("trial_end",sub.getTrialEnd());}
             String status="DECLINED".equals(result.state())?"SUCCEEDED":result.state();
-            if (replacementExpiry(action) && ("FAILED".equals(status) || "UNKNOWN".equals(status))
-                    && expirySuperseded(expiryTarget(root, action))) status = "SKIPPED";
+            if ("FAILED".equals(status) || "UNKNOWN".equals(status)) {
+                if (replacementExpiry(action) && expirySuperseded(expiryTarget(root, action))) status = "SKIPPED";
+                if (invoiceClose(action) && closeTarget(root, action, closeReadback) == CloseTarget.PAID) status = "SKIPPED";
+            }
             if(actions.complete(action.getId(),action.getVersion(),action.getLeaseToken(),status,JSON.toJson(details),DateTimeFormats.now())!=1)return null;
             if("RETRY_PAY".equals(action.getActionType()) && "DECLINED".equals(result.state()) && beforeSnapshot!=null){
                 var intent=result.object() instanceof PaymentIntent pi?pi:new PaymentIntent();
@@ -1656,7 +1725,7 @@ public class SubscriptionPaymentRecoveryService {
                 }
                 var recharge=orders.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>().eq(RechargeOrderEntity::getOrderNo,order));if(recharge!=null){recharge.setStripeSessionId(session.getId());orders.updateById(recharge);}
             }
-            if("FAILED".equals(status) && !(replacementExpiry(action) && activeReview(root))){
+            if("FAILED".equals(status) && !preserveActionReview(root, action)){
                 review(root,"REMOTE_ACTION_FAILED:"+action.getActionType());
                 if("SHIFT_RENEWAL".equals(action.getActionType()))root.setAnchorSyncState("REVIEW");
                 recoveries.updateById(root);
@@ -1771,6 +1840,25 @@ public class SubscriptionPaymentRecoveryService {
                     return null;
                 }
             }
+            if (invoiceClose(action)) {
+                var observed = closeTarget(r, action, target);
+                if (observed == CloseTarget.PAID || (observed != CloseTarget.MISMATCH
+                        && "FINALIZE_INVOICE".equals(action.getActionType()) && "void".equals(target.invoice().getStatus()))) {
+                    action.setStatus("SKIPPED");
+                    action.setSkipReason("SKIPPED_TERMINAL");
+                    actions.updateById(action);
+                    return null;
+                }
+                if (observed == CloseTarget.MISMATCH) {
+                    action.setStatus("REVIEW");
+                    actions.updateById(action);
+                    if (!activeReview(r)) {
+                        review(r, "UNVERIFIED_OR_MIXED_INVOICE_CLOSE_TARGET");
+                        recoveries.updateById(r);
+                    }
+                    return null;
+                }
+            }
             boolean confirmed=switch(action.getActionType()){
                 case "RESTORE_ADVANCE" -> Objects.equals(action.getTargetId(),target.invoice().getId()) && Boolean.TRUE.equals(target.invoice().getAutoAdvance()) && target.invoice().getMetadata()!=null && Objects.equals(action.getActionKey(),target.invoice().getMetadata().get("payment_recovery_restore_action"));
                 case "DISABLE_ADVANCE" -> Objects.equals(action.getTargetId(),target.invoice().getId())&&Objects.equals(r.getStripeSubscriptionId(),target.invoice().getSubscription())&&Boolean.FALSE.equals(target.invoice().getAutoAdvance());
@@ -1812,7 +1900,7 @@ public class SubscriptionPaymentRecoveryService {
             }
             else if(action.getFirstDispatchedAt()==null||!SubscriptionRecoveryPolicy.canReplayUnknown(instant(action.getFirstDispatchedAt()),Instant.now())){
                 action.setStatus("REVIEW");actions.updateById(action);
-                if (!replacementExpiry(action) || !activeReview(r)) {
+                if (!preserveActionReview(r, action)) {
                     review(r,"PROVIDER_RESULT_UNKNOWN:"+action.getActionType());
                     recoveries.updateById(r);
                 }
@@ -1824,6 +1912,7 @@ public class SubscriptionPaymentRecoveryService {
         // misclassify it as payment after a switch and put the historical grant on hold.
         if (endedRenewal) return;
         if(Set.of("CANCEL_SUBSCRIPTION","CANCEL_SCHEDULE").contains(candidate.getActionType()))locked(root.getId(),(u,r)->{queueCollectionCheck(r,actions.selectForUpdate(candidate.getId()));return null;});
+        if (invoiceClose(candidate) && !Objects.equals(root.getStripeInvoiceId(),snapshot.invoice().getId())) return;
         applyInvoice(root,snapshot,syntheticEvent("reconcile:"+root.getId(),"invoice.reconciled",root.getStripeInvoiceId()));
         if(createdCheckout!=null)reconcileReplacement(replacements.selectByOrder(createdCheckout.getMetadata().get("order_no")),null);
     }
@@ -2215,7 +2304,7 @@ public class SubscriptionPaymentRecoveryService {
                     if(Boolean.TRUE.equals(invoice.getAutoAdvance())){addAction(r,"DISABLE_ADVANCE","recovery:"+invoice.getId()+":disable-advance",invoice.getId(),Map.of("auto_advance",false),null,Instant.now());}
                     else if("draft".equals(invoice.getStatus())){
                         if(silentDraftCleanupVerified(r))addAction(r,"FINALIZE_INVOICE","recovery:"+r.getId()+":FINALIZE_INVOICE:"+invoice.getId(),invoice.getId(),SubscriptionRecoveryStripeGateway.finalizeParams(),null,Instant.now());
-                        else review(r,"SILENT_DRAFT_CLEANUP_UNVERIFIED");
+                        else reviewClose(r,"SILENT_DRAFT_CLEANUP_UNVERIFIED");
                     }
                     else if(invoice.getAmountPaid()!=null&&invoice.getAmountPaid()==0&&!paymentInFlight(snapshot))addAction(r,"VOID_INVOICE","recovery:"+r.getId()+":VOID_INVOICE:"+invoice.getId(),invoice.getId(),Map.of(),null,Instant.now());
                 }

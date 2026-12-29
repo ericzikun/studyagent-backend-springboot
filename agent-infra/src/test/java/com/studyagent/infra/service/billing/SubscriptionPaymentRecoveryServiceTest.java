@@ -1079,6 +1079,162 @@ class SubscriptionPaymentRecoveryServiceTest {
         assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT", recoveries.selectById(1L).getReviewReason());
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "VOID_INVOICE,READY", "FINALIZE_INVOICE,READY", "VOID_INVOICE,UNKNOWN",
+            "FINALIZE_INVOICE,UNKNOWN", "VOID_INVOICE,DISPATCHING", "FINALIZE_INVOICE,DISPATCHING"})
+    void settledInvoiceCloseRetiresWithoutReplacingDoublePaymentReview(String type, String state) {
+        var root = existingRoot();
+        root.setStatus("SWITCHED");
+        root.setAccountClosedAt(com.studyagent.common.datetime.DateTimeFormats.now());
+        root.setReviewState("IN_PROGRESS");
+        root.setReviewReason("OLD_PAYMENT_AFTER_REPLACEMENT");
+        ownedFixture(root, snapshot());
+        var paid = paidSnapshot();
+        paid.invoice().setId("in_child");
+        when(stripe.readInvoice("in_child")).thenReturn(paid);
+        var action = readyAction(type, "in_child");
+        action.setStatus(state);
+        action.setFirstDispatchedAt(root.getAccountClosedAt().minusDays(2));
+        if ("DISPATCHING".equals(state)) {
+            action.setLeaseUntil(root.getAccountClosedAt().minusMinutes(1));
+            action.setLeaseToken("stale");
+        }
+        service.runDueAction(10L);
+        service.runDueAction(10L);
+        assertEquals("SKIPPED", action.getStatus());
+        assertEquals("SKIPPED_TERMINAL", action.getSkipReason());
+        assertNull(action.getLeaseToken());
+        assertNull(action.getLeaseUntil());
+        assertEquals("IN_PROGRESS", root.getReviewState());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT", root.getReviewReason());
+        verify(stripe, never()).execute(any());
+        verify(orders, never()).insert(any(RechargeOrderEntity.class));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"paid","wrong_owner","wrong_id","processing","partial","live"})
+    void invoiceCloseRechecksExactTargetBeforeDispatch(String change) {
+        var f = trialCloseFixture("VOID_INVOICE");
+        f.root().setReviewState("OPEN");
+        f.root().setReviewReason("OLD_PAYMENT_AFTER_REPLACEMENT");
+        var child = existingRoot();
+        child.setId(2L);
+        child.setOwnerRecoveryId(1L);
+        child.setStripeInvoiceId("in_trial_extra");
+        when(recoveries.selectByInvoice("in_trial_extra")).thenReturn(child);
+        var target = f.target();
+        switch (change) {
+            case "paid" -> {
+                child.setStripeInvoiceStatus("paid");
+                child.setAmountRemainingMinor(0L);
+            }
+            case "wrong_owner" -> child.setOwnerRecoveryId(3L);
+            case "wrong_id" -> target.invoice().setId("in_different");
+            case "partial" -> target.invoice().setAmountPaid(1L);
+            case "processing" -> {
+                var pi = new PaymentIntent();
+                pi.setStatus("processing");
+                when(stripe.readInvoice("in_trial_extra")).thenReturn(new SubscriptionRecoveryStripeGateway.Snapshot(
+                        target.invoice(),target.subscription(),null,target.lines(),pi,null,now));
+            }
+            case "live" -> {
+                f.action().setStatus("DISPATCHING");
+                f.action().setLeaseToken("live");
+                f.action().setLeaseUntil(com.studyagent.common.datetime.DateTimeFormats.now().plusMinutes(1));
+            }
+        }
+        service.runDueAction(10L);
+        assertEquals(switch (change) {
+            case "partial", "processing" -> "READY";
+            case "live" -> "DISPATCHING";
+            default -> "SKIPPED";
+        }, f.action().getStatus());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT", f.root().getReviewReason());
+        verify(actions, never()).claim(anyLong(),anyInt(),anyString(),any(),any());
+        verify(stripe, never()).execute(any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"FAILED","UNKNOWN","rejected"})
+    void invoiceCloseKeepsEvidenceWhenCashBeatsTheWrite(String outcome) {
+        var f = trialCloseFixture("VOID_INVOICE");
+        f.root().setReviewState("OPEN");
+        f.root().setReviewReason("OLD_PAYMENT_AFTER_REPLACEMENT");
+        when(stripe.execute(any())).thenAnswer(call -> {
+            if (!"rejected".equals(outcome)) {
+                var child = existingRoot();
+                child.setId(2L);
+                child.setStripeInvoiceId("in_trial_extra");
+                child.setStripeInvoiceStatus("paid");
+                child.setAmountRemainingMinor(0L);
+                child.setOwnerRecoveryId(1L);
+                when(recoveries.selectByInvoice("in_trial_extra")).thenReturn(child);
+            }
+            return new SubscriptionRecoveryStripeGateway.WriteResult(
+                    "rejected".equals(outcome) ? "FAILED" : outcome, "req_close", "test_error", null);
+        });
+        var worker = spy(service);
+        doNothing().when(worker).reconcile(1L);
+        worker.runDueAction(10L);
+        verify(actions).complete(eq(10L),anyInt(),anyString(),
+                eq("rejected".equals(outcome) ? "FAILED" : "SKIPPED"),contains("req_close"),any());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT", f.root().getReviewReason());
+    }
+
+
+    @Test void unknownInvoiceCloseDoesNotApplyAnotherInvoiceOfTheSameSubscription() {
+        var root = existingRoot();
+        root.setReviewState("IN_PROGRESS");
+        root.setReviewReason("OLD_PAYMENT_AFTER_REPLACEMENT");
+        var other = paidSnapshot();
+        other.invoice().setId("in_other");
+        ownedFixture(root, other);
+        var action = readyAction("VOID_INVOICE", "in_old");
+        action.setStatus("UNKNOWN");
+        service.runDueAction(10L);
+        assertEquals("REVIEW",action.getStatus());
+        assertEquals("in_old",root.getStripeInvoiceId());
+        assertNull(root.getPaymentEvidence());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT",root.getReviewReason());
+        verify(orders, never()).insert(any(RechargeOrderEntity.class));
+        verify(stripe, never()).execute(any());
+    }
+
+    @Test void mixedCloseTargetDoesNotReplaceDoublePaymentReview() {
+        var f = trialCloseFixture("FINALIZE_INVOICE");
+        f.root().setReviewState("OPEN");
+        f.root().setReviewReason("OLD_PAYMENT_AFTER_REPLACEMENT");
+        f.target().lines().get(0).getPrice().setId("other_price");
+        service.runDueAction(10L);
+        assertEquals("SKIPPED_UNVERIFIED_TARGET", f.action().getSkipReason());
+        assertEquals("REVIEW", f.root().getAnchorSyncState());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT", f.root().getReviewReason());
+        verify(stripe, never()).execute(any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"paid","unavailable","different"})
+    void failedInvoiceCloseReadsBackOnlyItsOwnReceipt(String after) {
+        var f = trialCloseFixture("VOID_INVOICE");
+        f.root().setReviewState("OPEN");
+        f.root().setReviewReason("OLD_PAYMENT_AFTER_REPLACEMENT");
+        when(stripe.execute(any())).thenAnswer(call -> {
+            var readback = paidSnapshot();
+            readback.invoice().setId("different".equals(after) ? "in_other" : "in_trial_extra");
+            if ("unavailable".equals(after)) doThrow(new IllegalStateException("timeout")).when(stripe).readInvoice("in_trial_extra");
+            else doReturn(readback).when(stripe).readInvoice("in_trial_extra");
+            return new SubscriptionRecoveryStripeGateway.WriteResult("FAILED","req_race","invalid_request",null);
+        });
+        var worker = spy(service);
+        doNothing().when(worker).reconcile(1L);
+        worker.runDueAction(10L);
+        verify(actions).complete(eq(10L),anyInt(),anyString(),
+                eq("paid".equals(after) ? "SKIPPED" : "FAILED"),contains("req_race"),any());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT", f.root().getReviewReason());
+        verify(stripe).execute(any());
+    }
+
     private com.stripe.model.checkout.Session replacementPage(String status, String payment) {
         var page = new com.stripe.model.checkout.Session();
         page.setId("cs_replace");

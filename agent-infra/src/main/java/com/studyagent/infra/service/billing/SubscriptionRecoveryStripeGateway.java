@@ -171,6 +171,48 @@ public class SubscriptionRecoveryStripeGateway {
             return null;
         }catch(StripeException e){throw readFailure(chargeId==null?paymentIntentId:chargeId,e);}
     }
+    static boolean receiptPending(Invoice invoice, PaymentIntent intent, Charge charge) {
+        if (intent != null && ("processing".equals(intent.getStatus()) || "requires_capture".equals(intent.getStatus()))) return true;
+        // The invoice is read before its PI/Charge. A newer cash receipt must settle before another payment or close.
+        long recorded=invoice.getAmountPaid()==null?0:invoice.getAmountPaid();
+        // Failed Link charges can retain captured=true and a positive amount_captured without any cash receipt.
+        // Exclude only an explicit failed/unpaid attempt confirmed by its PI; incomplete or conflicting reads still wait.
+        boolean failedWithoutReceipt=intent!=null && "requires_payment_method".equals(intent.getStatus())
+                && Long.valueOf(0).equals(intent.getAmountReceived()) && charge!=null
+                && "failed".equals(charge.getStatus()) && Boolean.FALSE.equals(charge.getPaid())
+                && charge.getBalanceTransaction()==null;
+        return intent!=null&&(("succeeded".equals(intent.getStatus())&&recorded==0)
+                ||intent.getAmountReceived()!=null&&intent.getAmountReceived()>recorded)
+                ||charge!=null&&!failedWithoutReceipt&&(charge.getAmountCaptured()!=null&&charge.getAmountCaptured()>recorded
+                ||recorded==0&&Boolean.TRUE.equals(charge.getPaid()));
+    }
+    // This read is after the lease was claimed. A failure here precedes any write.
+    private WriteResult closeInvoice(String type, String target, Map<String,Object> params, RequestOptions options)
+            throws StripeException {
+        Invoice invoice;
+        boolean finalizeDraft = "FINALIZE_INVOICE".equals(type);
+        try {
+            invoice = Invoice.retrieve(target);
+            if (!target.equals(invoice.getId())) return new WriteResult("FAILED",null,"invoice_id_mismatch",null);
+            if (("paid".equals(invoice.getStatus()) && Long.valueOf(0).equals(invoice.getAmountRemaining()))
+                    || "void".equals(invoice.getStatus()) || (finalizeDraft && "open".equals(invoice.getStatus())))
+                return new WriteResult("SKIPPED",null,"invoice_already_terminal",invoice);
+            boolean eligible = finalizeDraft ? "draft".equals(invoice.getStatus())
+                    : "open".equals(invoice.getStatus()) || "uncollectible".equals(invoice.getStatus());
+            if (!eligible || !Long.valueOf(0).equals(invoice.getAmountPaid()))
+                return new WriteResult("READY",null,"invoice_state_changed",null);
+            var pi = invoice.getPaymentIntent() == null ? null : PaymentIntent.retrieve(invoice.getPaymentIntent());
+            String chargeId = pi != null && pi.getLatestCharge() != null ? pi.getLatestCharge() : invoice.getCharge();
+            var charge = chargeId == null ? null : Charge.retrieve(chargeId);
+            if (receiptPending(invoice,pi,charge))
+                return new WriteResult("READY",null,"invoice_payment_pending",null);
+        } catch (StripeException | RuntimeException unavailable) {
+            return new WriteResult("READY",null,"invoice_preflight_unavailable",null);
+        }
+        Invoice result = finalizeDraft ? invoice.finalizeInvoice(params,options) : invoice.voidInvoice(params,options);
+        return new WriteResult("SUCCEEDED",result.getLastResponse()==null?null:result.getLastResponse().requestId(),null,result);
+    }
+
     public WriteResult execute(SubscriptionRecoveryActionEntity action){
         return execute(action, null);
     }
@@ -189,12 +231,12 @@ public class SubscriptionRecoveryStripeGateway {
         RequestOptions options=RequestOptions.builder().setIdempotencyKey(action.getProviderIdempotencyKey()).setMaxNetworkRetries(0).build();
         String target=action.getTargetId();
         try {
+            if ("FINALIZE_INVOICE".equals(action.getActionType()) || "VOID_INVOICE".equals(action.getActionType()))
+                return closeInvoice(action.getActionType(), target, params, options);
             StripeObject object=switch(action.getActionType()){
                 case "DISABLE_ADVANCE", "RESTORE_ADVANCE" -> Invoice.retrieve(target).update(params,options);
                 case "PAUSE_COLLECTION", "SHIFT_RENEWAL", "RELEASE_PAUSE", "SET_CANCEL_PREFERENCE" -> Subscription.retrieve(target).update(params,options);
                 case "RETRY_PAY" -> Invoice.retrieve(target).pay(params,options);
-                case "FINALIZE_INVOICE" -> Invoice.retrieve(target).finalizeInvoice(params,options);
-                case "VOID_INVOICE" -> Invoice.retrieve(target).voidInvoice(params,options);
                 case "CANCEL_SUBSCRIPTION" -> Subscription.retrieve(target).cancel(params,options);
                 case "CANCEL_SCHEDULE" -> SubscriptionSchedule.retrieve(target).cancel(params,options);
                 case "RELEASE_SCHEDULE" -> SubscriptionSchedule.retrieve(target).release(params,options);

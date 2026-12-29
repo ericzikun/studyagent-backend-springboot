@@ -2198,7 +2198,7 @@ class SubscriptionPaymentRecoveryServiceTest {
         service.runDueAction(10L);verify(stripe,never()).execute(any());assertEquals("SKIPPED",action.getStatus());
     }
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings={"pending","refunded","review_required","refund_pending"})
+    @org.junit.jupiter.params.provider.ValueSource(strings={"pending","refunded","review_required","refund_pending","async"})
     void supersededPassLatePaymentRecordsCashWithoutGrantingPassOrRefundingItAutomatically(String state) {
         var root=existingRoot();ownedFixture(root,snapshot());var quota=injectQuota();var end=passCleanupIntent();end.setPayloadJson("{\"study_pass_id\":7,\"subscription_id\":\"sub_pass\",\"checkout_id\":\"cs_pass\"}");when(actions.selectStudyPassTargets("cs_pass")).thenReturn(List.of(end));
         var passSub=new Subscription();passSub.setId("sub_pass");passSub.setCustomer("cus_old");passSub.setStatus("canceled");when(stripe.readSubscription("sub_pass")).thenReturn(passSub);
@@ -2206,9 +2206,15 @@ class SubscriptionPaymentRecoveryServiceTest {
         var paid=paidSnapshot();paid.invoice().setId("in_pass");paid.invoice().setSubscription("sub_pass");paid.subscription().setId("sub_pass");paid.charge().setInvoice("in_pass");when(stripe.readInvoice("in_pass")).thenReturn(paid);
         var pass=new StudyPassEntity();pass.setId(7L);pass.setClerkUserId("user");pass.setStatus("superseded");pass.setOrderId(5L);pass.setPassCode("pass_reading");pass.setStripeSubscriptionId("sub_pass");var mapper=mock(StudyPassMapper.class);when(mapper.selectById(7L)).thenReturn(pass);org.springframework.test.util.ReflectionTestUtils.setField(service,"passes",mapper);
         var order=new RechargeOrderEntity();order.setId(5L);order.setClerkUserId("user");order.setOrderType("study_pass");order.setStatus(state);order.setFailureReason("checkout_refund_pending:re_old");order.setPriceCents(2900);when(orders.selectById(5L)).thenReturn(order);
+        if ("async".equals(state)) {
+            order.setStatus("pending"); paid.charge().setAmountRefunded(2900L); paid.charge().setRefunded(true);
+            attachRefund(paid.charge(),"pending",2900L);
+        }
         var event=ApiResource.GSON.fromJson("{\"id\":\"evt_pass_paid_late\",\"type\":\"checkout.session.completed\",\"data\":{\"object\":{\"id\":\"cs_pass\"}}}",Event.class);
         assertTrue(service.tryProcessEvent(event));
-        if ("pending".equals(state)) {
+        if ("async".equals(state)) {
+            assertEquals("review_required",order.getStatus());
+        } else if ("pending".equals(state)) {
             assertEquals("completed",order.getStatus());assertEquals("in_pass",order.getStripeInvoiceId());
         } else {
             assertEquals(state,order.getStatus());
@@ -2263,7 +2269,14 @@ class SubscriptionPaymentRecoveryServiceTest {
     }
     @Test void olderPartialRefundReadCannotEraseAnAlreadyConfirmedFullRefund() {
         var snap=paidSnapshot();var root=confirmedPaidRoot(snap);root.setStatus("CLOSING");root.setCloseReason("PAYMENT_REFUNDED");root.setGrantState("HELD");root.setRefundedAmountMinor(2900L);root.setRefundState("FULL");ownedFixture(root,snap);injectQuota();
-        var oldCharge=new Charge();oldCharge.setId("ch_old");oldCharge.setAmount(2900L);oldCharge.setAmountRefunded(100L);when(stripe.readCharge("ch_old")).thenReturn(oldCharge);
+        var sale = new RechargeOrderEntity();
+        sale.setId(1L); sale.setClerkUserId(root.getClerkUserId()); sale.setOrderType("subscription");
+        sale.setStripeSubscriptionId(root.getStripeSubscriptionId()); sale.setStripeInvoiceId("in_old");
+        sale.setStripePaymentIntentId("pi_old"); sale.setCurrency("usd"); sale.setPriceCents(2900); sale.setStatus("refunded");
+        when(orders.selectOne(any())).thenReturn(sale);
+        snap.charge().setAmountRefunded(100L);
+        attachRefund(snap.charge(),"succeeded",100L);
+        when(stripe.readCharge("ch_old")).thenReturn(snap.charge());
         var event=ApiResource.GSON.fromJson("{\"id\":\"evt_old_refund\",\"type\":\"charge.refunded\",\"data\":{\"object\":{\"id\":\"ch_old\",\"invoice\":\"in_old\"}}}",Event.class);
         assertTrue(service.tryProcessEvent(event));assertEquals(2900L,root.getRefundedAmountMinor());assertEquals("HELD",root.getGrantState());assertEquals("CLOSING",root.getStatus());
     }
@@ -2704,8 +2717,18 @@ class SubscriptionPaymentRecoveryServiceTest {
         var action=readyAction("SET_CANCEL_PREFERENCE","sub_old");action.setActionKey("old_intent");action.setPayloadJson("{\"cancel_at_period_end\":true}");
         service.runDueAction(10L);assertEquals("SKIPPED",action.getStatus());verify(stripe,never()).execute(any());
     }
+    private static void attachRefund(Charge charge, String status, long amount) {
+        var receipt = new com.stripe.model.Refund();
+        receipt.setId("re_verified"); receipt.setStatus(status); receipt.setAmount(amount);
+        receipt.setCurrency(charge.getCurrency()); receipt.setPaymentIntent(charge.getPaymentIntent());
+        receipt.setCharge(charge.getId());
+        var list = new com.stripe.model.RefundCollection();
+        list.setHasMore(false); list.setData(List.of(receipt)); charge.setRefunds(list);
+    }
+
     @Test void fullyRefundedCashObservedBeforePaidEventNeverGrantsQuota() {
         enable();var snap=paidSnapshot();snap.charge().setAmountRefunded(2900L);snap.charge().setRefunded(true);
+        attachRefund(snap.charge(),"succeeded",2900L);
         var root=existingRoot();root.setGrantState("NONE");root.setContractSnapshot("{\"price_id\":\"price_old\",\"quantity\":1}");ownedFixture(root,snap);var quota=injectQuota();
         assertTrue(service.tryProcessEvent(event()));assertEquals("HELD",root.getGrantState());assertEquals("FULL",root.getRefundState());verifyNoInteractions(quota);
     }

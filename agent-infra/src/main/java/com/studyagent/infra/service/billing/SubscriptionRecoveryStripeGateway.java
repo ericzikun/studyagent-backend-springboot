@@ -59,6 +59,14 @@ public class SubscriptionRecoveryStripeGateway {
             else for(var line:invoice.getLines().list(Map.of("limit",100L)).autoPagingIterable())lines.add(line);
             PaymentIntent pi=invoice.getPaymentIntent()==null?null:PaymentIntent.retrieve(invoice.getPaymentIntent());
             Charge charge=pi==null||pi.getLatestCharge()==null?null:Charge.retrieve(pi.getLatestCharge());
+            // Read refund history outside membership transactions, including returned
+            // transfers where Stripe has already reset amount_refunded to zero.
+            if (charge != null && Boolean.TRUE.equals(charge.getPaid()) && Boolean.TRUE.equals(charge.getCaptured())) {
+                var receipts = new RefundCollection();
+                receipts.setData(listChargeRefunds(charge.getId()));
+                receipts.setHasMore(false);
+                charge.setRefunds(receipts);
+            }
             Subscription sub=null;SubscriptionSchedule schedule=null;
             try {
                 sub=Subscription.retrieve(invoice.getSubscription());

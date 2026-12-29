@@ -15,6 +15,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -52,7 +53,28 @@ public class VerlaSseGateway {
     private final AtomicLong idleClosedTotal = new AtomicLong();
     private final AtomicLong userLimitRejectedTotal = new AtomicLong();
 
+    // A blocked write must not keep a dead connection counted forever.
+    private static final long MAX_WRITE_NANOS = java.time.Duration.ofSeconds(60).toNanos();
+
+    // Private to this gateway so Boot still configures the shared @Scheduled executor.
+    private final ThreadPoolTaskScheduler heartbeatScheduler = new ThreadPoolTaskScheduler();
+
+    private final ThreadPoolTaskScheduler leaseScheduler = new ThreadPoolTaskScheduler();
+
     @PostConstruct
+    void start() {
+        registerGauge();
+        heartbeatScheduler.setThreadNamePrefix("verla-sse-heartbeat-");
+        heartbeatScheduler.setAwaitTerminationSeconds(5);
+        heartbeatScheduler.initialize();
+        var interval = java.time.Duration.ofMillis(sseProperties.getHeartbeatIntervalMs());
+        leaseScheduler.setThreadNamePrefix("verla-sse-lease-");
+        leaseScheduler.setAwaitTerminationSeconds(5);
+        leaseScheduler.initialize();
+        leaseScheduler.scheduleWithFixedDelay(this::renewLeases, interval);
+        heartbeatScheduler.scheduleWithFixedDelay(this::heartbeat, interval);
+    }
+
     void registerGauge() {
         meterRegistry.gauge("verla.sse.connections.total", Tags.empty(), this,
                 g -> g.emitters.values().stream().mapToInt(List::size).sum());
@@ -68,6 +90,8 @@ public class VerlaSseGateway {
 
     @PreDestroy
     void closeAll() {
+        leaseScheduler.shutdown();
+        heartbeatScheduler.shutdown();
         emitters.forEach((cid, list) -> {
             for (EmitterRegistration reg : list) {
                 completeQuietly(reg.emitter);
@@ -178,7 +202,25 @@ public class VerlaSseGateway {
         }
     }
 
-    @Scheduled(fixedDelayString = "${verla.sse.heartbeat-interval-ms:15000}")
+    // Never wait for deliveryLock, servlet I/O or replay queries on this thread.
+    void renewLeases() {
+        emitters.forEach((cid, list) -> {
+            for (EmitterRegistration reg : list) {
+                if (reg.closed.get()) continue;
+                long started = reg.writeStartedNanos;
+                boolean stalled = started != 0 && System.nanoTime() - started >= MAX_WRITE_NANOS;
+                try {
+                    if (!stalled && leases.renew(reg.clerkUserId, cid, reg.lease)) continue;
+                } catch (RuntimeException ex) {
+                    log.warn("SSE lease renewal failed cid={}", cid, ex);
+                }
+                remove(cid, reg);
+                // complete() can wait for an in-flight write. Keep it off the lease thread.
+                heartbeatScheduler.execute(() -> completeQuietly(reg.emitter));
+            }
+        });
+    }
+
     public void heartbeat() {
         if (emitters.isEmpty()) {
             return;
@@ -186,11 +228,6 @@ public class VerlaSseGateway {
         emitters.forEach((cid, list) -> {
             for (EmitterRegistration reg : list) {
                 try {
-                    if (!leases.renew(reg.clerkUserId, cid, reg.lease)) {
-                        completeQuietly(reg.emitter);
-                        remove(cid, reg);
-                        continue;
-                    }
                     sendHeartbeat(reg);
                 } catch (Exception e) {
                     completeQuietly(reg.emitter);
@@ -288,7 +325,7 @@ public class VerlaSseGateway {
             return true;
         }
         try {
-            reg.emitter.send(SseEmitter.event()
+            write(reg, SseEmitter.event()
                     .id(String.valueOf(eventId))
                     .name("verla")
                     .data(VerlaSseEventVO.from(payload), MediaType.APPLICATION_JSON));
@@ -311,7 +348,17 @@ public class VerlaSseGateway {
 
     private void sendHeartbeat(EmitterRegistration reg) throws IOException {
         synchronized (reg.deliveryLock) {
-            reg.emitter.send(SseEmitter.event().name("ping").data("h"));
+            if (!reg.closed.get()) write(reg, SseEmitter.event().name("ping").data("h"));
+        }
+    }
+
+    // Both event and ping writes already hold this connection's deliveryLock.
+    private void write(EmitterRegistration reg, SseEmitter.SseEventBuilder frame) throws IOException {
+        reg.writeStartedNanos = System.nanoTime();
+        try {
+            reg.emitter.send(frame);
+        } finally {
+            reg.writeStartedNanos = 0;
         }
     }
 
@@ -381,6 +428,7 @@ public class VerlaSseGateway {
         private long pendingThrough;
         private boolean replaying = true;
         private long lastSentEventId;
+        private volatile long writeStartedNanos;
         private volatile long lastBusinessWriteAtMs;
 
         private EmitterRegistration(

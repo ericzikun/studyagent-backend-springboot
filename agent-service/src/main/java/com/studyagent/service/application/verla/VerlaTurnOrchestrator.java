@@ -16,6 +16,7 @@ import com.studyagent.common.verla.envelope.VerlaSessionRef;
 import com.studyagent.common.verla.envelope.VerlaTurnRef;
 import com.studyagent.common.verla.util.VerlaCorrelationId;
 import com.studyagent.service.application.MqOutboxService;
+import com.studyagent.service.domain.mq.MqOutbox;
 import com.studyagent.service.application.verla.entitlement.EffectiveEntitlements;
 import com.studyagent.service.application.verla.entitlement.EntitlementService;
 import com.studyagent.service.application.verla.dto.PlanConfirmResult;
@@ -338,8 +339,9 @@ public class VerlaTurnOrchestrator {
         }
 
         SessionStatus curSession = SessionStatus.valueOf(session.getStatus());
-        if (curSession.isTerminal()) {
-            throw new BusinessException(ApiCode.ILLEGAL_STATE, "assignment chat session already terminal");
+        if (curSession.isTerminal() || curSession == SessionStatus.CANCELLING) {
+            return SendMessageResult.builder().turnId(turn.getId()).userMessageId(turn.getUserMessageId())
+                    .agentSessionId(sessionId).build();
         }
         session.setStatus(sessionStateMachine.next(curSession, SessionEvent.USER_CANCEL).name());
         session.setUpdatedAt(LocalDateTime.now());
@@ -352,9 +354,14 @@ public class VerlaTurnOrchestrator {
             turnRepository.save(turn);
         }
 
-        VerlaCommandEnvelope env = buildAssignmentChatCancelEnvelope(conv, turn, session);
-        mqOutboxService.createVerlaCommand(env, commandExchange,
-                VerlaCommandAction.CMD_ASSIGNMENT_CHAT_CONTROL_CANCEL.getCode());
+        MqOutbox revoked = curSession == SessionStatus.DISPATCHING ? mqOutboxService.revokeUnpublished(sessionId) : null;
+        if (revoked != null) {
+            onUndeliveredCommand(revoked);
+        } else {
+            VerlaCommandEnvelope env = buildAssignmentChatCancelEnvelope(conv, turn, session);
+            mqOutboxService.createVerlaCommand(env, commandExchange,
+                    VerlaCommandAction.CMD_ASSIGNMENT_CHAT_CONTROL_CANCEL.getCode());
+        }
         return SendMessageResult.builder()
                 .turnId(turn.getId())
                 .userMessageId(turn.getUserMessageId())
@@ -753,9 +760,7 @@ public class VerlaTurnOrchestrator {
         }
 
         SessionStatus curSession = SessionStatus.valueOf(session.getStatus());
-        if (curSession.isTerminal()) {
-            throw new BusinessException(ApiCode.ILLEGAL_STATE, "assignment run already terminal");
-        }
+        if (curSession.isTerminal() || curSession == SessionStatus.CANCELLING) return;
 
         VerlaTurn turn = turnRepository.findByIdForUpdate(session.getTurnId());
         if (turn == null) {
@@ -768,12 +773,22 @@ public class VerlaTurnOrchestrator {
         sessionRepository.save(session);
 
         TurnStatus curTurn = TurnStatus.valueOf(turn.getStatus());
+        if (curTurn == TurnStatus.CREATED) {
+            curTurn = turnStateMachine.next(curTurn, TurnEvent.SKIP_PLAN);
+        }
         if (!curTurn.isTerminal()) {
             turn.setStatus(turnStateMachine.next(curTurn, TurnEvent.USER_CANCEL).name());
             turn.setUpdatedAt(LocalDateTime.now());
             turnRepository.save(turn);
         }
 
+        if (curSession == SessionStatus.DISPATCHING) {
+            MqOutbox revoked = mqOutboxService.revokeUnpublished(sessionId);
+            if (revoked != null) {
+                onUndeliveredCommand(revoked);
+                return;
+            }
+        }
         VerlaCommandAction cancelAction;
         if (VerlaSessionKind.SIMULATION.name().equals(session.getKind())) {
             cancelAction = VerlaCommandAction.CMD_SIMULATION_CONTROL_CANCEL;
@@ -1471,17 +1486,19 @@ public class VerlaTurnOrchestrator {
         if (s == null) {
             return false;
         }
-        VerlaTurn turn = turnRepository.findByIdForUpdate(s.getTurnId());
-
         SessionStatus curSess = SessionStatus.valueOf(s.getStatus());
-        if (!curSess.isTerminal()) {
-            SessionStatus nextSess = sessionStateMachine.next(curSess, SessionEvent.AGENT_COMPLETED);
-            s.setStatus(nextSess.name());
-            s.setEndedAt(LocalDateTime.now());
-            s.setUpdatedAt(LocalDateTime.now());
-            s.setResultJson(serializeJson(result));
-            sessionRepository.save(s);
+        if (curSess.isTerminal()) return false;
+        if (curSess == SessionStatus.CANCELLING) {
+            onAgentCancelled(agentSessionId);
+            return false;
         }
+        VerlaTurn turn = turnRepository.findByIdForUpdate(s.getTurnId());
+        SessionStatus nextSess = sessionStateMachine.next(curSess, SessionEvent.AGENT_COMPLETED);
+        s.setStatus(nextSess.name());
+        s.setEndedAt(LocalDateTime.now());
+        s.setUpdatedAt(LocalDateTime.now());
+        s.setResultJson(serializeJson(result));
+        sessionRepository.save(s);
 
         if (VerlaSessionKind.SIMULATION.name().equals(s.getKind())
                 && s.getQuotaLedgerId() == null) {
@@ -1897,27 +1914,58 @@ public class VerlaTurnOrchestrator {
     //   }
 
     /**
-     * AGENT_FAILED：agent session FAILED + turn FAILED。
+     * 已确定没有投递的命令在本地结束，沿用原终态和退款路径。
      */
+    @Transactional(propagation = Propagation.REQUIRED)
+    public void onUndeliveredCommand(MqOutbox command) {
+        Long id = command.getSessionId();
+        VerlaSession session = sessionRepository.findByIdForUpdate(id);
+        if (session == null) return;
+        SessionStatus status = SessionStatus.valueOf(session.getStatus());
+        if (status != SessionStatus.DISPATCHING && status != SessionStatus.CANCELLING) return;
+        boolean cancelled = status == SessionStatus.CANCELLING;
+        if ("cmd.note.generate".equals(command.getAction())) {
+            try {
+                var payload = objectMapper.readTree(command.getPayload()).path("payload");
+                eventPublisher.publishEvent(new UndeliveredNote(session.getConversationId(),
+                        payload.path("mode").asText(null), payload.path("attemptId").asText(null), cancelled));
+            } catch (java.io.IOException ex) {
+                throw new IllegalStateException("Cannot identify undelivered note", ex);
+            }
+        }
+        if (cancelled) {
+            onAgentCancelled(id);
+        } else {
+            onAgentFailed(id, Map.of("code", "MQ_UNDELIVERED", "message", "Command was not routed"));
+        }
+    }
+
+    public record UndeliveredNote(Long conversationId, String mode, String attemptId, boolean cancelled) {}
+
     @Transactional(propagation = Propagation.REQUIRED)
     public void onAgentFailed(Long agentSessionId, Map<String, Object> errorBlock) {
         VerlaSession s = sessionRepository.findByIdForUpdate(agentSessionId);
         if (s == null) {
             return;
         }
-        VerlaTurn turn = turnRepository.findByIdForUpdate(s.getTurnId());
-
         SessionStatus curSess = SessionStatus.valueOf(s.getStatus());
-        if (!curSess.isTerminal()) {
-            SessionStatus nextSess = sessionStateMachine.next(curSess, SessionEvent.AGENT_FAILED);
-            s.setStatus(nextSess.name());
-            s.setEndedAt(LocalDateTime.now());
-            s.setUpdatedAt(LocalDateTime.now());
-            s.setErrorJson(serializeJson(errorBlock));
-            sessionRepository.save(s);
+        if (curSess.isTerminal()) return;
+        if (curSess == SessionStatus.CANCELLING) {
+            onAgentCancelled(agentSessionId);
+            return;
         }
+        VerlaTurn turn = turnRepository.findByIdForUpdate(s.getTurnId());
+        SessionStatus nextSess = sessionStateMachine.next(curSess, SessionEvent.AGENT_FAILED);
+        s.setStatus(nextSess.name());
+        s.setEndedAt(LocalDateTime.now());
+        s.setUpdatedAt(LocalDateTime.now());
+        s.setErrorJson(serializeJson(errorBlock));
+        sessionRepository.save(s);
 
         TurnStatus curTurn = TurnStatus.valueOf(turn.getStatus());
+        if (curTurn == TurnStatus.CREATED) {
+            curTurn = turnStateMachine.next(curTurn, TurnEvent.SKIP_PLAN);
+        }
         boolean agentTurnJustFailed = !curTurn.isTerminal();
         if (!curTurn.isTerminal()) {
             TurnStatus nextTurn = turnStateMachine.next(curTurn, TurnEvent.AGENT_FAIL);
@@ -2092,19 +2140,23 @@ public class VerlaTurnOrchestrator {
         if (s == null) {
             return;
         }
-        VerlaTurn turn = turnRepository.findByIdForUpdate(s.getTurnId());
-
         SessionStatus curSess = SessionStatus.valueOf(s.getStatus());
-        if (!curSess.isTerminal()) {
-            SessionStatus nextSess = sessionStateMachine.next(curSess, SessionEvent.AGENT_CANCELLED);
-            s.setStatus(nextSess.name());
-            s.setEndedAt(LocalDateTime.now());
-            s.setUpdatedAt(LocalDateTime.now());
-            sessionRepository.save(s);
-        }
+        if (curSess.isTerminal()) return;
+        VerlaTurn turn = turnRepository.findByIdForUpdate(s.getTurnId());
+        SessionStatus nextSess = sessionStateMachine.next(curSess, SessionEvent.AGENT_CANCELLED);
+        s.setStatus(nextSess.name());
+        s.setEndedAt(LocalDateTime.now());
+        s.setUpdatedAt(LocalDateTime.now());
+        sessionRepository.save(s);
 
         TurnStatus curTurn = TurnStatus.valueOf(turn.getStatus());
-        if (curTurn == TurnStatus.CANCELLING) {
+        // Python can report cancellation before Java has received a cancel request.
+        boolean writing = "AI_DETECTION".equals(s.getFeatureCode()) || "AI_HUMANIZER".equals(s.getFeatureCode());
+        boolean ownsTurn = !writing || agentSessionId.equals(turn.getActiveSessionId());
+        if (ownsTurn && (curTurn == TurnStatus.CANCELLING || (writing && curTurn == TurnStatus.RUNNING_AGENT))) {
+            if (curTurn == TurnStatus.RUNNING_AGENT) {
+                curTurn = turnStateMachine.next(curTurn, TurnEvent.USER_CANCEL);
+            }
             TurnStatus nextTurn = turnStateMachine.next(curTurn, TurnEvent.CANCEL_CONFIRMED);
             turn.setStatus(nextTurn.name());
             turn.setEndedAt(LocalDateTime.now());

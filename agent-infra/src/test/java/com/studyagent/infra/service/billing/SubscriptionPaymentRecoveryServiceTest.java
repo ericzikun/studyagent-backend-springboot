@@ -2043,7 +2043,7 @@ class SubscriptionPaymentRecoveryServiceTest {
         var ledger=failureLedger();
         org.springframework.test.util.ReflectionTestUtils.setField(service,"frontendUrl","https://app.example.test");
         var clerk=mock(com.studyagent.service.domain.user.ClerkClient.class);
-        when(clerk.getUserEmail("user")).thenReturn("own@example.test");
+        when(clerk.getUserEmailOrThrowIfMissing("user")).thenReturn("own@example.test");
         var requests=new ArrayList<org.springframework.web.reactive.function.client.ClientRequest>();
         var web=org.springframework.web.reactive.function.client.WebClient.builder().exchangeFunction(request->{
             requests.add(request);
@@ -2094,7 +2094,7 @@ class SubscriptionPaymentRecoveryServiceTest {
         assertEquals(1,ledger.stream().filter(a->"SEND_EMAIL".equals(a.getActionType())).count());
         assertEquals(frozen,reminder.getPayloadJson());assertEquals(originalKey,reminder.getProviderIdempotencyKey());assertEquals("SUCCEEDED",reminder.getStatus());
         verify(sender,times(1)).prepare(root,"https://app.example.test/billing/recovery/"+root.getPublicReference()+"");
-        verify(sender,times(1)).send(frozen,originalKey);verify(clerk,times(1)).getUserEmail("user");
+        verify(sender,times(1)).send(frozen,originalKey);verify(clerk,times(1)).getUserEmailOrThrowIfMissing("user");
         assertEquals(1,requests.size());assertEquals(org.springframework.http.HttpMethod.POST,requests.get(0).method());
         assertEquals("https://api.resend.com/emails",requests.get(0).url().toString());assertEquals(originalKey,requests.get(0).headers().getFirst("Idempotency-Key"));
         verify(recoveries,times(1)).insert(any(SubscriptionPaymentRecoveryEntity.class));
@@ -3894,5 +3894,30 @@ class SubscriptionPaymentRecoveryServiceTest {
                 () -> service.setCancellationPreference("user", 1L, true)).getCode());
         verify(stripe, never()).execute(any());
         assertEquals("GRANTED", f.root().getGrantState());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"true,0,REVIEW,0","false,0,READY,5","false,1,READY,30","false,2,REVIEW,0"})
+    void reminderPreparationIsBoundedWithoutDispatch(boolean missing,int previous,String status,int delay) {
+        var action=unknownMailFixture(10);action.setStatus("READY");action.setFirstDispatchedAt(null);
+        action.setPayloadJson("{\"recovery_id\":1}");
+        action.setResultJson("{\"email_prepare_failures\":"+previous+"}");
+        var sender=mock(com.studyagent.infra.notification.BillingPaymentRecoveryEmailSender.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"emailSender",sender);
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"frontendUrl","https://app.example.test");
+        when(sender.prepare(any(),any())).thenThrow(missing
+                ? new com.studyagent.service.domain.user.ClerkClient.UserNotFoundException()
+                : new com.studyagent.infra.notification.BillingPaymentRecoveryEmailSender.AddressUnavailableException());
+        var before=com.studyagent.common.datetime.DateTimeFormats.now();
+        service.runDueAction(10L);
+        verify(actions).recordMailPreparationFailure(eq(10L),eq(0),eq(previous+1),eq(status),
+                eq(missing?"CLERK_USER_NOT_FOUND":"MAIL_ADDRESS_UNAVAILABLE"),
+                argThat(next->!next.isBefore(before.plusMinutes(delay)) && next.isBefore(before.plusMinutes(delay).plusSeconds(10))),any());
+        action.setNextRunAt(before.plusMinutes(5));
+        service.runDueAction(10L);
+        verify(sender).prepare(any(),any());
+        verify(sender,never()).send(any(),any());
+        verify(actions,never()).claim(anyLong(),anyInt(),anyString(),any(),any());
+        verify(stripe,never()).execute(any());
     }
 }

@@ -7,6 +7,18 @@ import java.time.LocalDateTime;
 import java.util.List;
 
 public interface SubscriptionRecoveryActionMapper extends BaseMapper<SubscriptionRecoveryActionEntity> {
+    // Preparation precedes provider dispatch. Never consume transport attempts or replace a newer claim.
+    @Update("""
+            UPDATE subscription_payment_recovery_actions
+            SET result_json=JSON_SET(COALESCE(result_json,JSON_OBJECT()),'$.email_prepare_failures',#{failures}),
+                status=#{status},last_error=#{error},next_run_at=#{next},version=version+1,updated_at=#{now}
+            WHERE id=#{id} AND version=#{version} AND action_type='SEND_EMAIL' AND status='READY'
+              AND first_dispatched_at IS NULL AND next_run_at<=#{now}
+              AND JSON_EXTRACT(payload_json,'$.to') IS NULL
+            """)
+    int recordMailPreparationFailure(@Param("id") long id,@Param("version") int version,@Param("failures") int failures,
+            @Param("status") String status,@Param("error") String error,@Param("next") LocalDateTime next,@Param("now") LocalDateTime now);
+
     // Alias enrichment never changes dispatch ownership, status, version or frozen provider payload.
     @Update("""
             UPDATE subscription_payment_recovery_actions SET status='DISPATCHING',lease_token=#{token},lease_until=#{leaseUntil},version=version+1,updated_at=#{now}

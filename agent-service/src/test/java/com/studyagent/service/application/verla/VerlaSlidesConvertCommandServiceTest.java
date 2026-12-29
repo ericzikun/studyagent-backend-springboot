@@ -137,40 +137,9 @@ class VerlaSlidesConvertCommandServiceTest {
         }
 
         @Override
-        public List<MqOutbox> findPendingMessages(int limit, LocalDateTime currentTime) {
-            return List.of();
-        }
-
-        @Override
-        public List<MqOutbox> claimPendingMessages(int limit, String workerId, LocalDateTime currentTime, LocalDateTime leaseUntil) {
-            return List.of();
-        }
-
-        @Override
-        public MqOutbox claimMessage(Long id, String workerId, LocalDateTime currentTime, LocalDateTime leaseUntil) {
+        public MqOutbox revokeUnpublished(Long sessionId) {
             return null;
         }
-
-        @Override
-        public void markAsSent(Long id) { }
-
-        @Override
-        public void markAsSent(Long id, String workerId) { }
-
-        @Override
-        public void markForRetry(Long id, String errorMessage, LocalDateTime nextRetryAt) { }
-
-        @Override
-        public void markForRetry(Long id, String workerId, String errorMessage, LocalDateTime nextRetryAt) { }
-
-        @Override
-        public void markAsFailed(Long id, String errorMessage) { }
-
-        @Override
-        public void markAsFailed(Long id, String workerId, String errorMessage) { }
-
-        @Override
-        public void releaseClaim(Long id, String workerId) { }
 
         @Override
         public int countDeferredAssignmentRunAhead(Long id, LocalDateTime createdAt) {

@@ -22,6 +22,7 @@ import com.studyagent.service.domain.verla.repo.VerlaAttachmentRepository;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.nio.charset.StandardCharsets;
@@ -313,7 +314,17 @@ public class DemoNoteService {
                                                 String outputLanguage, String query,
                                                 String infographicStyle, List<String> features,
                                                 String youtubeUrl, Map<String, Object> examReferences) {
-        NoteConversation c = getOwned(clerkUserId, conversationId);
+        NoteConversation input = prepareSource(clerkUserId, sourceType, objectId, text, filename,
+                courseName, learningGoal, outputLanguage, query, infographicStyle, features, youtubeUrl, examReferences);
+        return saveFirstTurn(clerkUserId, conversationId, input, query);
+    }
+
+    // 只构造本次输入，不写入会话。附件校验和引用解析在获取行锁前完成。
+    public NoteConversation prepareSource(String clerkUserId, String sourceType, String objectId,
+                                          String text, String filename, String courseName, String learningGoal,
+                                          String outputLanguage, String query, String infographicStyle,
+                                          List<String> features, String youtubeUrl, Map<String, Object> examReferences) {
+        NoteConversation c = new NoteConversation();
         String rawYoutubeUrl = blankToNull(youtubeUrl);
         String normalizedType = normalizeSourceType(sourceType, objectId, text, rawYoutubeUrl);
         if (SOURCE_TYPE_FILE_YOUTUBE.equals(normalizedType)) {
@@ -361,14 +372,36 @@ public class DemoNoteService {
         c.setLearningGoal(normalizeLearningGoal(learningGoal));
         c.setExamReferencesJson(serializeExamReferences(normalizeExamReferences(clerkUserId, examReferences)));
         c.setOutputLanguage(truncateToNull(outputLanguage, OUTPUT_LANGUAGE_MAX_LENGTH));
+        c.setInfographicStyle(normalizeInfographicStyle(infographicStyle));
+        c.setFeatures(normalizeNoteFeatures(features));
+        validateMessage(query, true);
+        return c;
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public NoteTurnPreparation saveFirstTurn(String clerkUserId, Long conversationId, NoteConversation input, String query) {
+        NoteConversation c = getOwned(clerkUserId, conversationId);
+        if (STATUS_GENERATING.equals(c.getStatus()) || INFOGRAPHIC_STATUS_GENERATING.equals(c.getInfographicStatus())) {
+            throw new BusinessException(ApiCode.ILLEGAL_STATE.getCode(), "正在生成，请稍候");
+        }
+        c.setSourceType(input.getSourceType());
+        c.setAttachmentObjectId(input.getAttachmentObjectId());
+        c.setAttachmentFilename(input.getAttachmentFilename());
+        c.setYoutubeUrl(input.getYoutubeUrl());
+        c.setInputText(input.getInputText());
+        c.setTitle(input.getTitle());
+        c.setCourseName(input.getCourseName());
+        c.setLearningGoal(input.getLearningGoal());
+        c.setExamReferencesJson(input.getExamReferencesJson());
+        c.setOutputLanguage(input.getOutputLanguage());
         // 空值表示“没改风格”：重新生成时沿用会话已有选择；旧会话/首轮回落 classic。
-        String requestedStyle = normalizeInfographicStyle(infographicStyle);
+        String requestedStyle = input.getInfographicStyle();
         c.setInfographicStyle(requestedStyle != null
                 ? requestedStyle
                 : (c.getInfographicStyle() == null || c.getInfographicStyle().isBlank()
                         ? INFOGRAPHIC_STYLE_CLASSIC : c.getInfographicStyle()));
         // null = 旧客户端（按全部生成）；空列表 = 只生成笔记正文。
-        c.setFeatures(normalizeNoteFeatures(features));
+        c.setFeatures(input.getFeatures());
         c.setNoteMd(null);
         // 重新生成时先清掉旧 extras：否则导图/博客 tab 会在新结果到达前展示上一版内容
         c.setMindmapJson(null);
@@ -390,10 +423,19 @@ public class DemoNoteService {
         repo.deleteMessages(c.getId());
         String q = blankToNull(query);
         if (q != null) {
-            ensureTextFitsCommandPayload(q, "本轮提问");
             appendMessage(c, NoteMessage.ROLE_USER, NoteMessage.TYPE_TEXT, q);
         }
         return NoteTurnPreparation.builder().conversation(c).history(List.of()).build();
+    }
+
+    public String validateMessage(String message, boolean optional) {
+        String text = blankToNull(message);
+        if (text != null) {
+            ensureTextFitsCommandPayload(text, "本轮提问");
+        } else if (!optional) {
+            throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "请输入内容后再发送");
+        }
+        return text;
     }
 
     /**
@@ -403,11 +445,7 @@ public class DemoNoteService {
     @Transactional
     public NoteTurnPreparation prepareFollowUpTurn(String clerkUserId, Long conversationId, String message) {
         NoteConversation c = getOwned(clerkUserId, conversationId);
-        String text = blankToNull(message);
-        if (text == null) {
-            throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "请输入内容后再发送");
-        }
-        ensureTextFitsCommandPayload(text, "本轮提问");
+        String text = validateMessage(message, false);
         List<Map<String, Object>> history = buildHistory(c.getId());
         appendMessage(c, NoteMessage.ROLE_USER, NoteMessage.TYPE_TEXT, text);
         c.setStatus(STATUS_GENERATING);
@@ -1304,6 +1342,11 @@ public class DemoNoteService {
     public QuizSubmissionResult submitQuizAttempt(String clerkUserId, Long conversationId,
                                                 Map<String, Object> rawAnswers, Integer durationSec) {
         NoteConversation c = getOwned(clerkUserId, conversationId);
+        // 显式重做会清空答卷。持锁读取到已有提交时只返回首次结果，不再派发。
+        String existingId = extractAttemptId(c.getQuizAttemptJson());
+        if (existingId != null) {
+            return new QuizSubmissionResult(c, false, existingId);
+        }
         List<Map<String, Object>> questions = parseQuizQuestions(c.getQuizJson());
         if (questions.isEmpty()) {
             throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "模拟试卷尚未生成");
@@ -1831,6 +1874,17 @@ public class DemoNoteService {
         props.put("has_study_guide", c.getStudyGuideMd() != null && !c.getStudyGuideMd().isBlank());
         props.put("blog_audio_status", c.getBlogAudioStatus());
         captureNoteAnalytics(c, AnalyticsEvents.NOTE_GENERATION_COMPLETED, props);
+    }
+
+    /** 补图未投递时只结束待生成的图片，不改变正文或已交付的图片。 */
+    @Transactional
+    public void markUndeliveredInfographic(Long verlaConversationId) {
+        NoteConversation c = repo.findByVerlaConversationId(verlaConversationId).orElse(null);
+        if (c != null && INFOGRAPHIC_STATUS_GENERATING.equals(c.getInfographicStatus())
+                && (c.getInfographicUrl() == null || c.getInfographicUrl().isBlank())) {
+            c.setInfographicStatus(INFOGRAPHIC_STATUS_FAILED);
+            repo.saveConversation(c, Change.INFOGRAPHIC_STATUS);
+        }
     }
 
     /** 失败态是 best-effort：只影响前端提示，不阻塞事件 drain。 */

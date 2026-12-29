@@ -2,6 +2,7 @@ package com.studyagent.infra.mapper.verla;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.studyagent.infra.entity.verla.VerlaSessionEntity;
+import org.apache.ibatis.annotations.Delete;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
@@ -50,26 +51,13 @@ public interface VerlaSessionMapper extends BaseMapper<VerlaSessionEntity> {
                         @Param("ledgerId") Long ledgerId,
                         @Param("amount") Long amount);
 
-    /**
-     * 统计占用 assignment run 并发 slot 的 session 数。
-     * <p>
-     * 仅计已真正占用 slot 的任务：{@code RUNNING}，或 {@code DISPATCHING} 且 run/retry outbox 已 {@code SENT}。
-     * {@code DISPATCHING + UNSENT}（门控 defer、尚未发往 MQ）不计入，避免排队任务反向占满 slot 导致死锁。
-     */
-    @Select("SELECT COUNT(DISTINCT s.id) FROM verla_sessions s "
-            + "INNER JOIN mq_outbox o ON o.session_id = s.id "
-            + "WHERE o.action IN ('cmd.assignment.run', 'cmd.agent.control.retry') "
-            + "AND (s.status = 'RUNNING' "
-            + "     OR (s.status = 'DISPATCHING' AND o.status = 1))")
+    @Delete("DELETE FROM verla_dispatch_occupancy WHERE session_id=#{id}")
+    int releaseDispatch(@Param("id") Long id);
+
+    @Select("SELECT COUNT(*) FROM verla_dispatch_occupancy WHERE pool_code='assignment'")
     int countActiveAssignmentRuns();
 
-    /**
-     * 统计占用 AI Detection / Humanizer run 派发 slot 的 session 数。
-     */
-    @Select("SELECT COUNT(DISTINCT s.id) FROM verla_sessions s "
-            + "INNER JOIN mq_outbox o ON o.session_id = s.id "
-            + "WHERE o.action = #{action} "
-            + "AND (s.status = 'RUNNING' "
-            + "     OR (s.status = 'DISPATCHING' AND o.status = 1))")
+    @Select("SELECT COUNT(*) FROM verla_dispatch_occupancy WHERE pool_code=CASE #{action} "
+            + "WHEN 'cmd.detection.run' THEN 'detection' WHEN 'cmd.humanizer.run' THEN 'humanizer' END")
     int countActiveCapabilityRuns(@Param("action") String action);
 }

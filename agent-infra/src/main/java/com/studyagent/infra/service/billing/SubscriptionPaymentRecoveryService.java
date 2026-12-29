@@ -1171,6 +1171,16 @@ public class SubscriptionPaymentRecoveryService {
             addAction(root,"PAUSE_COLLECTION","recovery:"+root.getId()+":pause:"+root.getStripeSubscriptionId()+":repair:"+version,root.getStripeSubscriptionId(),Map.of("pause_collection",Map.of("behavior","keep_as_draft")),null,Instant.now());
     }
 
+    private void recordMailFailure(SubscriptionRecoveryActionEntity action, boolean missingUser) {
+        var result=action.getResultJson()==null?Map.of():SubscriptionRecoveryStripeGateway.thaw(action.getResultJson());
+        int failures=result.get("email_prepare_failures") instanceof Number previous ? previous.intValue()+1 : 1;
+        boolean review=missingUser || failures>=3;
+        var now=DateTimeFormats.now();
+        var next=review ? now : now.plusMinutes(failures==1 ? 5 : 30);
+        actions.recordMailPreparationFailure(action.getId(),action.getVersion(),failures,review?"REVIEW":"READY",
+                missingUser?"CLERK_USER_NOT_FOUND":"MAIL_ADDRESS_UNAVAILABLE",next,now);
+    }
+
     public void runDueAction(long actionId){
         var candidate=actions.selectById(actionId);if(candidate==null)return;
         var record=recoveries.selectById(candidate.getRecoveryId());if(record==null)return;
@@ -1180,6 +1190,8 @@ public class SubscriptionPaymentRecoveryService {
         }
         if("UNKNOWN".equals(candidate.getStatus())||("DISPATCHING".equals(candidate.getStatus())&&candidate.getLeaseUntil()!=null&&!candidate.getLeaseUntil().isAfter(DateTimeFormats.now()))){reconcileUnknown(candidate,record);return;}
         if(!"READY".equals(candidate.getStatus()))return;
+        if("SEND_EMAIL".equals(candidate.getActionType()) && candidate.getNextRunAt()!=null
+                && candidate.getNextRunAt().isAfter(DateTimeFormats.now()))return;
         var root=record.getOwnerRecoveryId()==null?record:recoveries.selectById(record.getOwnerRecoveryId());if(root==null)return;
         var snapshot=stripe.readInvoice(root.getStripeInvoiceId());
         var invoices=stripe.listInvoices(root.getStripeSubscriptionId());
@@ -1211,8 +1223,17 @@ public class SubscriptionPaymentRecoveryService {
         if("SEND_EMAIL".equals(candidate.getActionType())&&config.isEmailEnabled()
                 &&com.studyagent.infra.notification.BillingPaymentRecoveryEmailSender.eligible(root)
                 &&reminderProviderEligible(snapshot) && !paymentInFlight(snapshot)
-                &&!SubscriptionRecoveryStripeGateway.thaw(candidate.getPayloadJson()).containsKey("to"))
-            preparedEmail=emailSender.prepare(root,new RecoveryPublicLinks(recoveries).emailUrl(root,frontendUrl));
+                &&!SubscriptionRecoveryStripeGateway.thaw(candidate.getPayloadJson()).containsKey("to")){
+            try {
+                preparedEmail=emailSender.prepare(root,new RecoveryPublicLinks(recoveries).emailUrl(root,frontendUrl));
+            } catch (com.studyagent.service.domain.user.ClerkClient.UserNotFoundException missing) {
+                recordMailFailure(candidate,true);
+                return;
+            } catch (com.studyagent.infra.notification.BillingPaymentRecoveryEmailSender.AddressUnavailableException unavailable) {
+                recordMailFailure(candidate,false);
+                return;
+            }
+        }
         final String frozenEmail=preparedEmail;
         var claimed=locked(root.getId(),(user,r)->{
             var action=actions.selectForUpdate(actionId);if(action==null||!"READY".equals(action.getStatus()))return null;
@@ -1350,6 +1371,7 @@ public class SubscriptionPaymentRecoveryService {
             }
             if("DISABLE_ADVANCE".equals(action.getActionType()) && "PAID".equals(r.getStatus()) && genuineNextCycle(r,targetSnapshot))skip="SKIPPED_NEW_BILLING_CYCLE";
             if("SEND_EMAIL".equals(action.getActionType())){
+                if(!Objects.equals(candidate.getVersion(),action.getVersion()))return null;
                 if(!config.isEmailEnabled())skip="SKIPPED_DISABLED";
                 else if(!com.studyagent.infra.notification.BillingPaymentRecoveryEmailSender.eligible(r) || !reminderProviderEligible(snapshot) || !currentRecovery(user,r))skip="SKIPPED_TERMINAL";
                 else if(paymentInFlight(snapshot) || hasUncertainPayment(r,null) || replacements.selectActive(r.getStripeSubscriptionId())!=null)return null;

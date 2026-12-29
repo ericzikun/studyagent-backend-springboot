@@ -16,7 +16,7 @@ import com.studyagent.service.application.demo.note.NoteBlogTtsService;
 import com.studyagent.service.application.demo.NoteVerlaCommandDispatcher;
 import com.studyagent.service.application.demo.dto.NoteTurnContext;
 import com.studyagent.service.application.verla.VerlaEditorPdfExportService;
-import com.studyagent.service.application.demo.dto.NoteTurnPreparation;
+import com.studyagent.service.application.demo.NoteSubmissionService;
 import com.studyagent.service.domain.demo.note.NoteConversation;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -61,6 +61,7 @@ public class DemoNoteController {
     private final NoteVerlaCommandDispatcher commandDispatcher;
     private final VerlaEditorPdfExportService pdfExportService;
     private final NoteBlogTtsService blogTtsService;
+    private final NoteSubmissionService submissions;
 
     /** 博客语音合成：按自然段切成可拖动定位的音频片段；重复请求命中缓存。 */
     @PostMapping("/conversations/{id}/blog/tts")
@@ -425,15 +426,8 @@ public class DemoNoteController {
             @PathVariable String id,
             @RequestBody(required = false) NoteQuizSubmitRequest req) {
         Long resolvedId = service.resolveConversationId(clerkUserId, id);
-        DemoNoteService.QuizSubmissionResult submitted = service.submitQuizAttempt(
-                clerkUserId,
-                resolvedId,
-                req == null ? null : req.getAnswers(),
-                req == null ? null : req.getDurationSec());
-        if (submitted.needsAiGrading()) {
-            commandDispatcher.dispatchQuizGrading(submitted.conversation(), submitted.attemptId());
-        }
-        NoteConversation conv = submitted.conversation();
+        NoteConversation conv = submissions.submitQuiz(clerkUserId, resolvedId,
+                req == null ? null : req.getAnswers(), req == null ? null : req.getDurationSec());
         return Result.success(NoteConversationVO.from(blogTtsService,
                 conv, service.listMessages(conv.getId()), service.parsePendingProposal(conv)));
     }
@@ -516,17 +510,15 @@ public class DemoNoteController {
         boolean firstTurn = DemoNoteService.isFirstTurnInput(
                 req.getSourceType(), req.getObjectId(), req.getText(), req.getYoutubeUrl());
 
-        boolean hasExtendedFirstTurnFields = req.getYoutubeUrl() != null || req.getExamReferences() != null;
-        NoteTurnPreparation prepared = firstTurn
-                ? (hasExtendedFirstTurnFields
-                        ? service.prepareFirstTurn(clerkUserId, id, req.getSourceType(), req.getObjectId(), req.getText(),
-                                req.getFilename(), req.getCourseName(), req.getLearningGoal(),
-                                req.getOutputLanguage(), req.getMessage(), req.getInfographicStyle(), req.getFeatures(),
-                                req.getYoutubeUrl(), req.getExamReferences())
-                        : service.prepareFirstTurn(clerkUserId, id, req.getSourceType(), req.getObjectId(), req.getText(),
-                                req.getFilename(), req.getCourseName(), req.getLearningGoal(),
-                                req.getOutputLanguage(), req.getMessage(), req.getInfographicStyle(), req.getFeatures()))
-                : service.prepareFollowUpTurn(clerkUserId, id, req.getMessage());
+        NoteConversation current = service.getOwned(clerkUserId, id);
+        NoteConversation source = null;
+        if (firstTurn) {
+            source = service.prepareSource(clerkUserId, req.getSourceType(), req.getObjectId(), req.getText(),
+                    req.getFilename(), req.getCourseName(), req.getLearningGoal(), req.getOutputLanguage(),
+                    req.getMessage(), req.getInfographicStyle(), req.getFeatures(), req.getYoutubeUrl(), req.getExamReferences());
+        } else {
+            service.validateMessage(req.getMessage(), false);
+        }
 
         NoteTurnContext turn = NoteTurnContext.builder()
                 .firstTurn(firstTurn)
@@ -534,22 +526,21 @@ public class DemoNoteController {
                 .outputLanguage(req.getOutputLanguage())
                 // 首轮的文档基线恒为空：会话刚被重置，不存在可参考的编辑器基线
                 .documentContentMd(firstTurn ? "" : req.getDocumentContentMd())
-                .documentBaseVersion(firstTurn ? 0L : req.getDocumentBaseVersion())
-                .history(prepared.getHistory())
+                .documentBaseVersion(firstTurn ? Long.valueOf(0) : req.getDocumentBaseVersion())
                 // 引用历史笔记：归属校验 + 双预算裁剪都在 service 里做，前端只传 id
                 .referencedNotes(service.resolveReferencedNotes(clerkUserId, id, req.getReferencedNoteIds()))
                 .referencedViews(service.resolveReferencedViews(
-                        prepared.getConversation(),
+                        firstTurn ? source : current,
                         req.getReferencedViews(),
                         firstTurn ? null : req.getDocumentContentMd()))
                 .webSearch(Boolean.TRUE.equals(req.getWebSearch()))
                 .features(req.getFeatures())
                 .podcastOptions(req.getPodcastOptions())
                 .quizOptions(req.getQuizOptions())
-                .examReferences(firstTurn ? service.parseExamReferences(prepared.getConversation()) : null)
+                .examReferences(firstTurn ? service.parseExamReferences(source) : null)
                 .build();
 
         return Result.success(NoteGenerateResponseVO.from(
-                commandDispatcher.dispatch(prepared.getConversation(), turn)));
+                submissions.generate(clerkUserId, id, source, turn)));
     }
 }

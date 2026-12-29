@@ -25,6 +25,13 @@ public interface ClerkClient {
      * 调用 Clerk Backend API，带超时容错，失败返回 null
      */
     String getUserEmail(String clerkUserId);
+
+    /** Distinguish a confirmed missing user from a temporary lookup failure. */
+    default String getUserEmailOrThrowIfMissing(String clerkUserId) {
+        return getUserEmail(clerkUserId);
+    }
+
+    class UserNotFoundException extends IllegalStateException {}
     
     /**
      * Clerk用户信息

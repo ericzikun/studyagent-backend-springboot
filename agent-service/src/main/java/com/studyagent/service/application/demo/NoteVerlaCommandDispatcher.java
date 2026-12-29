@@ -39,6 +39,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.net.InetAddress;
 import java.net.UnknownHostException;
@@ -85,9 +87,24 @@ public class NoteVerlaCommandDispatcher {
     private final DemoNoteRepository noteRepository;
     private final AnalyticsService analyticsService;
 
+    private void captureAfterCommit(String userId, boolean examPrep, Map<String, Object> props) {
+        Runnable capture = () -> analyticsService.capture(userId, examPrep
+                ? AnalyticsEvents.EXAM_PREP_GENERATION_STARTED : AnalyticsEvents.NOTE_GENERATION_STARTED, props);
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            capture.run();
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                capture.run();
+            }
+        });
+    }
+
     /**
      * 派发一轮笔记回合。调用方须已把素材/消息落库
-     * （{@code DemoNoteService.prepareFirstTurn / prepareFollowUpTurn}）。
+     * （{@code DemoNoteService.saveFirstTurn / prepareFollowUpTurn}）。
      *
      * @param noteConv    demo 会话（{@code verlaConversationId} 必填）
      * @param turnContext 本轮上下文：首轮标志、用户消息、编辑器基线、history、输出语言
@@ -213,12 +230,7 @@ public class NoteVerlaCommandDispatcher {
         if (ctx.getOutputLanguage() != null) {
             analyticsProps.put("output_language", ctx.getOutputLanguage());
         }
-        analyticsService.capture(
-                noteConv.getClerkUserId(),
-                isExamPrep
-                        ? AnalyticsEvents.EXAM_PREP_GENERATION_STARTED
-                        : AnalyticsEvents.NOTE_GENERATION_STARTED,
-                analyticsProps);
+        captureAfterCommit(noteConv.getClerkUserId(), isExamPrep, analyticsProps);
 
         log.info("[Notes] dispatched cmd.note.generate noteConvId={}, verlaConvId={}, turnId={}, sessionId={}, "
                         + "firstTurn={}, historyMessages={}",
@@ -252,6 +264,9 @@ public class NoteVerlaCommandDispatcher {
         if (noteConv == null) {
             throw new BusinessException(ApiCode.PARAM_ERROR.getCode(), "会话不存在");
         }
+        // 两个知识图入口都经过这里。不能用控制器在事务外读取的状态判断是否可重试。
+        noteConv = noteRepository.getOwnedConversation(noteConv.getClerkUserId(), noteConv.getId())
+                .orElseThrow(() -> new BusinessException(ApiCode.PARAM_ERROR.getCode(), "会话不存在"));
         if (noteConv.getNoteMd() == null || noteConv.getNoteMd().isBlank()) {
             throw new BusinessException(ApiCode.ILLEGAL_STATE.getCode(), "笔记正文为空，无法生成知识图");
         }
@@ -389,12 +404,7 @@ public class NoteVerlaCommandDispatcher {
         analyticsProps.put("turn_id", turn.getId());
         analyticsProps.put("session_id", session.getId());
         analyticsProps.put("mode", "infographic_only");
-        analyticsService.capture(
-                noteConv.getClerkUserId(),
-                isExamPrep
-                        ? AnalyticsEvents.EXAM_PREP_GENERATION_STARTED
-                        : AnalyticsEvents.NOTE_GENERATION_STARTED,
-                analyticsProps);
+        captureAfterCommit(noteConv.getClerkUserId(), isExamPrep, analyticsProps);
 
         log.info("[Notes] dispatched infographic retry noteConvId={}, verlaConvId={}, turnId={}, sessionId={}, requestId={}",
                 noteConv.getId(), verlaConversationId, turn.getId(), session.getId(), retryId);

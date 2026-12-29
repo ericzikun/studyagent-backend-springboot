@@ -3191,54 +3191,8 @@ class VerlaTurnOrchestratorTest {
         }
 
         @Override
-        public List<MqOutbox> findPendingMessages(int limit, LocalDateTime currentTime) {
-            return saved == null ? List.of() : List.of(saved);
-        }
-
-        @Override
-        public List<MqOutbox> claimPendingMessages(
-                int limit,
-                String workerId,
-                LocalDateTime currentTime,
-                LocalDateTime leaseUntil) {
-            return findPendingMessages(limit, currentTime);
-        }
-
-        @Override
-        public MqOutbox claimMessage(
-                Long id,
-                String workerId,
-                LocalDateTime currentTime,
-                LocalDateTime leaseUntil) {
-            return saved != null && saved.getId() != null && saved.getId().equals(id) ? saved : null;
-        }
-
-        @Override
-        public void markAsSent(Long id) {
-        }
-
-        @Override
-        public void markAsSent(Long id, String workerId) {
-        }
-
-        @Override
-        public void markForRetry(Long id, String errorMessage, LocalDateTime nextRetryAt) {
-        }
-
-        @Override
-        public void markForRetry(Long id, String workerId, String errorMessage, LocalDateTime nextRetryAt) {
-        }
-
-        @Override
-        public void markAsFailed(Long id, String errorMessage) {
-        }
-
-        @Override
-        public void markAsFailed(Long id, String workerId, String errorMessage) {
-        }
-
-        @Override
-        public void releaseClaim(Long id, String workerId) {
+        public MqOutbox revokeUnpublished(Long sessionId) {
+            return null;
         }
 
         @Override

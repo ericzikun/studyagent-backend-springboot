@@ -5,7 +5,10 @@ import com.studyagent.infra.entity.verla.VerlaSessionEntity;
 import com.studyagent.infra.mapper.verla.VerlaSessionMapper;
 import com.studyagent.service.domain.verla.VerlaSession;
 import com.studyagent.service.domain.verla.repo.VerlaSessionRepository;
+import com.studyagent.service.domain.verla.state.SessionStatus;
+import com.studyagent.common.verla.enums.VerlaSessionKind;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -18,9 +21,16 @@ public class VerlaSessionRepositoryImpl
         implements VerlaSessionRepository {
 
     @Override
+    @Transactional
     public VerlaSession save(VerlaSession session) {
         VerlaSessionEntity entity = toEntity(session);
-        this.saveOrUpdate(entity);
+        boolean saved = this.saveOrUpdate(entity);
+        // Assignment, Detection and Humanizer all use the ASSIGNMENT session kind.
+        if (VerlaSessionKind.ASSIGNMENT.name().equals(session.getKind())
+                && SessionStatus.valueOf(session.getStatus()).isTerminal()) {
+            if (!saved) throw new IllegalStateException("Terminal session write failed");
+            baseMapper.releaseDispatch(entity.getId());
+        }
         session.setId(entity.getId());
         return toDomain(entity);
     }

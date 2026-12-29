@@ -85,7 +85,11 @@ public class ExternalLogAspect {
             // 记录响应日志
             if (exception != null) {
                 // 异常响应
-                if (ignoreException) {
+                if ("Clerk".equals(service) && "verifyToken".equals(methodName)
+                        && exception instanceof IllegalArgumentException
+                        && "Invalid Clerk token: TOKEN_EXPIRED".equals(exception.getMessage())) {
+                    log.warn("{} <<< RESULT | cost={} | TOKEN_EXPIRED", logPrefix, costTimeStr);
+                } else if (ignoreException) {
                     log.warn("{} <<< RESULT | cost={} | ERROR (ignored): {}", 
                             logPrefix, costTimeStr, exception.getMessage());
                 } else {

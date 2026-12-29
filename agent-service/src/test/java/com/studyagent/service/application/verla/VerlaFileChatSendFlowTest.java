@@ -858,7 +858,7 @@ class VerlaFileChatSendFlowTest {
         private VerlaCommandEnvelope lastEnvelope;
 
         CapturingMqOutboxService() {
-            super(null, null, new ObjectMapper());
+            super(org.mockito.Mockito.mock(com.studyagent.service.domain.mq.MqOutboxRepository.class), null, new ObjectMapper());
         }
 
         @Override

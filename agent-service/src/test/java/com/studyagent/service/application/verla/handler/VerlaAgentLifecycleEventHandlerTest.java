@@ -27,6 +27,23 @@ class VerlaAgentLifecycleEventHandlerTest {
     @Mock
     private VerlaTurnOrchestrator orchestrator;
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = VerlaAgentEventType.class, names = {
+            "AI_DETECTION_FAILED", "AI_DETECTION_CANCELLED", "AI_HUMANIZER_FAILED",
+            "AI_HUMANIZER_CANCELLED", "AGENT_FAILED", "AGENT_CANCELLED"})
+    void terminalEventsReachLifecycleThroughRegistry(VerlaAgentEventType type) {
+        var dispatcher = new VerlaEventHandlerDispatcher(java.util.List.of(
+                new VerlaAgentLifecycleEventHandler(orchestrator)));
+        var env = envelope(9001L, type, Map.of("reason", "test"));
+        dispatcher.dispatch(inboxRow(9001L, type), env);
+        if (type.name().endsWith("_FAILED")) {
+            verify(orchestrator).onAgentFailed(9001L, env.getPayload());
+        } else {
+            verify(orchestrator).onAgentCancelled(9001L);
+        }
+        verifyNoMoreInteractions(orchestrator);
+    }
+
     @Test
     void supportedTypes_shouldIncludeFileChatLifecycleEvents() {
         VerlaAgentLifecycleEventHandler handler = new VerlaAgentLifecycleEventHandler(orchestrator);

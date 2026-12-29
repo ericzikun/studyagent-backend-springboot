@@ -131,6 +131,11 @@ public class MqOutboxService {
         return saved;
     }
 
+    @Transactional(propagation = Propagation.MANDATORY)
+    public MqOutbox revokeUnpublished(Long sessionId) {
+        return mqOutboxRepository.revokeUnpublished(sessionId);
+    }
+
     private String serialize(VerlaCommandEnvelope envelope) {
         try {
             return objectMapper.writeValueAsString(envelope);

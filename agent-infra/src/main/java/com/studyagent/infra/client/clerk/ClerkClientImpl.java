@@ -226,6 +226,7 @@ public class ClerkClientImpl implements ClerkClient {
                 log.debug("Clerk API 返回空响应或请求被跳过");
             }
         } catch (WebClientResponseException e) {
+            if (e.getStatusCode().value() == 404 && missingResource(e)) throw new UserNotFoundException();
             log.warn("获取 Clerk 用户信息失败: Status={}, Response={}", 
                 e.getStatusCode(), e.getResponseBodyAsString());
         } catch (Exception e) {
@@ -279,8 +280,26 @@ public class ClerkClientImpl implements ClerkClient {
         return userInfo;
     }
     
+    private static boolean missingResource(WebClientResponseException response) {
+        try {
+            var body = new com.fasterxml.jackson.databind.ObjectMapper().readTree(response.getResponseBodyAsByteArray());
+            return body != null && "resource_not_found".equals(body.at("/errors/0/code").asText());
+        } catch (IOException invalidResponse) {
+            return false;
+        }
+    }
+
     @Override
     public String getUserEmail(String clerkUserId) {
+        try {
+            return getUserEmailOrThrowIfMissing(clerkUserId);
+        } catch (UserNotFoundException missing) {
+            return null;
+        }
+    }
+
+    @Override
+    public String getUserEmailOrThrowIfMissing(String clerkUserId) {
         try {
             Map<String, Object> userData = getClerkUser(clerkUserId);
             if (userData != null) {
@@ -292,6 +311,8 @@ public class ClerkClientImpl implements ClerkClient {
             }
             log.warn("无法获取用户邮箱: clerkUserId={}", clerkUserId);
             return null;
+        } catch (UserNotFoundException missing) {
+            throw missing;
         } catch (Exception e) {
             log.warn("获取用户邮箱异常: clerkUserId={}, error={}", clerkUserId, e.getMessage());
             return null;

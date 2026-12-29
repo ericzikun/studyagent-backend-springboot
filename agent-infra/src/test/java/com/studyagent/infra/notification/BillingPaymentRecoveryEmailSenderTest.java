@@ -119,7 +119,7 @@ class BillingPaymentRecoveryEmailSenderTest {
             return Mono.just(ClientResponse.create(HttpStatus.OK).header("Content-Type","application/json").body("{\"id\":\"email_1\"}").build());
         }).build();
         var props=new PaymentRecoveryProperties();props.setEmailFrom("billing@example.test");
-        var clerk=mock(ClerkClient.class);when(clerk.getUserEmail("user")).thenReturn("own@example.test");
+        var clerk=mock(ClerkClient.class);when(clerk.getUserEmailOrThrowIfMissing("user")).thenReturn("own@example.test");
         var sender=new BillingPaymentRecoveryEmailSender(clerk,web,props);
         org.springframework.test.util.ReflectionTestUtils.setField(sender,"apiKey","test-only");
         var row=manual();String frozen=sender.prepare(row,RECOVERY_TARGET);
@@ -128,7 +128,7 @@ class BillingPaymentRecoveryEmailSenderTest {
         sender.send(frozen,"saved-key");sender.send(frozen,"saved-key");
         assertEquals(java.util.List.of(frozen,frozen),bodies);
         assertEquals(java.util.List.of("saved-key","saved-key"),keys);
-        verify(clerk,times(1)).getUserEmail("user");
+        verify(clerk,times(1)).getUserEmailOrThrowIfMissing("user");
     }
 
     @ParameterizedTest
@@ -157,7 +157,7 @@ class BillingPaymentRecoveryEmailSenderTest {
         var props = new PaymentRecoveryProperties();
         props.setEmailFrom(from);
         var clerk = mock(ClerkClient.class);
-        when(clerk.getUserEmail("user")).thenReturn(recipient);
+        when(clerk.getUserEmailOrThrowIfMissing("user")).thenReturn(recipient);
         var web = WebClient.builder().exchangeFunction(request -> {
             throw new AssertionError("prepare must never dispatch provider HTTP");
         }).build();
@@ -172,7 +172,7 @@ class BillingPaymentRecoveryEmailSenderTest {
     @Test void providerMessageIdAndFrozenIdempotencyHeaderAreReturned(){
         var request=new AtomicReference<ClientRequest>();
         WebClient web=WebClient.builder().exchangeFunction(req->{request.set(req);return Mono.just(ClientResponse.create(HttpStatus.OK).header("Content-Type","application/json").body("{\"id\":\"email_1\"}").build());}).build();
-        var props=new PaymentRecoveryProperties();props.setEmailFrom("billing@example.test");var clerk=mock(ClerkClient.class);when(clerk.getUserEmail("user")).thenReturn("own@example.test");
+        var props=new PaymentRecoveryProperties();props.setEmailFrom("billing@example.test");var clerk=mock(ClerkClient.class);when(clerk.getUserEmailOrThrowIfMissing("user")).thenReturn("own@example.test");
         var sender=new BillingPaymentRecoveryEmailSender(clerk,web,props);org.springframework.test.util.ReflectionTestUtils.setField(sender,"apiKey","test-only");
         String frozen=sender.prepare(manual(),"https://example.test/?payment_recovery_id=1");
         var result=sender.send(frozen,"recovery:in_1:manual-email");assertEquals("SUCCEEDED",result.state());assertEquals("email_1",result.messageId());

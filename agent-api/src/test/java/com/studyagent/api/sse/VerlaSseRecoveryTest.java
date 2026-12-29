@@ -15,6 +15,11 @@ import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.scheduling.annotation.EnableScheduling;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyEmitter;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -27,8 +32,9 @@ class VerlaSseRecoveryTest {
     private final VerlaSseRedis redis = mock(VerlaSseRedis.class);
     private final VerlaSseLeases leases = mock(VerlaSseLeases.class);
     private final SimpleMeterRegistry metrics = new SimpleMeterRegistry();
+    private final VerlaSseProperties config = new VerlaSseProperties();
     private final VerlaSseGateway gateway = new VerlaSseGateway(inbox, new ObjectMapper(), metrics,
-            new VerlaSseProperties(), leases, redis);
+            config, leases, redis);
 
     private void openTabs() {
         when(leases.open("user", 42L)).thenReturn("a", "b");
@@ -124,6 +130,74 @@ class VerlaSseRecoveryTest {
             template.delete(key);
         } finally {
             factory.destroy();
+        }
+    }
+
+    @EnableScheduling
+    static class Scheduling {}
+
+    @Test
+    void bothTabsRenewWhileSharedSchedulerIsBlocked() throws Exception {
+        var release = new CountDownLatch(1);
+        var started = new CountDownLatch(1);
+        var shared = new ThreadPoolTaskScheduler();
+        config.setHeartbeatIntervalMs(25);
+        try (var ctx = new AnnotationConfigApplicationContext()) {
+            ctx.register(Scheduling.class);
+            ctx.registerBean("taskScheduler", ThreadPoolTaskScheduler.class, () -> shared);
+            ctx.registerBean(VerlaSseGateway.class, () -> gateway);
+            ctx.refresh();
+            shared.execute(() -> {
+                started.countDown();
+                try { release.await(); } catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
+            });
+            try {
+                assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
+                when(redis.latest(List.of(42L))).thenReturn(List.of("52"));
+                openTabs();
+                verify(leases, timeout(2000).atLeast(2)).renew("user", 42L, "a");
+                verify(leases, timeout(2000).atLeast(2)).renew("user", 42L, "b");
+            } finally {
+                release.countDown();
+            }
+        }
+        clearInvocations(leases);
+        verify(leases, after(100).never()).renew(any(), any(), any());
+    }
+
+    @Test
+    void blockedFirstTabDoesNotDelayRenewalOfSecondTab() {
+        openTabs();
+        var tabs = (java.util.Map<?, ?>) ReflectionTestUtils.getField(gateway, "emitters");
+        var first = ((List<?>) tabs.get(42L)).get(0);
+        var lock = ReflectionTestUtils.getField(first, "deliveryLock");
+        config.setHeartbeatIntervalMs(25);
+        try {
+            synchronized (lock) {
+                gateway.start();
+                verify(leases, timeout(2000).atLeast(2)).renew("user", 42L, "b");
+            }
+        } finally {
+            gateway.closeAll();
+        }
+    }
+
+    @Test
+    void stalledWriteIsRetiredWithoutClosingTheHealthyTab() {
+        openTabs();
+        var tabs = (java.util.Map<?, ?>) ReflectionTestUtils.getField(gateway, "emitters");
+        var first = ((List<?>) tabs.get(42L)).get(0);
+        ReflectionTestUtils.setField(first, "writeStartedNanos", System.nanoTime() - Duration.ofSeconds(62).toNanos());
+        try {
+            synchronized (ReflectionTestUtils.getField(first, "deliveryLock")) {
+                gateway.start();
+                verify(leases, timeout(2000)).renew("user", 42L, "b");
+                verify(leases).close("user", 42L, "a");
+                verify(leases, never()).renew("user", 42L, "a");
+                verify(leases, never()).close("user", 42L, "b");
+            }
+        } finally {
+            gateway.closeAll();
         }
     }
 }

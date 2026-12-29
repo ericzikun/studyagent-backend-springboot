@@ -271,6 +271,7 @@ class StripeBillingWebhookServiceTest {
         order.setId(41L);
         order.setOrderType("subscription_renewal");
         order.setStripeInvoiceId("in_credit_note");
+        order.setStatus("completed");
         when(rechargeOrderMapper.selectOne(any())).thenReturn(order);
         BillingRobotNotifyGateway notifyGateway =
                 org.mockito.Mockito.mock(BillingRobotNotifyGateway.class);
@@ -373,8 +374,11 @@ class StripeBillingWebhookServiceTest {
             case "missing" -> paid.setStatus(null);
             case "wrong_invoice" -> paid.setId("in_other");
         }
+        var gateway = org.mockito.Mockito.mock(SubscriptionRecoveryStripeGateway.class);
+        org.mockito.Mockito.when(gateway.readInvoiceHeader("in_due")).thenReturn(paid);
+        org.springframework.test.util.ReflectionTestUtils.setField(handler, "refundGateway", gateway);
         var event = reversalEvent("evt_one_payment", "invoice_payment.paid", "invoice_payment", "\"invoice\":\"in_due\"");
-        when(transactionManager.getTransaction(any())).thenReturn(transactionStatus);
+        org.mockito.Mockito.lenient().when(transactionManager.getTransaction(any())).thenReturn(transactionStatus);
         var states = prepareRoutedInbox(event);
         try (var stripe = org.mockito.Mockito.mockStatic(Invoice.class)) {
             stripe.when(() -> Invoice.retrieve("in_due")).thenReturn(paid);
@@ -387,9 +391,14 @@ class StripeBillingWebhookServiceTest {
                 assertTrue(states.contains("failed"));
             }
         }
-        verify(transactionManager).rollback(transactionStatus);
+        if ("wrong_invoice".equals(scenario)) {
+            verify(transactionManager, never()).getTransaction(any());
+        } else {
+            verify(transactionManager).rollback(transactionStatus);
+        }
         verify(handler, never()).retrieveStripeSubscription(any());
-        org.mockito.Mockito.verifyNoInteractions(billingQuotaGateway, rechargeOrderMapper);
+        org.mockito.Mockito.verifyNoInteractions(billingQuotaGateway);
+        verify(rechargeOrderMapper, never()).update(isNull(), any());
     }
 
     @Test
@@ -430,6 +439,8 @@ class StripeBillingWebhookServiceTest {
     void disputeCreatedFreezesAddonGrant() throws Exception {
         RechargeOrderEntity order = addonOrder("cs_disputed");
         order.setStripePaymentIntentId("pi_disputed");
+        order.setStatus("completed");
+        when(rechargeOrderMapper.selectOne(any())).thenReturn(order);
         when(rechargeOrderMapper.selectList(any())).thenReturn(List.of(order));
         when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
         String json = """
@@ -458,6 +469,67 @@ class StripeBillingWebhookServiceTest {
         verify(rechargeOrderMapper).update(isNull(), any());
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"won_then_created","older_grant","refunded","review_required","other_dispute","credit_refunded","credit_disputed","refund_before_won"})
+    void financialCallbacksCannotOverwriteProtectedReceipts(String scenario) {
+        var order = new RechargeOrderEntity();
+        order.setId(123L);
+        order.setOrderType("subscription_renewal");
+        order.setClerkUserId("user_1");
+        order.setStripeSubscriptionId("sub_disputed");
+        order.setStripeInvoiceId("in_first");
+        order.setStripePaymentIntentId("pi_first");
+        order.setPlanCode("plus_monthly");
+        order.setStatus(switch (scenario) {
+            case "refunded", "credit_refunded" -> "refunded";
+            case "review_required" -> "review_required";
+            case "credit_disputed", "other_dispute", "refund_before_won" -> "disputed";
+            default -> "completed";
+        });
+        if ("won_then_created".equals(scenario)) order.setFailureReason("dispute_won:obj_external");
+        if ("other_dispute".equals(scenario)) order.setFailureReason("charge.dispute.created:dp_other");
+        if ("refund_before_won".equals(scenario)) {
+            order.setFailureReason("charge.dispute.created:obj_external");
+            org.mockito.Mockito.lenient().when(webhookEventMapper.hasInvoiceRefund("in_first","pi_first")).thenReturn(true);
+        }
+        var current = activeSubscription();
+        current.setId(111L);
+        current.setPlanCode("plus_monthly");
+        current.setStripeSubscriptionId("sub_disputed");
+        var mocks = org.mockito.Mockito.lenient();
+        mocks.when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
+        mocks.when(rechargeOrderMapper.selectCurrentGrantInvoiceId("user_1","sub_disputed"))
+                .thenReturn("older_grant".equals(scenario) ? "in_later" : "in_first");
+        mocks.when(rechargeOrderMapper.selectOne(any())).thenReturn(order);
+        mocks.when(rechargeOrderMapper.selectList(any())).thenReturn(List.of(order));
+        mocks.when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
+        boolean freeze = "older_grant".equals(scenario) || "won_then_created".equals(scenario);
+        var event = scenario.startsWith("credit_")
+                ? reversalEvent("evt_cn","credit_note.updated","credit_note","\"invoice\":\"in_first\"")
+                : reversalEvent("evt_dp",freeze ? "charge.dispute.created" : "charge.dispute.closed","dispute",
+                    "\"charge\":\"ch_first\",\"payment_intent\":\"pi_first\",\"status\":\""+(freeze?"needs_response":"won")+"\"");
+        var failure = org.junit.jupiter.api.Assertions.assertThrows(java.lang.reflect.InvocationTargetException.class,
+                () -> invokeHandle(service(),event));
+        assertEquals("ReviewRequiredException", failure.getCause().getClass().getSimpleName());
+        org.mockito.Mockito.verifyNoInteractions(billingQuotaGateway);
+        verify(userSubscriptionMapper,org.mockito.Mockito.never()).update(isNull(),any());
+        verify(rechargeOrderMapper,org.mockito.Mockito.never()).update(isNull(),any());
+    }
+
+    @Test
+    void secondVerifiedWinForSameDisputeIsIdempotent() throws Exception {
+        var order = addonOrder("cs_won");
+        order.setStatus("completed");
+        order.setFailureReason("dispute_won:obj_external");
+        order.setStripePaymentIntentId("pi_won");
+        when(rechargeOrderMapper.selectList(any())).thenReturn(List.of(order));
+        when(rechargeOrderMapper.selectOne(any())).thenReturn(order);
+        invokeHandle(service(), reversalEvent("evt_reinstated", "charge.dispute.funds_reinstated", "dispute",
+                "\"charge\":\"ch_won\",\"payment_intent\":\"pi_won\",\"status\":\"won\""));
+        org.mockito.Mockito.verifyNoInteractions(billingQuotaGateway);
+        verify(rechargeOrderMapper,never()).update(isNull(),any());
+    }
+
     @Test
     void subscriptionDisputeFreezesPaidAccessAndAddons() throws Exception {
         RechargeOrderEntity order = new RechargeOrderEntity();
@@ -465,11 +537,17 @@ class StripeBillingWebhookServiceTest {
         order.setOrderType("subscription_renewal");
         order.setClerkUserId("user_1");
         order.setStripePaymentIntentId("pi_subscription_dispute");
+        order.setStatus("completed");
+        order.setPlanCode("plus_monthly");
+        order.setStripeInvoiceId("in_current");
+        when(rechargeOrderMapper.selectOne(any())).thenReturn(order);
+        when(rechargeOrderMapper.selectCurrentGrantInvoiceId("user_1","sub_disputed")).thenReturn("in_current");
         order.setStripeSubscriptionId("sub_disputed");
         when(rechargeOrderMapper.selectList(any())).thenReturn(List.of(order));
 
         UserSubscriptionEntity current = activeSubscription();
         current.setId(89L);
+        current.setPlanCode("plus_monthly");
         current.setStripeSubscriptionId("sub_disputed");
         when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
         when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
@@ -506,6 +584,9 @@ class StripeBillingWebhookServiceTest {
         order.setStatus("disputed");
         order.setClerkUserId("user_1");
         order.setStripePaymentIntentId("pi_subscription_dispute_won");
+        order.setPlanCode("plus_monthly");
+        order.setFailureReason("charge.dispute.created:obj_external");
+        when(rechargeOrderMapper.selectCurrentGrantInvoiceId("user_1","sub_disputed")).thenReturn("in_paid_during_dispute");
         order.setStripeInvoiceId("in_paid_during_dispute");
         order.setStripeSubscriptionId("sub_disputed");
         when(rechargeOrderMapper.selectList(any())).thenReturn(List.of(order));
@@ -513,6 +594,8 @@ class StripeBillingWebhookServiceTest {
 
         UserSubscriptionEntity current = activeSubscription();
         current.setId(90L);
+        current.setPlanCode("plus_monthly");
+        current.setStripeCustomerId("cus_disputed");
         current.setStatus("unpaid");
         current.setStripeSubscriptionId("sub_disputed");
         when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
@@ -660,6 +743,11 @@ class StripeBillingWebhookServiceTest {
                      "api_version":"2023-10-16","data":{"object":{"id":"sub_annual","object":"subscription"}}}
                     """, Event.class);
             when(webhookEventMapper.selectById("evt_b")).thenReturn(webhookEvent(subEvent, "received"));
+            var technical = new Invoice();
+            technical.setId("in_pro_zero"); technical.setSubscription("sub_annual"); technical.setAmountPaid(0L);
+            var refunds = org.mockito.Mockito.mock(SubscriptionRecoveryStripeGateway.class);
+            when(refunds.readInvoiceHeader("in_pro_zero")).thenReturn(technical);
+            org.springframework.test.util.ReflectionTestUtils.setField(h.service,"refundGateway",refunds);
             h.service.process(subEvent);
             assertEquals("pro_yearly", h.current.getPlanCode());
             h.switched.set(false);
@@ -746,7 +834,7 @@ class StripeBillingWebhookServiceTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"current", "initial", "old_renewal", "newer_grant", "transferred", "remote_changed", "partial_review"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"current", "initial", "old_renewal", "newer_grant", "transferred", "remote_changed", "partial_review", "cancel_committed", "canceled_other_invoice"})
     void fullRefundOfCurrentSubscriptionInvoiceCancelsCurrentSubscription(String scenario) throws Exception {
         RechargeOrderEntity order = new RechargeOrderEntity();
         order.setId(77L);
@@ -796,7 +884,7 @@ class StripeBillingWebhookServiceTest {
                 Subscription subscription = new Subscription();
                 subscription.setCurrency("usd");
                 subscription.setCustomer("cus_current");
-                subscription.setStatus("active");
+                subscription.setStatus(scenario.startsWith("cancel") ? "canceled" : "active");
                 subscription.setCurrentPeriodStart(start.toEpochSecond(ZoneOffset.UTC));
                 subscription.setCurrentPeriodEnd(start.plusMonths(1).toEpochSecond(ZoneOffset.UTC));
                 var items = new com.stripe.model.SubscriptionItemCollection();
@@ -807,7 +895,7 @@ class StripeBillingWebhookServiceTest {
                 items.setData(List.of(item));
                 subscription.setItems(items);
                 subscription.setId(subscriptionId);
-                subscription.setLatestInvoice("in_current");
+                subscription.setLatestInvoice("canceled_other_invoice".equals(scenario) ? "in_other" : "in_current");
                 return subscription;
             }
 
@@ -835,7 +923,7 @@ class StripeBillingWebhookServiceTest {
 
         invokeHandle(service, com.stripe.net.ApiResource.GSON.fromJson(json, Event.class));
 
-        if (!"current".equals(scenario) && !"initial".equals(scenario)) {
+        if (!"current".equals(scenario) && !"initial".equals(scenario) && !"cancel_committed".equals(scenario)) {
             assertFalse(canceledInStripe.get());
             org.mockito.Mockito.verifyNoInteractions(billingQuotaGateway);
             return;
@@ -846,7 +934,7 @@ class StripeBillingWebhookServiceTest {
                 "user_1", "sub_current", "refund:ch_subscription_refund:addons");
         verify(userSubscriptionMapper).selectByUserForUpdate("user_1");
         verify(userSubscriptionMapper).update(isNull(), any());
-        assertTrue(canceledInStripe.get());
+        assertEquals(!"cancel_committed".equals(scenario), canceledInStripe.get());
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -5235,8 +5323,14 @@ class StripeBillingWebhookServiceTest {
         processing.setAttemptCount(1);
         when(webhookEventMapper.selectById(event.getId()))
                 .thenReturn(null, received, processing);
+        if (event.getType().startsWith("charge.dispute.")) {
+            var gateway = org.mockito.Mockito.mock(SubscriptionRecoveryStripeGateway.class);
+            var live = com.stripe.net.ApiResource.GSON.fromJson(event.getDataObjectDeserializer().getRawJson(), com.stripe.model.Dispute.class);
+            org.mockito.Mockito.lenient().when(gateway.readDispute(live.getId())).thenReturn(live);
+            org.springframework.test.util.ReflectionTestUtils.setField(handler, "refundGateway", gateway);
+        }
         if (!"charge.refunded".equals(event.getType())) {
-            when(transactionManager.getTransaction(any())).thenReturn(transactionStatus);
+            org.mockito.Mockito.lenient().when(transactionManager.getTransaction(any())).thenReturn(transactionStatus);
         }
         List<Object> updateValues = new ArrayList<>();
         when(webhookEventMapper.update(isNull(), any())).thenAnswer(invocation -> {
@@ -5327,11 +5421,15 @@ class StripeBillingWebhookServiceTest {
                 zonePricing);
     }
 
+    // Local application tests do not run the inbox's Stripe preflight. The public
+    // transaction, projection check and retry are exercised in the MySQL suite.
+    private static final java.util.function.Consumer<Subscription> LOCAL_PROJECTION = subscription -> {};
+
     private void invokeHandleCheckoutCompleted(StripeBillingWebhookService service, Session session) throws Exception {
         var method = StripeBillingWebhookService.class.getDeclaredMethod(
-                "handleCheckoutCompleted", String.class, String.class, Session.class);
+                "handleCheckoutCompleted", String.class, String.class, Session.class, java.util.function.Consumer.class);
         method.setAccessible(true);
-        method.invoke(service, "evt_test_checkout_completed", "checkout.session.completed", session);
+        method.invoke(service, "evt_test_checkout_completed", "checkout.session.completed", session, LOCAL_PROJECTION);
     }
 
     private void invokeHandle(StripeBillingWebhookService service, Event event) throws Exception {
@@ -5346,9 +5444,9 @@ class StripeBillingWebhookServiceTest {
             apply.invoke(service, event.getId(), charge);
             return;
         }
-        var method = StripeBillingWebhookService.class.getDeclaredMethod("handle", Event.class);
+        var method = StripeBillingWebhookService.class.getDeclaredMethod("handle", Event.class, java.util.function.Consumer.class);
         method.setAccessible(true);
-        method.invoke(service, event);
+        method.invoke(service, event, LOCAL_PROJECTION);
     }
 
     private boolean invokeClaim(StripeBillingWebhookService service, StripeWebhookEventEntity row) throws Exception {
@@ -5640,6 +5738,12 @@ class StripeBillingWebhookServiceTest {
             receipt.setStatus("paid");
             org.mockito.Mockito.lenient().doReturn(receipt).when(handler).retrieveStripeInvoice("in_due");
         }
+        var refunds = org.mockito.Mockito.mock(SubscriptionRecoveryStripeGateway.class);
+        var nativeHeader = new Invoice();
+        nativeHeader.setId("in_due"); nativeHeader.setSubscription("sub_due");
+        nativeHeader.setPaymentIntent("pi_due");
+        org.mockito.Mockito.lenient().when(refunds.readInvoiceHeader("in_due")).thenReturn(nativeHeader);
+        org.springframework.test.util.ReflectionTestUtils.setField(handler,"refundGateway",refunds);
         return new DowngradeFixture(handler, current, sub, invoice, event);
     }
 
@@ -5678,11 +5782,9 @@ class StripeBillingWebhookServiceTest {
             boolean activatePendingPlan) throws Exception {
         var method = StripeBillingWebhookService.class.getDeclaredMethod(
                 "syncSubscription",
-                Event.class,
-                boolean.class,
-                boolean.class);
+                Event.class, boolean.class, boolean.class, java.util.function.Consumer.class);
         method.setAccessible(true);
-        method.invoke(service, event, deleted, activatePendingPlan);
+        method.invoke(service, event, deleted, activatePendingPlan, LOCAL_PROJECTION);
     }
 
     private Event event(String type, String object, String purchaseType) {
@@ -6474,7 +6576,7 @@ class StripeBillingWebhookServiceTest {
         when(rechargeOrderMapper.selectOne(any())).thenReturn(
                 List.of("user","no_order").contains(mismatch) ? null : h.order);
         var failure = org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class,() -> org.springframework.test.util.ReflectionTestUtils
-                .invokeMethod(h.service,"handleCheckoutCompleted","evt_mismatch","checkout.session.completed",event));
+                .invokeMethod(h.service,"handleCheckoutCompleted","evt_mismatch","checkout.session.completed",event,LOCAL_PROJECTION));
         assertTrue(failure.getMessage().contains("does not match"));
         verify(rechargeOrderMapper, never()).update(isNull(),any());
         assertFalse(h.refunded.get());

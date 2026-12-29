@@ -70,6 +70,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 @Slf4j
 @Service
@@ -252,21 +253,36 @@ public class StripeBillingWebhookService {
             Event event = validatedDelivery(row, delivery);
             if (paymentRecoveryService == null || !paymentRecoveryService.tryProcessEvent(event)) {
                 VerifiedRefund refund = prepareRefund(event);
+                if (event.getType().startsWith("charge.dispute.")) verifyDisputeDelivery(event);
+                verifyUnissuedPayment(event);
                 TransactionTemplate transaction = new TransactionTemplate(transactionManager);
-                if (refund != null || PAID_INVOICE_EVENTS.contains(event.getType()) || "invoice.payment_failed".equals(event.getType())
+                if (refund != null || event.getType().startsWith("charge.dispute.")
+                        || "customer.subscription.updated".equals(event.getType())
+                        || "customer.subscription.created".equals(event.getType())
+                        || "checkout.session.completed".equals(event.getType())
+                        || "checkout.session.async_payment_succeeded".equals(event.getType())
+                        || PAID_INVOICE_EVENTS.contains(event.getType()) || "invoice.payment_failed".equals(event.getType())
                         || "invoice.payment_action_required".equals(event.getType()) || "checkout.session.expired".equals(event.getType())) {
                     // Invoices must see the order, quota and ledger committed during a user lock wait.
                     // On expiry, deleting an absent attempt under REPEATABLE READ can gap-lock
                     // a different checkout's independent INSERT, even for an unrelated user.
                     transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
                 }
-                transaction.executeWithoutResult(status -> {
-                    if (refund != null) applyVerifiedRefund(event.getId(), refund);
-                    else handle(event);
-                });
+                try {
+                    transaction.executeWithoutResult(status -> {
+                        if (refund != null) applyVerifiedRefund(event.getId(), refund);
+                        else handle(event, subscription -> checkProjection(subscription, null));
+                    });
+                } catch (NeedInvoiceCheck needed) {
+                    // No external mutation precedes this signal. Release the user lock
+                    // for the Stripe read, then re-lock and compare the actual invoice.
+                    var checked = checkRemoteInvoice(needed.invoice, needed.subscription);
+                    transaction.executeWithoutResult(status ->
+                            handle(event, subscription -> checkProjection(subscription, checked)));
+                }
             }
             return markSucceeded(row, attempt);
-        } catch (ReviewRequiredException e) {
+        } catch (ReviewRequiredException | SubscriptionPaymentRecoveryService.ReplacementReviewRequiredException e) {
             markReviewRequired(row, attempt, e.getMessage());
             return false;
         } catch (RuntimeException e) {
@@ -308,19 +324,17 @@ public class StripeBillingWebhookService {
         return id;
     }
 
-    private void handle(Event event) {
+    private void handle(Event event, Consumer<Subscription> guard) {
         switch (event.getType()) {
-            case "checkout.session.completed" -> handleCheckoutCompleted(
-                    event.getId(), event.getType(), resolveRequired(event, Session.class));
-            case "checkout.session.async_payment_succeeded" -> handleCheckoutCompleted(
-                    event.getId(), event.getType(), resolveRequired(event, Session.class));
+            case "checkout.session.completed", "checkout.session.async_payment_succeeded" -> handleCheckoutCompleted(
+                    event.getId(), event.getType(), resolveRequired(event, Session.class), guard);
             case "checkout.session.async_payment_failed" -> handleCheckoutAsyncPaymentFailed(
                     event.getType(), resolveRequired(event, Session.class));
             case "checkout.session.expired" -> handleCheckoutExpired(
                     event.getId(), event.getType(), resolveRequired(event, Session.class));
             case "customer.subscription.created", "customer.subscription.updated" ->
-                    syncSubscription(event, false, false);
-            case "customer.subscription.deleted" -> syncSubscription(event, true, false);
+                    syncSubscription(event, false, false, guard);
+            case "customer.subscription.deleted" -> syncSubscription(event, true, false, guard);
             case "subscription_schedule.updated", "subscription_schedule.released",
                     "subscription_schedule.canceled", "subscription_schedule.aborted",
                     "subscription_schedule.completed" ->
@@ -365,7 +379,7 @@ public class StripeBillingWebhookService {
                     handleChargeDispute(
                             event.getId(),
                             event.getType(),
-                            resolveRequired(event, Dispute.class));
+                            resolveRequired(event, Dispute.class), guard);
             case "credit_note.created", "credit_note.updated", "credit_note.voided" ->
                     handleCreditNote(
                             event.getId(),
@@ -517,6 +531,9 @@ public class StripeBillingWebhookService {
             throw new ReviewRequiredException("Newer refund conflict: " + charge.getId());
         }
         if ("refunded".equals(current.getStatus())) return;
+        if ("disputed".equals(current.getStatus())) {
+            throw new ReviewRequiredException("Refund during open dispute: " + charge.getId());
+        }
         handleChargeRefunded(eventId, charge);
     }
 
@@ -704,7 +721,9 @@ public class StripeBillingWebhookService {
         if (!current.getStripeSubscriptionId().equals(remote.getId())
                 || !current.getStripeCustomerId().equals(remote.getCustomer())
                 || !charge.getCurrency().equalsIgnoreCase(remote.getCurrency())
-                || !("active".equals(remote.getStatus()) || "trialing".equals(remote.getStatus()))
+                // A prior attempt may have canceled remotely and rolled back locally.
+                || !("active".equals(remote.getStatus()) || "trialing".equals(remote.getStatus())
+                    || "canceled".equals(remote.getStatus()))
                 || BillingPeriodTimes.verifiedZone(current, resolveSubscriptionPeriodStart(remote),
                         resolveSubscriptionPeriodEnd(remote)) == null
                 || remote.getItems() == null || remote.getItems().getData() == null
@@ -762,10 +781,90 @@ public class StripeBillingWebhookService {
                 .build());
     }
 
+    private record CheckedInvoice(String invoice, String subscription, String payment) {}
+
+    private static final class NeedInvoiceCheck extends RuntimeException {
+        final String invoice;
+        final String subscription;
+        NeedInvoiceCheck(Subscription live) {
+            super("Recheck changed invoice: " + live.getLatestInvoice());
+            invoice = live.getLatestInvoice();
+            subscription = live.getId();
+        }
+    }
+
+    // A stale Checkout, subscription event or dispute win may project a different
+    // invoice than the event carries. Check the authoritative period before any grant.
+    private void checkProjection(Subscription live, CheckedInvoice checked) {
+        String id = live.getLatestInvoice();
+        if (!BillingEntitlementPolicy.allowsPlanRefresh(live.getStatus()) || !hasText(id)) return;
+        var booked = rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getStripeInvoiceId, id).last("LIMIT 1"));
+        if (booked != null) {
+            if (!live.getId().equals(booked.getStripeSubscriptionId()) || protectedInvoiceOrder(booked))
+                throw new ReviewRequiredException("Protected subscription invoice: " + id);
+            if ("completed".equals(booked.getStatus())) return;
+        }
+        if (checked == null || !id.equals(checked.invoice()) || !live.getId().equals(checked.subscription()))
+            throw new NeedInvoiceCheck(live);
+        if (webhookEventMapper.hasInvoiceRefund(id, checked.payment()))
+            throw new ReviewRequiredException("Refund during activation: " + id);
+    }
+
+    private CheckedInvoice checkRemoteInvoice(String id, String subscription) {
+        Invoice invoice = refundGateway.readInvoiceHeader(id);
+        if (invoice == null) throw new IllegalStateException("Cannot verify invoice " + id);
+        if (!id.equals(invoice.getId()) || (hasText(subscription) && !subscription.equals(resolveInvoiceSubscriptionId(invoice))))
+            throw new ReviewRequiredException("Mismatched invoice: " + id);
+        String pi = invoice.getPaymentIntent();
+        if (hasText(pi) && hasText(resolveInvoiceSubscriptionId(invoice))) verifyNoRefund(id, pi);
+        return new CheckedInvoice(id, subscription, pi);
+    }
+
+    private void verifyUnissuedPayment(Event event) {
+        if (!PAID_INVOICE_EVENTS.contains(event.getType())) return;
+        JsonObject raw = invoiceEventData(event);
+        boolean invoicePayment = "invoice_payment.paid".equals(event.getType());
+        String id = readString(raw, invoicePayment ? "invoice" : "id");
+        if (!hasText(id)) return;
+        String subscription = invoicePayment ? null : resolveInvoiceSubscriptionId(raw);
+        if (!invoicePayment && (!hasText(subscription)
+                || (Long.valueOf(0L).equals(readLong(raw,"amount_paid")) && Long.valueOf(0L).equals(readLong(raw,"total"))))) return;
+        if (rechargeOrderMapper.selectCount(new LambdaQueryWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getStripeInvoiceId, id)
+                .eq(RechargeOrderEntity::getStatus, "completed")) > 0) return;
+        String pi = invoicePayment ? null : readString(raw, "payment_intent");
+        if (hasText(pi)) verifyNoRefund(id, pi);
+        else if (invoicePayment || hasText(readString(raw, "parent", "subscription_details","subscription")))
+            checkRemoteInvoice(id, subscription);
+    }
+
+    private void verifyNoRefund(String id, String pi) {
+        if (webhookEventMapper.hasInvoiceRefund(id, pi) || refundGateway.hasPaymentRefund(pi)) {
+            throw new ReviewRequiredException("Refund before activation: " + id + ", payment=" + pi);
+        }
+    }
+
+    private void verifyDisputeDelivery(Event event) {
+        var sent = resolveRequired(event, Dispute.class);
+        if (!hasText(sent.getCharge()) || !hasText(sent.getPaymentIntent()))
+            throw new ReviewRequiredException("Unbound dispute: " + sent.getId());
+        var live = refundGateway.readDispute(sent.getId());
+        boolean restore = "charge.dispute.funds_reinstated".equals(event.getType())
+                || ("charge.dispute.closed".equals(event.getType()) && "won".equals(sent.getStatus()));
+        if (live == null || !sent.getId().equals(live.getId())
+                || !sent.getCharge().equals(live.getCharge()) || !hasText(sent.getPaymentIntent())
+                || !sent.getPaymentIntent().equals(live.getPaymentIntent()) || !hasText(live.getStatus())
+                || restore != "won".equals(live.getStatus()) || "warning_closed".equals(live.getStatus())
+                || (restore && refundGateway.hasPaymentRefund(sent.getPaymentIntent()))) {
+            throw new ReviewRequiredException("Conflicting or stale dispute: " + sent.getId());
+        }
+    }
+
     private void handleChargeDispute(
             String stripeEventId,
             String eventType,
-            Dispute dispute) {
+            Dispute dispute, Consumer<Subscription> guard) {
         if (!hasText(dispute.getPaymentIntent())) {
             throw new IllegalStateException("Dispute has no PaymentIntent: " + dispute.getId());
         }
@@ -775,9 +874,31 @@ public class StripeBillingWebhookService {
         if (matches.size() != 1 || "failed".equals(matches.get(0).getStatus())) {
             throw new ReviewRequiredException("Expected one billing order for dispute: " + dispute.getId());
         }
-        RechargeOrderEntity order = matches.get(0);
+        var candidate = matches.get(0);
+        var current = userSubscriptionMapper.selectByUserForUpdate(candidate.getClerkUserId());
+        var order = rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getId, candidate.getId()).last("LIMIT 1 FOR UPDATE"));
+        if (order == null || !Objects.equals(candidate.getClerkUserId(), order.getClerkUserId())
+                || !dispute.getPaymentIntent().equals(order.getStripePaymentIntentId())
+                || !Objects.equals(candidate.getOrderType(), order.getOrderType())
+                || !Objects.equals(candidate.getStripeSubscriptionId(), order.getStripeSubscriptionId())) {
+            throw new ReviewRequiredException("Order changed during dispute: " + dispute.getId());
+        }
         boolean fundsRestored = "charge.dispute.funds_reinstated".equals(eventType)
                 || ("charge.dispute.closed".equals(eventType) && "won".equals(dispute.getStatus()));
+        if (fundsRestored && webhookEventMapper.hasInvoiceRefund(order.getStripeInvoiceId(),dispute.getPaymentIntent()))
+            throw new ReviewRequiredException("Refund conflicts with dispute resolution: " + dispute.getId());
+        if (fundsRestored && "completed".equals(order.getStatus())
+                && ("dispute_won:" + dispute.getId()).equals(order.getFailureReason())) return;
+        boolean frozen = "disputed".equals(order.getStatus());
+        if (frozen) {
+            if (!Objects.toString(order.getFailureReason(), "").endsWith(":" + dispute.getId()))
+                throw new ReviewRequiredException("Different open dispute: " + dispute.getId());
+            if (!fundsRestored) return;
+        } else if (!"completed".equals(order.getStatus()) || fundsRestored
+                || ("dispute_won:" + dispute.getId()).equals(order.getFailureReason())) {
+            throw new ReviewRequiredException("Dispute conflicts with payment state: " + dispute.getId());
+        }
         if ("addon".equals(order.getOrderType())) {
             if (CheckoutRefundEvidence.protectedReceipt(order))
                 throw new ReviewRequiredException("Dispute on protected add-on: " + dispute.getId());
@@ -799,37 +920,16 @@ public class StripeBillingWebhookService {
                     eventType + ":" + dispute.getId());
             return;
         }
+        if (current == null || !hasText(order.getStripeSubscriptionId())
+                || !order.getStripeSubscriptionId().equals(current.getStripeSubscriptionId())
+                || current.getPaymentRecoveryId() != null
+                || !("subscription_upgrade_manual".equals(order.getOrderType())
+                    ? ownsCurrentUpgrade(order, current)
+                    : hasText(order.getStripeInvoiceId()) && ownsCurrentInvoice(order, current))) {
+            throw new ReviewRequiredException("Dispute is not for current benefits: " + dispute.getId());
+        }
         if (fundsRestored) {
-            restoreSubscriptionAfterDispute(order, dispute, stripeEventId, eventType);
-        } else {
-            freezeSubscriptionForDispute(order, dispute, stripeEventId, eventType);
-        }
-    }
-
-    private void freezeSubscriptionForDispute(
-            RechargeOrderEntity order,
-            Dispute dispute,
-            String stripeEventId,
-            String eventType) {
-        if (!hasText(order.getStripeSubscriptionId())) {
-            markOrderReviewRequired(
-                    order,
-                    stripeEventId,
-                    eventType,
-                    dispute.getId(),
-                    eventType + ":" + dispute.getId());
-            return;
-        }
-        UserSubscriptionEntity current =
-                userSubscriptionMapper.selectByUserForUpdate(order.getClerkUserId());
-        if (current == null
-                || !order.getStripeSubscriptionId().equals(current.getStripeSubscriptionId())) {
-            markOrderReviewRequired(
-                    order,
-                    stripeEventId,
-                    eventType,
-                    dispute.getId(),
-                    eventType + ":" + dispute.getId());
+            restoreSubscriptionAfterDispute(order, dispute, current, guard);
             return;
         }
         LocalDateTime now = LocalDateTime.now();
@@ -847,34 +947,16 @@ public class StripeBillingWebhookService {
     }
 
     private void restoreSubscriptionAfterDispute(
-            RechargeOrderEntity order,
-            Dispute dispute,
-            String stripeEventId,
-            String eventType) {
-        if (!hasText(order.getStripeSubscriptionId())) {
-            markOrderReviewRequired(
-                    order,
-                    stripeEventId,
-                    eventType,
-                    dispute.getId(),
-                    "dispute_won:" + dispute.getId());
-            return;
-        }
-        UserSubscriptionEntity current =
-                userSubscriptionMapper.selectByUserForUpdate(order.getClerkUserId());
-        if (current == null
-                || !order.getStripeSubscriptionId().equals(current.getStripeSubscriptionId())) {
-            markOrderReviewRequired(
-                    order,
-                    stripeEventId,
-                    eventType,
-                    dispute.getId(),
-                    "dispute_won:" + dispute.getId());
-            return;
-        }
+            RechargeOrderEntity order, Dispute dispute, UserSubscriptionEntity current, Consumer<Subscription> guard) {
         try {
             Subscription authoritative =
                     retrieveStripeSubscription(order.getStripeSubscriptionId());
+            if (authoritative == null || !order.getStripeSubscriptionId().equals(authoritative.getId())
+                    || !hasText(current.getStripeCustomerId())
+                    || !current.getStripeCustomerId().equals(authoritative.getCustomer())) {
+                throw new ReviewRequiredException("Dispute subscription mismatch: " + dispute.getId());
+            }
+            guard.accept(authoritative);
             updateOrderRefundState(order, "completed", "dispute_won:" + dispute.getId());
             order.setStatus("completed");
             boolean replayedLatestPaidInvoice =
@@ -929,9 +1011,9 @@ public class StripeBillingWebhookService {
         RechargeOrderEntity order = rechargeOrderMapper.selectOne(
                 new LambdaQueryWrapper<RechargeOrderEntity>()
                         .eq(RechargeOrderEntity::getStripeInvoiceId, creditNote.getInvoice())
-                        .last("LIMIT 1"));
-        if (order == null) {
-            throw new ReviewRequiredException("Billing order not found for credit note: " + creditNote.getId());
+                        .last("LIMIT 1 FOR UPDATE"));
+        if (order == null || !"completed".equals(order.getStatus())) {
+            throw new ReviewRequiredException("Credit note requires independent review: " + creditNote.getId());
         }
         markOrderReviewRequired(
                 order,
@@ -974,7 +1056,7 @@ public class StripeBillingWebhookService {
         }
     }
 
-    private void handleCheckoutCompleted(String stripeEventId, String stripeEventType, Session session) {
+    private void handleCheckoutCompleted(String stripeEventId, String stripeEventType, Session session, Consumer<Subscription> guard) {
         Map<String, String> metadata = session.getMetadata();
         String purchaseType = metadata.get("purchase_type");
         String clerkUserId = firstNonBlank(metadata.get("clerk_user_id"), session.getClientReferenceId());
@@ -1158,6 +1240,7 @@ public class StripeBillingWebhookService {
             Subscription subscription = updateCheckoutSubscriptionLink(
                     session, clerkUserId, metadata.get("plan_code"), paymentSettled);
             if (subscription != null) {
+                guard.accept(subscription);
                 capturePaymentSucceeded(
                         clerkUserId,
                         session,
@@ -2380,6 +2463,11 @@ public class StripeBillingWebhookService {
             resolveInvoicePaymentReference(invoice, rawInvoice, subscriptionId);
         }
         verifyInvoiceBinding(existingInvoiceOrder, invoice, clerkUserId, subscriptionId);
+        if ((existingInvoiceOrder == null || !"completed".equals(existingInvoiceOrder.getStatus()))
+                && invoice.getAmountPaid() != null && invoice.getAmountPaid() > 0
+                && webhookEventMapper.hasInvoiceRefund(invoice.getId(), invoice.getPaymentIntent())) {
+            throw new ReviewRequiredException("Refund before invoice grant: " + invoice.getId());
+        }
         verifyInitialBackfill(existingInvoiceOrder,invoice,subscription);
         Long invoiceStart = resolveInvoicePeriodStart(invoice);
         Long currentStart = resolveSubscriptionPeriodStart(subscription);
@@ -2705,7 +2793,7 @@ public class StripeBillingWebhookService {
         syncSubscription(subscription, deleted, activatePendingPlan, null, null);
     }
 
-    private void syncSubscription(Event event, boolean deleted, boolean activatePendingPlan) {
+    private void syncSubscription(Event event, boolean deleted, boolean activatePendingPlan, Consumer<Subscription> guard) {
         Subscription eventSubscription = resolveRequired(event, Subscription.class);
         if (syncStudyPassIfNeeded(eventSubscription, null)) return;
         // Cancel/resume holds this row across release and the final Stripe update.
@@ -2754,6 +2842,7 @@ public class StripeBillingWebhookService {
                     event.getId(), subscription.getId(), clerkUserId);
             return;
         }
+        if (!authoritativeDeleted) guard.accept(subscription);
         syncSubscription(
                 subscription,
                 authoritativeDeleted,

@@ -4139,6 +4139,73 @@ class BillingDomainServiceImplTest {
     }
 
     @Test
+    void incompleteResumeRechecksReviewBeforeReturningAnotherOpenPage() throws Exception {
+        var member = incompleteIntroTrialSubscription("user_pending_checkout");
+        var trial = introTrialPlan();
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(trial, conversionPlan());
+        when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(member);
+        when(userSubscriptionMapper.selectByUserForUpdate(member.getClerkUserId())).thenReturn(member);
+        var service = new TestBillingDomainService();
+        setStripeSecretKey(service, "sk_test_123");
+        stubOpenResumableCheckout(service, member, trial, IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL);
+
+        var store = new CheckoutOrderTestStore();
+        store.db.update("""
+                INSERT INTO recharge_orders(clerk_user_id,order_type,plan_code,status,stripe_session_id,price_cents,currency)
+                VALUES (?, 'subscription_intro_trial','pro_trial_to_monthly','pending','cs_test_pending_resume',299,'usd'),
+                       (?, 'subscription_initial','old_plan','pending','cs_prior',2999,'usd')
+                """, member.getClerkUserId(), member.getClerkUserId());
+        when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenAnswer(call -> {
+            var result = store.orders.selectOne(call.getArgument(0));
+            assertNull(result);
+            assertEquals(1,store.db.update("UPDATE recharge_orders SET status='review_required' WHERE stripe_session_id='cs_prior'"));
+            return result;
+        });
+        when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenAnswer(call ->
+                store.orders.selectList(call.getArgument(0)));
+
+        var error = assertThrows(BillingDomainException.class, () -> service.createSubscriptionCheckout(
+                member.getClerkUserId(), "user@example.com", trial.getPlanCode(), null, null, null));
+        assertEquals("SUBSCRIPTION_CHANGE_PENDING",error.getCode());
+        assertNull(service.expiredCheckoutSessionId);
+        assertEquals(0,service.checkoutAttempts);
+    }
+
+    @Test
+    void checkoutKeepsNewestMatchingPageWhenLockingOrdersForwards() throws Exception {
+        var member = new UserSubscriptionEntity();
+        member.setId(1L);
+        member.setClerkUserId("user_two_pages");
+        member.setStripeCustomerId("cus_existing");
+        member.setStatus("free");
+        member.setTier("free");
+        var monthly = conversionPlan();
+        when(subscriptionPlanMapper.selectOne(any())).thenReturn(monthly);
+        when(userSubscriptionMapper.selectOne(any())).thenReturn(member);
+        when(userSubscriptionMapper.selectByUserForUpdate(member.getClerkUserId())).thenReturn(member);
+        var service = new TestBillingDomainService();
+        setStripeSecretKey(service,"sk_test_123");
+        var store = new CheckoutOrderTestStore();
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"rechargeOrderMapper",store.orders);
+        for (String id : List.of("cs_old", "cs_new")) {
+            stubOpenResumableCheckout(service,member,monthly,"subscription_initial");
+            var page = service.checkoutSnapshotToRetrieve;
+            page.setId(id);
+            service.sessionsById.put(id,page);
+            store.db.update("""
+                    INSERT INTO recharge_orders(clerk_user_id,order_type,plan_code,status,stripe_session_id,price_cents,currency)
+                    VALUES (?, 'subscription_initial','pro_monthly','pending',?,2999,'usd')
+                    """,member.getClerkUserId(),id);
+        }
+        var result = service.createSubscriptionCheckout(member.getClerkUserId(),"user@example.com",
+                monthly.getPlanCode(),null,null,null);
+        assertEquals("cs_new",result.getSessionId());
+        assertEquals("cs_old",service.expiredCheckoutSessionId);
+        assertEquals("open",service.sessionsById.get("cs_new").getStatus());
+        assertEquals(0,service.checkoutAttempts);
+    }
+
+    @Test
     void createSubscriptionCheckoutResumesOpenCheckoutForIncompleteSubscription() throws Exception {
         UserSubscriptionEntity subscription = incompleteIntroTrialSubscription("user_pending_checkout");
         SubscriptionPlanEntity trial = introTrialPlan();

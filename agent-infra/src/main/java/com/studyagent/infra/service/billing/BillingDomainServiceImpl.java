@@ -75,6 +75,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.net.URI;
@@ -111,6 +112,11 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     );
     private static final List<String> OPEN_CHECKOUT_STATES = List.of(
             "pending", "pending_checkout", "checkout_created");
+    private static final List<String> MEMBERSHIP_PAYMENT_TYPES = List.of(
+            "subscription_upgrade_manual", "subscription_upgrade", "subscription_replacement",
+            "subscription_initial", IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL, IntroTrialPlans.ORDER_TYPE_PRO_TRIAL_ONCE);
+    private static final List<String> UNSETTLED_PAYMENT_STATES = List.of(
+            "paid", "switching", "switched", "switch_failed", "quota_failed", "review_required", "refund_pending");
     private static final Gson GSON = new Gson();
     private static final int DEFAULT_BILLING_RECORD_LIMIT = 50;
     private static final int MAX_BILLING_RECORD_LIMIT = 50;
@@ -731,7 +737,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 if (BillingEntitlementPolicy.requiresPaymentResolution(current.getStatus())) {
                     if (isIncompleteSubscription(current)) {
                         SubscriptionPlanEntity pricedPlan = pricedPlanForSale(plan, true);
-                        if (reusableInitialCheckoutForIncomplete(user, pricedPlan, null) != null) {
+                        if (reusableInitialCheckoutForIncomplete(user, pricedPlan, null, InitialCheckoutMode.QUOTE) != null) {
                             return initialPurchaseQuote(user, pricedPlan);
                         }
                     }
@@ -815,8 +821,10 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 .build();
     }
 
+    // The user row serializes purchases, including when the order range is empty.
+    // Avoid next-key locks on other buyers' insert positions while calling Stripe.
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public CheckoutSessionResult createSubscriptionCheckout(
             String clerkUserId,
             String customerEmail,
@@ -874,7 +882,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             if (isIncompleteSubscription(userSubscription)) {
                 SubscriptionPlanEntity pricedPlan = pricedPlanForSale(plan, true);
                 CheckoutSessionResult reusable = reusableInitialCheckoutForIncomplete(
-                        clerkUserId, pricedPlan, resumeToken);
+                        clerkUserId, pricedPlan, resumeToken, InitialCheckoutMode.RESUME);
                 if (reusable != null) {
                     confirmInitialPurchase(clerkUserId, pricedPlan);
                     return reusable;
@@ -1098,13 +1106,15 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 .build();
     }
 
+    private enum InitialCheckoutMode { QUOTE, RESUME, CREATE }
+
     private CheckoutSessionResult findReusableInitialCheckout(
             String clerkUserId,
             String planCode,
             SubscriptionPlanEntity plan,
             String resumeToken,
             String orderType) {
-        return findReusableInitialCheckout(clerkUserId, planCode, plan, resumeToken, orderType, true);
+        return findReusableInitialCheckout(clerkUserId, planCode, plan, resumeToken, orderType, InitialCheckoutMode.CREATE);
     }
 
     private CheckoutSessionResult findReusableInitialCheckout(
@@ -1113,9 +1123,10 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             SubscriptionPlanEntity plan,
             String resumeToken,
             String orderType,
-            boolean expireWhenUnusable) {
-        // A contract may have changed since the page was opened. Check both purchase paths.
-        var pendingOrders = membershipCheckoutOrders(rechargeOrderMapper, clerkUserId, expireWhenUnusable);
+            InitialCheckoutMode mode) {
+        // Resuming a real payment needs a locked read but cannot close another page.
+        boolean expireWhenUnusable = mode == InitialCheckoutMode.CREATE;
+        var pendingOrders = membershipCheckoutOrders(rechargeOrderMapper, clerkUserId, mode != InitialCheckoutMode.QUOTE);
         Session reusable = null;
         Map<Long, Session> toClose = new LinkedHashMap<>();
         try {
@@ -1174,7 +1185,8 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     private CheckoutSessionResult reusableInitialCheckoutForIncomplete(
             String clerkUserId,
             SubscriptionPlanEntity pricedPlan,
-            String resumeToken) {
+            String resumeToken,
+            InitialCheckoutMode mode) {
         String orderType;
         if (introTrialEnabled && isOneTimeProTrialPlan(pricedPlan)) {
             orderType = IntroTrialPlans.ORDER_TYPE_PRO_TRIAL_ONCE;
@@ -1184,7 +1196,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             orderType = "subscription_initial";
         }
         return findReusableInitialCheckout(
-                clerkUserId, pricedPlan.getPlanCode(), pricedPlan, resumeToken, orderType, false);
+                clerkUserId, pricedPlan.getPlanCode(), pricedPlan, resumeToken, orderType, mode);
     }
 
     private boolean isIncompleteSubscription(UserSubscriptionEntity subscription) {
@@ -1308,7 +1320,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public CheckoutSessionResult createAddonCheckout(
             String clerkUserId,
             String customerEmail,
@@ -1396,13 +1408,12 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     // orders for this SKU, retaining their original validity and quota snapshots.
     private CheckoutSessionResult reusableAddon(UserSubscriptionEntity member, AddonPackageDefEntity addon,
                                                  String resumeToken) {
-        var pending = rechargeOrderMapper.selectList(new LambdaQueryWrapper<RechargeOrderEntity>()
+        var pending = lockCheckoutOrders(rechargeOrderMapper, new LambdaQueryWrapper<RechargeOrderEntity>()
                 .eq(RechargeOrderEntity::getClerkUserId, member.getClerkUserId())
                 .eq(RechargeOrderEntity::getOrderType, "addon")
                 .eq(RechargeOrderEntity::getAddonCode, addon.getAddonCode())
                 .in(RechargeOrderEntity::getStatus, "pending", "pending_checkout", "checkout_created",
-                        "paid", "quota_failed", "review_required", "refund_pending")
-                .orderByDesc(RechargeOrderEntity::getId).last("FOR UPDATE"));
+                        "paid", "quota_failed", "review_required", "refund_pending"));
         Session reusable = null;
         Map<Long, Session> close = new LinkedHashMap<>();
         try {
@@ -1503,7 +1514,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     // ---------------------------------------------------------------------
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public CheckoutSessionResult createStudyPassCheckout(
             String clerkUserId,
             String customerEmail,
@@ -1651,11 +1662,10 @@ public class BillingDomainServiceImpl implements BillingDomainService {
 
     /** Called under the user's subscription-row lock, including for first-time buyers. */
     private CheckoutSessionResult findReusableStudyPassCheckout(String clerkUserId, String resumeToken, StudyPassProductEntity product) {
-        var candidates = rechargeOrderMapper.selectList(new LambdaQueryWrapper<RechargeOrderEntity>()
+        var candidates = lockCheckoutOrders(rechargeOrderMapper, new LambdaQueryWrapper<RechargeOrderEntity>()
                 .eq(RechargeOrderEntity::getClerkUserId, clerkUserId)
                 .eq(RechargeOrderEntity::getOrderType, "study_pass")
-                .in(RechargeOrderEntity::getStatus, OPEN_CHECKOUT_STATES)
-                .orderByDesc(RechargeOrderEntity::getId).last("FOR UPDATE"));
+                .in(RechargeOrderEntity::getStatus, OPEN_CHECKOUT_STATES));
         Session reusable = null;
         Map<RechargeOrderEntity,Session> close = new LinkedHashMap<>();
         try {
@@ -2932,16 +2942,15 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     static void assertMembershipPaymentSettled(RechargeOrderMapper orders, String user, boolean locked) {
         var query = new LambdaQueryWrapper<RechargeOrderEntity>()
                 .eq(RechargeOrderEntity::getClerkUserId, user)
-                .in(RechargeOrderEntity::getOrderType, "subscription_upgrade_manual", "subscription_upgrade",
-                        "subscription_replacement", "subscription_initial", IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL,
-                        IntroTrialPlans.ORDER_TYPE_PRO_TRIAL_ONCE)
-                .in(RechargeOrderEntity::getStatus, "paid", "switching", "switched", "switch_failed",
-                        "quota_failed", "review_required", "refund_pending")
+                .in(RechargeOrderEntity::getOrderType, MEMBERSHIP_PAYMENT_TYPES)
+                .in(RechargeOrderEntity::getStatus, UNSETTLED_PAYMENT_STATES)
                 .last(locked ? "LIMIT 1 FOR UPDATE" : "LIMIT 1");
-        if (orders.selectOne(query) != null) {
-            throw new BillingDomainException("SUBSCRIPTION_CHANGE_PENDING",
-                    "The previous membership payment is still being applied");
-        }
+        if (orders.selectOne(query) != null) throw unsettledMembershipPayment();
+    }
+
+    private static BillingDomainException unsettledMembershipPayment() {
+        return new BillingDomainException("SUBSCRIPTION_CHANGE_PENDING",
+                "The previous membership payment is still being applied");
     }
 
     void clearPendingUpgradeStateForRetry(UserSubscriptionEntity current) {
@@ -2964,6 +2973,17 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         }
     }
 
+    // InnoDB's backward scan can wait on the preceding buyer's uncommitted index record,
+    // even under READ COMMITTED. Lock forwards, then keep the newest-page-first policy.
+    private static List<RechargeOrderEntity> lockCheckoutOrders(RechargeOrderMapper orders,
+                                                               LambdaQueryWrapper<RechargeOrderEntity> query) {
+        var rows = orders.selectList(query.orderByAsc(RechargeOrderEntity::getId).last("FOR UPDATE"));
+        if (rows.size() < 2) return rows;
+        var newestFirst = new ArrayList<>(rows);
+        java.util.Collections.reverse(newestFirst);
+        return newestFirst;
+    }
+
     static List<RechargeOrderEntity> membershipCheckoutOrders(RechargeOrderMapper orders, String clerkUserId, boolean lock) {
         var query = new LambdaQueryWrapper<RechargeOrderEntity>()
                 .eq(RechargeOrderEntity::getClerkUserId, clerkUserId)
@@ -2974,10 +2994,16 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                                 "failed", "payment_failed"))
                         .or(upgrade -> upgrade.in(RechargeOrderEntity::getOrderType,
                                 "subscription_upgrade", "subscription_upgrade_manual")
-                                .in(RechargeOrderEntity::getStatus, OPEN_CHECKOUT_STATES)))
-                .orderByDesc(RechargeOrderEntity::getId);
-        if (lock) query.last("FOR UPDATE");
-        return orders.selectList(query);
+                                .in(RechargeOrderEntity::getStatus, OPEN_CHECKOUT_STATES))
+                        // An invoice adjustment may move a pending order into review
+                        // between the initial eligibility check and this locking read.
+                        .or(lock, unsettled -> unsettled.in(RechargeOrderEntity::getOrderType, MEMBERSHIP_PAYMENT_TYPES)
+                                .in(RechargeOrderEntity::getStatus, UNSETTLED_PAYMENT_STATES)));
+        if (!lock) return orders.selectList(query.orderByDesc(RechargeOrderEntity::getId));
+        var rows = lockCheckoutOrders(orders, query);
+        if (rows.stream().anyMatch(row -> UNSETTLED_PAYMENT_STATES.stream()
+                .anyMatch(status -> status.equalsIgnoreCase(row.getStatus())))) throw unsettledMembershipPayment();
+        return rows;
     }
 
     private void expirePendingMembershipCheckouts(String clerkUserId) {

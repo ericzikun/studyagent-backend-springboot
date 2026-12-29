@@ -17,6 +17,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 import java.time.*;
 import java.util.*;
@@ -754,9 +755,22 @@ public class SubscriptionPaymentRecoveryService {
         if(users.update(user,update)!=1)throw incomplete(user.getStripeSubscriptionId());
     }
     private <T>T locked(long id,BiFunction<UserSubscriptionEntity,SubscriptionPaymentRecoveryEntity,T> body){
+        return locked(id, new TransactionTemplate(transactionManager), body);
+    }
+
+    // Same user -> recovery lock order. Only checkout eligibility scans need to
+    // avoid locking gaps where other accounts are about to insert their orders.
+    private <T>T checkoutLocked(long id, BiFunction<UserSubscriptionEntity,SubscriptionPaymentRecoveryEntity,T> body) {
+        var transaction = new TransactionTemplate(transactionManager);
+        transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        return locked(id, transaction, body);
+    }
+
+    private <T>T locked(long id, TransactionTemplate transaction,
+                         BiFunction<UserSubscriptionEntity,SubscriptionPaymentRecoveryEntity,T> body) {
         var before=recoveries.selectById(id);if(before==null)throw new BillingDomainException("BILLING_RECORD_NOT_FOUND","Recovery not found");
         long rootId=before.getOwnerRecoveryId()==null?id:before.getOwnerRecoveryId();
-        return new TransactionTemplate(transactionManager).execute(t->{var user=users.selectByUserForUpdate(before.getClerkUserId());var root=recoveries.selectForUpdate(rootId);
+        return transaction.execute(t->{var user=users.selectByUserForUpdate(before.getClerkUserId());var root=recoveries.selectForUpdate(rootId);
             if(user==null||root==null)throw incomplete(before.getStripeInvoiceId());return body.apply(user,root);});
     }
     private static void fillInvoice(SubscriptionPaymentRecoveryEntity row,SubscriptionRecoveryStripeGateway.Snapshot s){
@@ -2408,7 +2422,7 @@ public class SubscriptionPaymentRecoveryService {
         var root=owned(userId,id);
         var expired = verifiedExpiredPages(root);
         var snapshot=stripe.readInvoice(root.getStripeInvoiceId());
-        return locked(id,(user,r)->{
+        return checkoutLocked(id,(user,r)->{
             requireReplacementEligible(user,r,snapshot,expired);
             if(expires.isAfter(instant(r.getDeadlineAt()))||expires.isBefore(Instant.now().plusSeconds(1800)))throw new BillingDomainException("BILLING_INVOICE_NOT_AVAILABLE","Not enough time remains for checkout");
             var existing=replacements.selectActive(r.getStripeSubscriptionId());if(existing!=null)throw new BillingDomainException("PAYMENT_PROCESSING","Checkout is being verified");
@@ -2424,7 +2438,7 @@ public class SubscriptionPaymentRecoveryService {
         var root = owned(userId,id);
         var expired = verifiedExpiredPages(root);
         var snapshot = stripe.readInvoice(root.getStripeInvoiceId());
-        locked(id,(u,r)->{requireReplacementEligible(u,r,snapshot,expired);return null;});
+        checkoutLocked(id,(u,r)->{requireReplacementEligible(u,r,snapshot,expired);return null;});
     }
 
     // Read Stripe outside the transaction. Expired/unpaid is the only immutable negative
@@ -2576,7 +2590,7 @@ public class SubscriptionPaymentRecoveryService {
         var root=owned(userId,id);
         var expired = verifiedExpiredPages(root);
         var snapshot=stripe.readInvoice(root.getStripeInvoiceId());
-        locked(id,(user,r)->{requireReplacementEligible(user,r,snapshot,expired);if(replacements.selectActive(r.getStripeSubscriptionId())!=null)throw new BillingDomainException("PAYMENT_PROCESSING","Checkout is in progress");return null;});
+        checkoutLocked(id,(user,r)->{requireReplacementEligible(user,r,snapshot,expired);if(replacements.selectActive(r.getStripeSubscriptionId())!=null)throw new BillingDomainException("PAYMENT_PROCESSING","Checkout is in progress");return null;});
         if(!"open".equals(snapshot.invoice().getStatus())||snapshot.invoice().getHostedInvoiceUrl()==null)throw new BillingDomainException("BILLING_INVOICE_NOT_AVAILABLE","Invoice is not available");
         return BillingHostedInvoiceResult.builder().url(snapshot.invoice().getHostedInvoiceUrl()).build();
     }

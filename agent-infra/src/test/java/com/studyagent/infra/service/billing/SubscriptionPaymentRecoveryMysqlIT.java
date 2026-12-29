@@ -230,6 +230,178 @@ class SubscriptionPaymentRecoveryMysqlIT {
                 """);
         }
     }
+    // B39: separate buyers can both hold next-key locks on the same empty order range.
+    // Align the inserts after both scans, as when both provider calls have just returned.
+    @ParameterizedTest
+    @CsvSource({"subscription,subscription","addon,addon","study_pass,study_pass","subscription,addon"})
+    void independentBuyersCanInsertAfterBothCheckoutScans(String first, String second) throws Exception {
+        var db = new JdbcTemplate(ds);
+        db.update("INSERT INTO user_subscriptions(id,clerk_user_id) VALUES(2,'other_user')");
+        var ready = new CyclicBarrier(2);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var a = pool.submit(() -> checkoutScanAndInsert(first, "test_user", ready));
+            var b = pool.submit(() -> checkoutScanAndInsert(second, "other_user", ready));
+            a.get(15, TimeUnit.SECONDS);
+            b.get(15, TimeUnit.SECONDS);
+            assertEquals(2, scalar("SELECT COUNT(DISTINCT clerk_user_id) FROM recharge_orders WHERE status='pending'"));
+            assertEquals(0, scalar("SELECT COUNT(*) FROM billing_checkout_attempts"));
+        } finally {
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"subscription,false","subscription,true","addon,false","addon,true","study_pass,false","study_pass,true"})
+    void adjacentBuyerCanCheckoutBeforePreviousInsertCommits(String kind, boolean reverse) throws Exception {
+        var db = new JdbcTemplate(ds);
+        db.execute("CREATE INDEX idx_clerk_user_id ON recharge_orders(clerk_user_id)");
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            db.update("INSERT INTO user_subscriptions(id,clerk_user_id) VALUES(2,'test_user_b')");
+            db.update("""
+                    INSERT INTO recharge_orders(clerk_user_id,order_type,status)
+                    WITH RECURSIVE seed AS (SELECT 1 n UNION ALL SELECT n+1 FROM seed WHERE n<900)
+                    SELECT CASE n WHEN 1 THEN 'test_user' WHEN 2 THEN 'test_user_b' ELSE CONCAT('u',n) END,
+                           'subscription_initial','completed' FROM seed
+                    """);
+            db.execute("ANALYZE TABLE recharge_orders");
+            var hold = new TransactionTemplate(new DataSourceTransactionManager(ds));
+            hold.setIsolationLevel(Connection.TRANSACTION_READ_COMMITTED);
+            hold.executeWithoutResult(tx -> {
+                db.update("INSERT INTO recharge_orders(clerk_user_id,order_type,status,addon_code) VALUES(?,?,'pending',?)",
+                        reverse ? "test_user_b" : "test_user", "subscription".equals(kind) ? "subscription_initial" : kind,
+                        "addon".equals(kind) ? "pack" : null);
+                var other = pool.submit(() -> checkoutScanAndInsert(kind,reverse ? "test_user" : "test_user_b",new CyclicBarrier(1)));
+                try {
+                    other.get(5,TimeUnit.SECONDS);
+                } catch (Exception e) { throw new IllegalStateException("Adjacent buyer blocked",e); }
+            });
+            assertEquals(2, scalar("SELECT COUNT(*) FROM recharge_orders WHERE status='pending'"));
+        } finally {
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10,TimeUnit.SECONDS));
+            db.execute("DROP INDEX idx_clerk_user_id ON recharge_orders");
+        }
+    }
+
+    private void checkoutScanAndInsert(String kind, String user, CyclicBarrier ready) {
+        var db = new JdbcTemplate(ds);
+        var sessions = new SqlSessionTemplate(factory);
+        var orders = sessions.getMapper(RechargeOrderMapper.class);
+        var manager = new DataSourceTransactionManager(ds);
+        var guard = new CheckoutCreationGuard(db, manager);
+        var method = switch (kind) {
+            case "subscription" -> "createSubscriptionCheckout";
+            case "addon" -> "createAddonCheckout";
+            default -> "createStudyPassCheckout";
+        };
+        var entry = org.springframework.util.ReflectionUtils.findMethod(BillingDomainServiceImpl.class, method,
+                String.class,String.class,String.class,String.class,String.class,String.class);
+        assertNotNull(entry);
+        var attr = new org.springframework.transaction.annotation.AnnotationTransactionAttributeSource()
+                .getTransactionAttribute(entry, BillingDomainServiceImpl.class);
+        assertNotNull(attr);
+        new TransactionTemplate(manager, attr).executeWithoutResult(tx -> {
+            var member = sessions.getMapper(UserSubscriptionMapper.class).selectByUserForUpdate(user);
+            assertNotNull(member);
+            var service = org.mockito.Mockito.mock(BillingDomainServiceImpl.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+            ReflectionTestUtils.setField(service, "rechargeOrderMapper", orders);
+            switch (kind) {
+                case "subscription" -> {
+                    guard.checkMembership(user, null);
+                    BillingDomainServiceImpl.assertMembershipPaymentSettled(orders,user,true);
+                    assertTrue(BillingDomainServiceImpl.membershipCheckoutOrders(orders,user,true).isEmpty());
+                }
+                case "addon" -> {
+                    var product = new com.studyagent.infra.entity.AddonPackageDefEntity();
+                    product.setAddonCode("pack");
+                    assertNull(ReflectionTestUtils.invokeMethod(service,"reusableAddon",member,product,null));
+                }
+                case "study_pass" -> assertNull(ReflectionTestUtils.invokeMethod(service,"findReusableStudyPassCheckout",
+                        user,null,new com.studyagent.infra.entity.StudyPassProductEntity()));
+            }
+            try {
+                String scope = switch (kind) {
+                    case "subscription" -> "membership";
+                    case "addon" -> "addon:pack";
+                    default -> "study_pass";
+                };
+                guard.create(user, scope, "cus_"+user, user, "key_"+user, () -> {
+                    var page = new com.stripe.model.checkout.Session();
+                    page.setId("cs_"+user);
+                    page.setUrl("https://checkout.stripe.test/"+user);
+                    return page;
+                }, (customer,attempt,id) -> { throw new AssertionError("Unexpected previous page"); });
+                ready.await(8, TimeUnit.SECONDS);
+            } catch (Exception failure) {
+                throw new IllegalStateException(failure);
+            }
+            db.update("INSERT INTO recharge_orders(order_no,clerk_user_id,order_type,status,stripe_session_id,addon_code) VALUES(?,?,?,'pending',?,?)",
+                    "order_"+user,user,"subscription".equals(kind) ? "subscription_initial" : kind,
+                    "cs_"+user,"addon".equals(kind) ? "pack" : null);
+        });
+    }
+
+    @ParameterizedTest
+    @CsvSource({"subscription_initial,review_required","subscription_upgrade_manual,refund_pending",
+            "subscription_intro_trial,paid","subscription_upgrade,switch_failed"})
+    void checkoutCannotMissOrderTransitionBetweenChecks(String type, String changed) throws Exception {
+        var db = new JdbcTemplate(ds);
+        db.update("INSERT INTO recharge_orders(order_no,clerk_user_id,order_type,status) VALUES('old','test_user',?,'pending')", type);
+        var orders = new SqlSessionTemplate(factory).getMapper(RechargeOrderMapper.class);
+        var checkout = new TransactionTemplate(new DataSourceTransactionManager(ds));
+        checkout.setIsolationLevel(Connection.TRANSACTION_READ_COMMITTED);
+        var other = Executors.newSingleThreadExecutor();
+        try {
+            checkout.executeWithoutResult(tx -> {
+                db.queryForObject("SELECT id FROM user_subscriptions WHERE id=1 FOR UPDATE",Long.class);
+                BillingDomainServiceImpl.assertMembershipPaymentSettled(orders,"test_user",true);
+                // A historical order can enter review without taking this user's lock.
+                try {
+                    assertEquals(1,other.submit(() -> db.update(
+                            "UPDATE recharge_orders SET status=? WHERE order_no='old'", changed)).get(5,TimeUnit.SECONDS));
+                } catch (Exception e) { throw new IllegalStateException(e); }
+                var blocked = assertThrows(com.studyagent.service.domain.billing.BillingDomainException.class,
+                        () -> BillingDomainServiceImpl.membershipCheckoutOrders(orders,"test_user",true));
+                assertEquals("SUBSCRIPTION_CHANGE_PENDING",blocked.getCode());
+            });
+        } finally {
+            other.shutdownNow();
+        }
+    }
+
+    @Test void recoveryCheckoutScansUseLocalIsolationAndKeepOneReservation() throws Exception {
+        var fixture = paymentFixture(false);
+        var unpaid = unpaidSnapshot();
+        unpaid.invoice().setHostedInvoiceUrl("https://invoice.stripe.test/test");
+        paymentReads(fixture.stripe(), java.util.Map.of("in_test", unpaid), false);
+        var db = new JdbcTemplate(ds);
+        db.update("UPDATE subscription_payment_recoveries SET protection_state='ACTIVE',deadline_at=DATE_ADD(NOW(),INTERVAL 30 DAY) WHERE id=1");
+        var actual = new SqlSessionTemplate(factory).getMapper(RechargeOrderMapper.class);
+        var delegate = org.mockito.AdditionalAnswers.delegatesTo(actual);
+        var lockedScans = new java.util.concurrent.atomic.AtomicInteger();
+        var observed = org.mockito.Mockito.mock(RechargeOrderMapper.class, call -> {
+            if ("selectList".equals(call.getMethod().getName())
+                    && org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+                assertEquals("READ-COMMITTED",db.queryForObject("SELECT @@transaction_isolation",String.class));
+                lockedScans.incrementAndGet();
+            }
+            return delegate.answer(call);
+        });
+        var service = fixture.service();
+        ReflectionTestUtils.setField(service,"orders",observed);
+        service.assertReplacementEligible("test_user",1L);
+        assertNotNull(service.createHostedInvoice("test_user",1L));
+        assertTrue(reserveOne(service,"reservation"));
+        assertFalse(reserveOne(service,"duplicate"));
+        assertEquals(4,lockedScans.get());
+        assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders"));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_replacements WHERE active_subscription_key='sub_test'"));
+        assertEquals("REPEATABLE-READ",db.queryForObject("SELECT @@transaction_isolation",String.class));
+    }
+
     // Reproduce order 891 with independent purchase, webhook and REQUIRES_NEW connections.
     @ParameterizedTest
     @CsvSource({

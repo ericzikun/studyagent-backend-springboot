@@ -349,6 +349,44 @@ class StripeBillingWebhookServiceTest {
         assertTrue(service().supports(event));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"open", "partial", "unpaid", "missing", "wrong_invoice"})
+    void invoicePaymentRequiresTheSettledOriginalInvoice(String scenario) throws Exception {
+        var handler = org.mockito.Mockito.spy(service());
+        var paid = new Invoice();
+        paid.setId("in_due");
+        paid.setSubscription("sub_due");
+        org.mockito.Mockito.lenient().doThrow(new AssertionError("Subscription read before settlement"))
+                .when(handler).retrieveStripeSubscription(any());
+        paid.setPaymentIntent("pi_paid");
+        paid.setStatus("paid");
+        paid.setPaid(true);
+        switch (scenario) {
+            case "open" -> paid.setStatus("open");
+            case "partial" -> paid.setAmountRemaining(500L);
+            case "unpaid" -> paid.setPaid(false);
+            case "missing" -> paid.setStatus(null);
+            case "wrong_invoice" -> paid.setId("in_other");
+        }
+        var event = reversalEvent("evt_one_payment", "invoice_payment.paid", "invoice_payment", "\"invoice\":\"in_due\"");
+        when(transactionManager.getTransaction(any())).thenReturn(transactionStatus);
+        var states = prepareRoutedInbox(event);
+        try (var stripe = org.mockito.Mockito.mockStatic(Invoice.class)) {
+            stripe.when(() -> Invoice.retrieve("in_due")).thenReturn(paid);
+            if ("wrong_invoice".equals(scenario)) {
+                assertFalse(handler.process(event));
+                assertTrue(states.contains("review_required"));
+            } else {
+                var ex = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> handler.process(event));
+                assertTrue(ex.getMessage().contains("in_due"));
+                assertTrue(states.contains("failed"));
+            }
+        }
+        verify(transactionManager).rollback(transactionStatus);
+        verify(handler, never()).retrieveStripeSubscription(any());
+        org.mockito.Mockito.verifyNoInteractions(billingQuotaGateway, rechargeOrderMapper);
+    }
+
     @Test
     void chargeRefundedAdjustsAddonGrantFromCumulativeRefund() throws Exception {
         RechargeOrderEntity order = addonOrder("cs_refunded");
@@ -5567,6 +5605,8 @@ class StripeBillingWebhookServiceTest {
                 """.formatted(clover ? "\"parent\":{\"subscription_details\":{\"subscription\":\"sub_due\"}}"
                         : "\"subscription\":\"sub_due\"", reason, paid, paid, "year".equals(to) ? 10999 : 2299, end, details);
         var invoice = com.stripe.model.StripeObject.deserializeStripeObject(rawInvoice, Invoice.class, null);
+        invoice.setStatus("paid");
+        invoice.setPaid(true);
         var event = com.stripe.net.ApiResource.GSON.fromJson("""
                 {"id":"evt_due","object":"event","type":"invoice.paid","created":1803646800,
                  "api_version":"%s","data":{"object":%s}}
@@ -5865,7 +5905,7 @@ class StripeBillingWebhookServiceTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"ok", "subscription", "amount", "customer", "currency", "invoice", "status", "timeout"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"ok", "subscription", "amount", "customer", "currency", "invoice", "status", "timeout", "remaining", "unpaid"})
     void cloverPaidReceiptOnlyAcceptsVerifiedPaymentReference(String scenario) throws Exception {
         var f = downgradeFixture("month", "month", "subscription_cycle", 2299, true);
         f.current().setPlanCode("basic_monthly");
@@ -5878,6 +5918,8 @@ class StripeBillingWebhookServiceTest {
         remote.setCurrency("currency".equals(scenario) ? "usd" : "sgd");
         remote.setAmountPaid("amount".equals(scenario) ? 500L : 2299L);
         remote.setStatus("status".equals(scenario) ? "open" : "paid");
+        if ("remaining".equals(scenario)) remote.setAmountRemaining(500L);
+        if ("unpaid".equals(scenario)) remote.setPaid(false);
         remote.setPaymentIntent("pi_exact");
         if ("timeout".equals(scenario)) {
             org.mockito.Mockito.lenient().doThrow(new InvalidRequestException("timeout", null, null, null, 500, null))

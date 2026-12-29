@@ -172,12 +172,6 @@ public class StripeBillingWebhookService {
             "credit_note.updated",
             "credit_note.voided"
     );
-    private static final Set<String> ADDON_AUTO_REFUND_REASONS = Set.of(
-            "subscription_ineligible_at_fulfillment",
-            "invalid_or_missing_addon_order",
-            "missing_addon_order_snapshot"
-    );
-
     @org.springframework.beans.factory.annotation.Autowired
     private SubscriptionPaymentRecoveryService paymentRecoveryService;
 
@@ -324,6 +318,17 @@ public class StripeBillingWebhookService {
             throw new IllegalStateException("Invalid charge.refunded payload: " + charge.getId());
         }
         RechargeOrderEntity order = resolveRefundOrder(charge);
+        if (isOrderType(order,"addon","study_pass")) {
+            if (hasText(order.getClerkUserId())) userSubscriptionMapper.selectByUserForUpdate(order.getClerkUserId());
+            var locked = rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                    .eq(RechargeOrderEntity::getId,order.getId()).last("LIMIT 1 FOR UPDATE"));
+            if (locked == null || !Objects.equals(locked.getClerkUserId(),order.getClerkUserId())
+                    || !Objects.equals(locked.getOrderType(),order.getOrderType())
+                    || !charge.getPaymentIntent().equals(locked.getStripePaymentIntentId()))
+                throw new ReviewRequiredException("Refund order changed: " + charge.getId());
+            if (CheckoutRefundEvidence.protectedReceipt(locked)) return;
+            order = locked;
+        }
         if ("refunded".equals(order.getStatus()) && isOrderType(order, "subscription_upgrade_manual",
                 "subscription_initial", "subscription_renewal", "subscription_upgrade", IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL)) {
             // The event contains the cumulative total at creation, which can be stale.
@@ -341,9 +346,6 @@ public class StripeBillingWebhookService {
             return;
         }
         if ("addon".equals(order.getOrderType())) {
-            if (isAutoRefundedAddonOrder(order)) {
-                return;
-            }
             quotaGateway().adjustAddonForRefund(
                     charge.getPaymentIntent(),
                     "charge:" + charge.getId() + ":" + cumulativeRefund,
@@ -399,12 +401,6 @@ public class StripeBillingWebhookService {
         return charge.getPaymentIntent().equals(order.getStripePaymentIntentId())
                 && order.getPriceCents() != null && order.getPriceCents().longValue() == charge.getAmount()
                 && hasText(charge.getCurrency()) && charge.getCurrency().equalsIgnoreCase(order.getCurrency());
-    }
-
-    private boolean isAutoRefundedAddonOrder(RechargeOrderEntity order) {
-        return "refunded".equals(order.getStatus())
-                && hasText(order.getFailureReason())
-                && ADDON_AUTO_REFUND_REASONS.contains(order.getFailureReason());
     }
 
     private boolean cancelCurrentSubscriptionForRefund(
@@ -753,6 +749,10 @@ public class StripeBillingWebhookService {
                         session.getId(), session.getPaymentStatus());
                 return;
             }
+            if (metadata.containsKey("checkout_attempt_id")
+                    && (!hasText(clerkUserId) || !clerkUserId.equals(session.getClientReferenceId())
+                        || !com.studyagent.infra.service.simulation.SimulationPassService.PASS_CODE.equals(metadata.get("pass_code"))))
+                throw new ReviewRequiredException("Simulation Pass checkout binding mismatch");
             if (simulationPassService == null) {
                 throw new IllegalStateException("SimulationPassService unavailable for pass fulfill");
             }
@@ -804,18 +804,15 @@ public class StripeBillingWebhookService {
                 return;
             }
             String addonCode = metadata.get("addon_code");
+            if (!hasText(clerkUserId)) throw new ReviewRequiredException("Missing add-on owner");
+            var subscription = userSubscriptionMapper.selectByUserForUpdate(clerkUserId);
             RechargeOrderEntity order = requireAddonOrderSnapshot(session, clerkUserId, addonCode);
             if (order == null) {
                 return;
             }
-            UserSubscriptionEntity subscription = userSubscriptionMapper.selectByUser(clerkUserId);
             if (subscription == null
                     || !BillingEntitlementPolicy.allowsAddonPurchase(subscription.getStatus())) {
-                refundIneligibleAddon(session.getPaymentIntent(), session.getId());
-                markAddonOrderRefunded(
-                        session.getId(),
-                        session.getPaymentIntent(),
-                        "subscription_ineligible_at_fulfillment");
+                resolveCheckoutRefund(session, "addon", "subscription_ineligible_at_fulfillment", true);
                 capturePaymentFailed(
                         clerkUserId,
                         session,
@@ -826,6 +823,7 @@ public class StripeBillingWebhookService {
                         "subscription_ineligible_at_fulfillment");
                 return;
             }
+            if (!availableForGrant(session, order)) return;
             AddonGrantSnapshot snapshot = new AddonGrantSnapshot(
                     order.getId(),
                     order.getAddonCode(),
@@ -870,6 +868,14 @@ public class StripeBillingWebhookService {
                         "Study Pass Checkout without clerk user: " + session.getId());
             }
             String passCode = metadata.get("pass_code");
+            if (!hasText(session.getSubscription())) {
+                userSubscriptionMapper.selectByUserForUpdate(clerkUserId);
+                var receipt = lockCheckoutReceipt(session, clerkUserId, "study_pass");
+                if (closedCheckout(receipt)) return;
+                if (receipt == null || !Objects.equals(passCode, receipt.getPackageCode()))
+                    throw new ReviewRequiredException("Study Pass order mismatch: " + session.getId());
+                if (!availableForGrant(session, receipt)) return;
+            }
             BillingDomainService billingDomainService = billingDomainServiceProvider.getIfAvailable();
             if (billingDomainService == null) {
                 throw new IllegalStateException("BillingDomainService unavailable for Study Pass fulfill");
@@ -888,14 +894,7 @@ public class StripeBillingWebhookService {
                     session.getId(),
                     session.getPaymentIntent());
             if (!fulfilled) {
-                refundCheckoutPayment(session.getPaymentIntent(), session.getId(),
-                        "study_pass_already_active", "study-pass-refund");
-                rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
-                        .eq(RechargeOrderEntity::getStripeSessionId, session.getId())
-                        .set(RechargeOrderEntity::getStripePaymentIntentId, session.getPaymentIntent())
-                        .set(RechargeOrderEntity::getStatus, "refunded")
-                        .set(RechargeOrderEntity::getFailureReason, "study_pass_already_active")
-                        .set(RechargeOrderEntity::getUpdatedAt, LocalDateTime.now()));
+                resolveCheckoutRefund(session, "study_pass", "study_pass_already_active", true);
                 return;
             }
             completeOrderBySession(session, passCode, null);
@@ -1143,8 +1142,52 @@ public class StripeBillingWebhookService {
         }
     }
 
+    private boolean confirmedAsyncFailure(Session event, String type) {
+        String user = event.getClientReferenceId();
+        String attempt = event.getMetadata().get("checkout_attempt_id");
+        if (!hasText(user) || !user.equals(event.getMetadata().get("clerk_user_id")) || !hasText(attempt)
+                || !hasText(event.getId()) || !hasText(event.getPaymentIntent())
+                || !"complete".equals(event.getStatus()) || !"unpaid".equals(event.getPaymentStatus())) return false;
+        try {
+            var page = retrieveStripeCheckoutSession(event.getId());
+            if (page == null || !event.getId().equals(page.getId()) || !user.equals(page.getClientReferenceId())
+                    || !Objects.equals(event.getCustomer(),page.getCustomer()) || !"payment".equals(page.getMode())
+                    || !"complete".equals(page.getStatus()) || !"unpaid".equals(page.getPaymentStatus())
+                    || !event.getPaymentIntent().equals(page.getPaymentIntent()) || page.getMetadata() == null
+                    || !user.equals(page.getMetadata().get("clerk_user_id"))
+                    || !type.equals(page.getMetadata().get("purchase_type"))
+                    || !Objects.equals(event.getMetadata().get("pass_code"),page.getMetadata().get("pass_code"))
+                    || !Objects.equals(event.getMetadata().get("addon_code"),page.getMetadata().get("addon_code"))
+                    || !attempt.equals(page.getMetadata().get("checkout_attempt_id"))) return false;
+            var intent = retrieveStripePaymentIntent(page.getPaymentIntent());
+            if (intent == null || !page.getPaymentIntent().equals(intent.getId())
+                    || !Long.valueOf(0).equals(intent.getAmountReceived())
+                    || !("canceled".equals(intent.getStatus())
+                        || ("requires_payment_method".equals(intent.getStatus()) && intent.getLastPaymentError() != null))) return false;
+            if (!hasText(intent.getLatestCharge())) return true;
+            var charge = retrieveStripeCharge(intent.getLatestCharge());
+            return charge != null && intent.getLatestCharge().equals(charge.getId())
+                    && intent.getId().equals(charge.getPaymentIntent()) && "failed".equals(charge.getStatus())
+                    && Boolean.FALSE.equals(charge.getPaid()) && charge.getBalanceTransaction() == null;
+        } catch (StripeException e) {
+            throw new IllegalStateException("Cannot verify failed Checkout", e);
+        }
+    }
+
     private void handleCheckoutAsyncPaymentFailed(String stripeEventType, Session session) {
         Map<String, String> metadata = session.getMetadata();
+        String type = metadata.get("purchase_type");
+        if (com.studyagent.infra.service.simulation.SimulationPassService.PURCHASE_TYPE.equals(type)) {
+            if (confirmedAsyncFailure(session,type)) checkoutGuard.finishSimulation(session.getClientReferenceId(), session);
+            return;
+        }
+        // Recurring passes can still be collectible. Their checkout scan verifies termination.
+        if ("study_pass".equals(type) && (hasText(session.getSubscription()) || "subscription".equals(session.getMode()))) return;
+        boolean extra = "addon".equals(type) || "study_pass".equals(type);
+        String owner = firstNonBlank(metadata.get("clerk_user_id"), session.getClientReferenceId());
+        if (extra && (!hasText(owner) || !hasText(session.getId()) || !"unpaid".equals(session.getPaymentStatus())
+                || (hasText(session.getClientReferenceId()) && !owner.equals(session.getClientReferenceId()))
+                || (metadata.containsKey("checkout_attempt_id") && !confirmedAsyncFailure(session,type)))) return;
         capturePaymentFailed(
                 firstNonBlank(metadata.get("clerk_user_id"), session.getClientReferenceId()),
                 session,
@@ -1155,6 +1198,11 @@ public class StripeBillingWebhookService {
                 stripeEventType);
         rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
                 .eq(RechargeOrderEntity::getStripeSessionId, session.getId())
+                .eq(extra, RechargeOrderEntity::getOrderType, type)
+                .eq(extra, RechargeOrderEntity::getClerkUserId, owner)
+                .isNull(extra, RechargeOrderEntity::getPaidAt)
+                .and(extra, q -> q.isNull(RechargeOrderEntity::getStripePaymentIntentId)
+                        .or().eq(RechargeOrderEntity::getStripePaymentIntentId, session.getPaymentIntent()))
                 .in(RechargeOrderEntity::getStatus, List.of("pending", "pending_checkout", "checkout_created"))
                 .set(RechargeOrderEntity::getStatus, "failed")
                 .set(RechargeOrderEntity::getFailureReason, stripeEventType)
@@ -1267,10 +1315,33 @@ public class StripeBillingWebhookService {
     // A refund may have reached Stripe before a local rollback. A redelivered
     // paid Checkout alone must not switch the contract in that case.
     boolean upgradePaymentAvailable(String paymentIntentId, String currency) throws StripeException {
+        return unrefundedPayment(paymentIntentId, currency, null);
+    }
+
+    private boolean availableForGrant(Session session, RechargeOrderEntity order) {
+        try {
+            if (session.getAmountTotal() != null && session.getAmountTotal() > 0
+                    && unrefundedPayment(session.getPaymentIntent(),session.getCurrency(),session.getAmountTotal()))
+                return true;
+        } catch (StripeException unavailable) {
+            throw new IllegalStateException("Cannot verify paid Checkout: " + session.getId(), unavailable);
+        }
+        if (rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getId, order.getId())
+                .set(RechargeOrderEntity::getStatus, "review_required")
+                .set(RechargeOrderEntity::getStripePaymentIntentId, session.getPaymentIntent())
+                .set(RechargeOrderEntity::getFailureReason, "checkout_payment_unverified")
+                .set(RechargeOrderEntity::getUpdatedAt, LocalDateTime.now())) != 1)
+            throw new IllegalStateException("Cannot save Checkout review");
+        return false;
+    }
+
+    boolean unrefundedPayment(String paymentIntentId, String currency, Long total) throws StripeException {
         if (!hasText(paymentIntentId)) return false;
         var payment = retrieveStripePaymentIntent(paymentIntentId);
         if (payment == null || !paymentIntentId.equals(payment.getId()) || !"succeeded".equals(payment.getStatus())
                 || payment.getAmountReceived() == null || payment.getAmountReceived() <= 0
+                || (total != null && !total.equals(payment.getAmountReceived()))
                 || !hasText(payment.getLatestCharge())) return false;
         var charge = retrieveStripeCharge(payment.getLatestCharge());
         return charge != null && payment.getLatestCharge().equals(charge.getId())
@@ -3916,45 +3987,68 @@ public class StripeBillingWebhookService {
         return addon;
     }
 
-    private RechargeOrderEntity requireAddonOrderSnapshot(
-            Session session,
-            String clerkUserId,
-            String addonCode) {
-        RechargeOrderEntity order = rechargeOrderMapper.selectOne(
-                new LambdaQueryWrapper<RechargeOrderEntity>()
-                        .eq(RechargeOrderEntity::getStripeSessionId, session.getId())
-                        .eq(RechargeOrderEntity::getOrderType, "addon")
-                        .last("LIMIT 1"));
-        if (order == null
-                || !java.util.Objects.equals(clerkUserId, order.getClerkUserId())
-                || !java.util.Objects.equals(addonCode, order.getAddonCode())) {
-            refundAddonCheckout(
-                    session.getPaymentIntent(),
-                    session.getId(),
-                    "invalid_or_missing_addon_order");
-            markAddonOrderRefunded(
-                    session.getId(),
-                    session.getPaymentIntent(),
-                    "invalid_or_missing_addon_order");
+    private static boolean closedCheckout(RechargeOrderEntity order) {
+        return order != null && Set.of("completed", "refunded", "partially_refunded", "review_required",
+                "refund_pending", "disputed").contains(Objects.toString(order.getStatus(), ""));
+    }
+
+    private RechargeOrderEntity lockCheckoutReceipt(Session session, String userId, String type) {
+        if (!hasText(userId) || !hasText(session.getId())
+                || (hasText(session.getClientReferenceId()) && !userId.equals(session.getClientReferenceId())))
+            throw new ReviewRequiredException("Unverified Checkout owner: " + session.getId());
+        var order = rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getStripeSessionId, session.getId())
+                .eq(RechargeOrderEntity::getOrderType, type)
+                .last("LIMIT 1 FOR UPDATE"));
+        if (order != null && (!userId.equals(order.getClerkUserId())
+                || (hasText(order.getStripePaymentIntentId()) && !order.getStripePaymentIntentId().equals(session.getPaymentIntent()))))
+            throw new ReviewRequiredException("Checkout receipt conflict: " + session.getId());
+        return order;
+    }
+
+    private void resolveCheckoutRefund(Session session, String type, String reason, boolean orderExists) {
+        String payment = session.getPaymentIntent();
+        String review = "checkout_refund_unverified";
+        if (hasText(payment) && session.getAmountTotal() != null && session.getAmountTotal() > 0 && hasText(session.getCurrency())) {
+            try {
+                var receipt = createCheckoutRefund(payment, session.getId(),
+                        "addon".equals(type) ? "addon-refund" : "study-pass-refund");
+                review = CheckoutRefundEvidence.reviewReason(receipt, payment, session.getAmountTotal(), session.getCurrency());
+            } catch (StripeException unknown) {
+                // An unanswered refund must not be followed by a grant on another delivery.
+                review = "checkout_refund_unconfirmed:" + unknown.getClass().getSimpleName();
+            }
+        }
+        if (!orderExists) {
+            if (review != null) throw new ReviewRequiredException(review + ":" + session.getId());
+            return;
+        }
+        int changed = rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getStripeSessionId, session.getId())
+                .eq(RechargeOrderEntity::getOrderType, type)
+                .eq(RechargeOrderEntity::getClerkUserId, firstNonBlank(session.getMetadata().get("clerk_user_id"),session.getClientReferenceId()))
+                .set(hasText(payment), RechargeOrderEntity::getStripePaymentIntentId, payment)
+                .set(RechargeOrderEntity::getStatus, review == null ? "refunded" : "review_required")
+                .set(RechargeOrderEntity::getFailureReason, review == null ? reason : review + ":" + reason)
+                .set(RechargeOrderEntity::getUpdatedAt, LocalDateTime.now()));
+        if (changed != 1) throw new IllegalStateException("Checkout refund receipt not persisted");
+    }
+
+    private RechargeOrderEntity requireAddonOrderSnapshot(Session session, String clerkUserId, String addonCode) {
+        var order = lockCheckoutReceipt(session, clerkUserId, "addon");
+        if (closedCheckout(order)) return null;
+        if (order == null) {
+            resolveCheckoutRefund(session, "addon", "invalid_or_missing_addon_order", false);
             return null;
         }
-        if (order.getFeatureCode() == null
-                || order.getQuotaAmount() == null
-                || order.getQuotaAmount() <= 0
-                || order.getValidityMonthsSnapshot() == null
-                || order.getValidityMonthsSnapshot() <= 0) {
-            refundAddonCheckout(
-                    session.getPaymentIntent(),
-                    session.getId(),
-                    "missing_addon_order_snapshot");
-            markAddonOrderRefunded(
-                    session.getId(),
-                    session.getPaymentIntent(),
-                    "missing_addon_order_snapshot");
+        if (!Objects.equals(addonCode,order.getAddonCode()))
+            throw new ReviewRequiredException("Add-on SKU mismatch: " + session.getId());
+        if (order.getFeatureCode() == null || order.getQuotaAmount() == null || order.getQuotaAmount() <= 0
+                || order.getValidityMonthsSnapshot() == null || order.getValidityMonthsSnapshot() <= 0) {
+            resolveCheckoutRefund(session, "addon", "missing_addon_order_snapshot", true);
             return null;
         }
-        Long expectedAmount = "completed".equals(order.getStatus()) ? session.getAmountTotal()
-                : session.getAmountSubtotal() != null ? session.getAmountSubtotal() : session.getAmountTotal();
+        Long expectedAmount = session.getAmountSubtotal() != null ? session.getAmountSubtotal() : session.getAmountTotal();
         if (expectedAmount != null
                 && order.getPriceCents() != null
                 && expectedAmount.longValue() != order.getPriceCents().longValue()) {
@@ -3968,34 +4062,7 @@ public class StripeBillingWebhookService {
         return order;
     }
 
-    void refundIneligibleAddon(String paymentIntentId, String stripeSessionId) {
-        refundAddonCheckout(
-                paymentIntentId,
-                stripeSessionId,
-                "subscription_ineligible_at_fulfillment");
-    }
-
-    void refundAddonCheckout(String paymentIntentId, String stripeSessionId, String reason) {
-        refundCheckoutPayment(
-                paymentIntentId,
-                stripeSessionId,
-                reason,
-                "addon-refund");
-    }
-
-    void refundCheckoutPayment(
-            String paymentIntentId,
-            String stripeReferenceId,
-            String reason,
-            String idempotencyPrefix) {
-        try {
-            createCheckoutRefund(paymentIntentId, stripeReferenceId, idempotencyPrefix);
-        } catch (StripeException e) {
-            throw new IllegalStateException("Refund Checkout failed: " + stripeReferenceId, e);
-        }
-    }
-
-    private Refund createCheckoutRefund(String paymentIntentId, String stripeReferenceId, String idempotencyPrefix)
+    Refund createCheckoutRefund(String paymentIntentId, String stripeReferenceId, String idempotencyPrefix)
             throws StripeException {
         if (!hasText(paymentIntentId)) {
             throw new IllegalStateException(
@@ -4036,22 +4103,6 @@ public class StripeBillingWebhookService {
                 .setLimit(100L)
                 .build());
         return invoices == null || invoices.getData() == null ? List.of() : invoices.getData();
-    }
-
-    private void markAddonOrderRefunded(
-            String stripeSessionId,
-            String paymentIntentId,
-            String reason) {
-        LocalDateTime now = LocalDateTime.now();
-        rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
-                .eq(RechargeOrderEntity::getStripeSessionId, stripeSessionId)
-                .eq(RechargeOrderEntity::getOrderType, "addon")
-                .set(hasText(paymentIntentId),
-                        RechargeOrderEntity::getStripePaymentIntentId,
-                        paymentIntentId)
-                .set(RechargeOrderEntity::getStatus, "refunded")
-                .set(RechargeOrderEntity::getFailureReason, reason)
-                .set(RechargeOrderEntity::getUpdatedAt, now));
     }
 
     private static String subscriptionUserMetadata(Subscription subscription) {

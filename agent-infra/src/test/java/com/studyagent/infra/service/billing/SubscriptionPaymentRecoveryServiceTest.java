@@ -2197,15 +2197,24 @@ class SubscriptionPaymentRecoveryServiceTest {
         var action=readyAction("FINALIZE_INVOICE","in_mixed");action.setPayloadJson("{\"auto_advance\":false}");when(actions.claim(eq(10L),anyInt(),anyString(),any(),any())).thenReturn(1);when(actions.markDispatched(eq(10L),anyInt(),anyString(),any(),anyString())).thenReturn(1);when(stripe.execute(any())).thenReturn(new SubscriptionRecoveryStripeGateway.WriteResult("UNKNOWN",null,null,null));
         service.runDueAction(10L);verify(stripe,never()).execute(any());assertEquals("SKIPPED",action.getStatus());
     }
-    @Test void supersededPassLatePaymentRecordsCashWithoutGrantingPassOrRefundingItAutomatically() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"pending","refunded","review_required","refund_pending"})
+    void supersededPassLatePaymentRecordsCashWithoutGrantingPassOrRefundingItAutomatically(String state) {
         var root=existingRoot();ownedFixture(root,snapshot());var quota=injectQuota();var end=passCleanupIntent();end.setPayloadJson("{\"study_pass_id\":7,\"subscription_id\":\"sub_pass\",\"checkout_id\":\"cs_pass\"}");when(actions.selectStudyPassTargets("cs_pass")).thenReturn(List.of(end));
         var passSub=new Subscription();passSub.setId("sub_pass");passSub.setCustomer("cus_old");passSub.setStatus("canceled");when(stripe.readSubscription("sub_pass")).thenReturn(passSub);
         var session=new com.stripe.model.checkout.Session();session.setId("cs_pass");session.setCustomer("cus_old");session.setSubscription("sub_pass");session.setInvoice("in_pass");session.setStatus("complete");session.setPaymentStatus("paid");when(stripe.readCheckout("cs_pass")).thenReturn(session);
         var paid=paidSnapshot();paid.invoice().setId("in_pass");paid.invoice().setSubscription("sub_pass");paid.subscription().setId("sub_pass");paid.charge().setInvoice("in_pass");when(stripe.readInvoice("in_pass")).thenReturn(paid);
         var pass=new StudyPassEntity();pass.setId(7L);pass.setClerkUserId("user");pass.setStatus("superseded");pass.setOrderId(5L);pass.setPassCode("pass_reading");pass.setStripeSubscriptionId("sub_pass");var mapper=mock(StudyPassMapper.class);when(mapper.selectById(7L)).thenReturn(pass);org.springframework.test.util.ReflectionTestUtils.setField(service,"passes",mapper);
-        var order=new RechargeOrderEntity();order.setId(5L);order.setClerkUserId("user");order.setOrderType("study_pass");order.setStatus("pending");order.setPriceCents(2900);when(orders.selectById(5L)).thenReturn(order);
+        var order=new RechargeOrderEntity();order.setId(5L);order.setClerkUserId("user");order.setOrderType("study_pass");order.setStatus(state);order.setFailureReason("checkout_refund_pending:re_old");order.setPriceCents(2900);when(orders.selectById(5L)).thenReturn(order);
         var event=ApiResource.GSON.fromJson("{\"id\":\"evt_pass_paid_late\",\"type\":\"checkout.session.completed\",\"data\":{\"object\":{\"id\":\"cs_pass\"}}}",Event.class);
-        assertTrue(service.tryProcessEvent(event));assertEquals("completed",order.getStatus());assertEquals("in_pass",order.getStripeInvoiceId());assertEquals("superseded",pass.getStatus());assertTrue(root.getReviewReason().contains("SUPERSEDED_STUDY_PASS_PAYMENT"));verifyNoInteractions(quota);verify(stripe,never()).execute(any());
+        assertTrue(service.tryProcessEvent(event));
+        if ("pending".equals(state)) {
+            assertEquals("completed",order.getStatus());assertEquals("in_pass",order.getStripeInvoiceId());
+        } else {
+            assertEquals(state,order.getStatus());
+            assertEquals("checkout_refund_pending:re_old",order.getFailureReason());
+        }
+        assertEquals("superseded",pass.getStatus());assertTrue(root.getReviewReason().contains("SUPERSEDED_STUDY_PASS_PAYMENT"));verifyNoInteractions(quota);verify(stripe,never()).execute(any());
     }
     @Test void supersededPassSubscriptionEventIsOwnedWithoutCallingTheLegacyPassHandler() {
         var root=existingRoot();ownedFixture(root,snapshot());var end=passCleanupIntent();when(actions.selectStudyPassTargets("sub_pass")).thenReturn(List.of(end));

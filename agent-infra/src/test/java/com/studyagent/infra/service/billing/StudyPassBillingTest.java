@@ -326,6 +326,79 @@ class StudyPassBillingTest {
     // ---------------- account entitlement ----------------
 
     @Test
+    void paidMonthlyPassAccountReturnsInvoiceInstantsAcrossMidnight() {
+        stubFreeAccount();
+        var pass = recurringPass();
+        pass.setBillingIntervalDays(null);
+        pass.setLastPaidInvoiceId("in_month");
+        var start = LocalDateTime.of(2027, 6, 30, 18, 15);
+        pass.setStartedAt(start);
+        pass.setExpiresAt(start.plusMonths(1));
+        when(studyPassMapper.selectOne(any(Wrapper.class))).thenReturn(pass);
+        var result = service().getCurrentSubscription(USER);
+        assertTrue(result.getCanReadStudyLibrary());
+        var account = result.getStudyPass();
+        assertFalse(account.getPurchasable());
+        assertInvoiceInstant(start, account.getStartedAt());
+        assertInvoiceInstant(start.plusMonths(1), account.getExpiresAt());
+        assertEquals(start, pass.getStartedAt());
+        assertEquals(start.plusMonths(1), pass.getExpiresAt());
+    }
+
+    private void assertInvoiceInstant(LocalDateTime storedUtc, LocalDateTime apiValue) {
+        var encoded = com.studyagent.common.datetime.DateTimeFormats.formatApi(apiValue);
+        assertEquals(storedUtc.toInstant(java.time.ZoneOffset.UTC), java.time.OffsetDateTime.parse(encoded).toInstant());
+    }
+
+    @Test
+    void cancelThirtyDayPassKeepsPaidInvoiceInstants() throws Exception {
+        var pass = recurringPass();
+        pass.setLastPaidInvoiceId("in_30");
+        var service = recurringService(pass);
+        var canceled = recurringSubscription();
+        canceled.setCancelAtPeriodEnd(true);
+        doReturn(canceled).when(service).cancelStudyStripe("sub_pass", true);
+        var account = service.cancelStudyPassAtPeriodEnd(USER);
+        assertTrue(account.getCancelAtPeriodEnd());
+        assertTrue(account.getActive());
+        assertInvoiceInstant(pass.getStartedAt(), account.getStartedAt());
+        assertInvoiceInstant(pass.getExpiresAt(), account.getExpiresAt());
+    }
+
+    @Test
+    void canceledInvoicePeriodRetainsExactTimesWithoutRestoringAccess() {
+        stubFreeAccount();
+        var pass = recurringPass();
+        pass.setLastPaidInvoiceId("in_ended");
+        pass.setStatus("canceled");
+        when(studyPassMapper.selectOne(any(Wrapper.class))).thenReturn(null, pass);
+        var result = service().getCurrentSubscription(USER);
+        assertFalse(result.getCanReadStudyLibrary());
+        var view = result.getStudyPass();
+        assertFalse(view.getActive());
+        assertTrue(view.getPurchasable());
+        assertInvoiceInstant(pass.getStartedAt(), view.getStartedAt());
+        assertInvoiceInstant(pass.getExpiresAt(), view.getExpiresAt());
+    }
+
+    @Test
+    void localOrUnprovenPassTimesAreNotReinterpretedAsInvoicePeriods() {
+        stubFreeAccount();
+        var replaced = recurringPass();
+        replaced.setStatus("superseded");
+        replaced.setLastPaidInvoiceId("in_conflict");
+        var refunded = recurringPass();
+        refunded.setStatus("refunded");
+        refunded.setLastPaidInvoiceId("in_refund");
+        for (var pass : List.of(passExpiringIn(1), recurringPass(), replaced, refunded)) {
+            when(studyPassMapper.selectOne(any(Wrapper.class))).thenReturn(null, pass);
+            var view = service().getCurrentSubscription(USER).getStudyPass();
+            assertEquals(pass.getStartedAt(), view.getStartedAt());
+            assertEquals(pass.getExpiresAt(), view.getExpiresAt());
+        }
+    }
+
+    @Test
     void activePassGrantsReadingWithoutPaidEntitlements() {
         stubFreeAccount();
         when(studyPassMapper.selectOne(any(Wrapper.class))).thenReturn(passExpiringIn(10));

@@ -522,6 +522,13 @@ public class StripeBillingWebhookService {
         return rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
                 .eq(RechargeOrderEntity::getId, order.getId())
                 .ne(guardFullRefund, RechargeOrderEntity::getStatus, "refunded")
+                // A concurrent refund attempt can commit after the initial PI lookup.
+                // Its response or retry marker owns the outcome, not a cumulative charge event.
+                .and(guardFullRefund && isOrderType(order, "subscription_upgrade_manual"), q -> q
+                        .isNull(RechargeOrderEntity::getFailureReason).or()
+                        .notLikeRight(RechargeOrderEntity::getFailureReason, UPGRADE_REFUND_RETRY)
+                        .notLikeRight(RechargeOrderEntity::getFailureReason, "Refund Checkout failed: ")
+                        .notLikeRight(RechargeOrderEntity::getFailureReason, "upgrade_refund_"))
                 .set(RechargeOrderEntity::getStatus, status)
                 .set(RechargeOrderEntity::getFailureReason, reason)
                 .set(RechargeOrderEntity::getUpdatedAt, LocalDateTime.now()));
@@ -1161,34 +1168,50 @@ public class StripeBillingWebhookService {
             return false;
         }
         String orderNo = session.getMetadata().get("upgrade_order_no");
-        RechargeOrderEntity order = rechargeOrderMapper.selectOne(
-                new LambdaQueryWrapper<RechargeOrderEntity>()
-                        .eq(RechargeOrderEntity::getOrderNo, orderNo)
-                        .eq(RechargeOrderEntity::getOrderType, "subscription_upgrade_manual")
-                        .last("LIMIT 1"));
-        if (order == null || "completed".equals(order.getStatus())) {
-            return false;
+        if (!hasText(orderNo) || !hasText(clerkUserId) || !hasText(session.getId())) {
+            throw new ReviewRequiredException("Missing paid upgrade binding");
         }
+        userSubscriptionMapper.selectByUserForUpdate(clerkUserId);
+        var order = lockManualUpgrade(orderNo, clerkUserId);
+        if (order == null || (hasText(order.getStripeSessionId()) && !order.getStripeSessionId().equals(session.getId()))
+                || (hasText(order.getStripePaymentIntentId()) && !order.getStripePaymentIntentId().equals(session.getPaymentIntent()))) {
+            throw new ReviewRequiredException("Paid upgrade does not match the original checkout: " + orderNo);
+        }
+        if ("completed".equals(order.getStatus())) return false;
         return attemptManualUpgradeSwitch(order, clerkUserId, session.getId(), session.getPaymentIntent());
     }
 
+    private RechargeOrderEntity lockManualUpgrade(String orderNo, String userId) {
+        return rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getOrderNo, orderNo)
+                .eq(RechargeOrderEntity::getClerkUserId, userId)
+                .eq(RechargeOrderEntity::getOrderType, "subscription_upgrade_manual")
+                .last("LIMIT 1 FOR UPDATE"));
+    }
+
     public void retryManualUpgradeSwitch(String orderNo) {
-        if (!hasText(orderNo)) {
-            return;
-        }
-        RechargeOrderEntity order = rechargeOrderMapper.selectOne(
-                new LambdaQueryWrapper<RechargeOrderEntity>()
-                        .eq(RechargeOrderEntity::getOrderNo, orderNo)
-                        .eq(RechargeOrderEntity::getOrderType, "subscription_upgrade_manual")
-                        .last("LIMIT 1"));
-        if (order == null || "completed".equals(order.getStatus())) {
-            return;
-        }
-        attemptManualUpgradeSwitch(
-                order,
-                order.getClerkUserId(),
-                order.getStripeSessionId(),
-                order.getStripePaymentIntentId());
+        if (!hasText(orderNo)) return;
+        var candidate = rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getOrderNo, orderNo)
+                .eq(RechargeOrderEntity::getOrderType, "subscription_upgrade_manual")
+                .eq(RechargeOrderEntity::getStatus, "switch_failed")
+                .last("LIMIT 1"));
+        if (candidate == null || !hasText(candidate.getClerkUserId())) return;
+        // Keep the same lock order as a paid webhook. A callback or a new cancellation
+        // can commit between the scheduler scan and acquisition of the member lock.
+        var tx = new TransactionTemplate(transactionManager);
+        tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        tx.executeWithoutResult(status -> {
+            String userId = candidate.getClerkUserId();
+            userSubscriptionMapper.selectByUserForUpdate(userId);
+            var order = lockManualUpgrade(orderNo, userId);
+            if (order == null || !"switch_failed".equals(order.getStatus())) return;
+            if (order.getPaidAt() == null || !hasText(order.getStripeSessionId()) || !hasText(order.getStripePaymentIntentId())) {
+                markManualUpgradeReviewRequired(order, "manual_upgrade_retry_payment_unverified");
+                return;
+            }
+            attemptManualUpgradeSwitch(order, userId, order.getStripeSessionId(), order.getStripePaymentIntentId());
+        });
     }
 
     String annualResetEvidence(RechargeOrderEntity order, Subscription subscription, SubscriptionItem item) {
@@ -1205,6 +1228,61 @@ public class StripeBillingWebhookService {
         return snapshot.toString();
     }
 
+    private static final String UPGRADE_REFUND_RETRY = "manual_upgrade_refund_retry:";
+
+    private String pendingRefundReason(RechargeOrderEntity order) {
+        if (!"switch_failed".equals(order.getStatus()) || !hasText(order.getFailureReason())) return null;
+        String failure = order.getFailureReason();
+        if (failure.startsWith(UPGRADE_REFUND_RETRY)) return failure.substring(UPGRADE_REFUND_RETRY.length());
+        // Compatibility with switch failures written before refund retries were distinguished.
+        return failure.startsWith("Refund Checkout failed: ") ? "previous_refund_unconfirmed" : null;
+    }
+
+    // Only a positive match to the paid Checkout proves a full refund. The catalog
+    // price and the frozen quote can both exceed the amount collected after a coupon.
+    String manualUpgradeRefundReview(RechargeOrderEntity order, String paymentIntentId, String sessionId)
+            throws StripeException {
+        if (!hasText(sessionId) || !sessionId.equals(order.getStripeSessionId()) || !hasText(paymentIntentId)
+                || (hasText(order.getStripePaymentIntentId()) && !paymentIntentId.equals(order.getStripePaymentIntentId())))
+            return "upgrade_refund_binding_unverified";
+        var session = retrieveStripeCheckoutSession(sessionId);
+        if (session == null || !sessionId.equals(session.getId()) || !"paid".equals(session.getPaymentStatus())
+                || !paymentIntentId.equals(session.getPaymentIntent()) || !hasText(session.getCurrency())
+                || !session.getCurrency().equalsIgnoreCase(order.getCurrency())
+                || session.getAmountTotal() == null || session.getAmountTotal() <= 0
+                || session.getMetadata() == null || !"subscription_upgrade_manual".equals(session.getMetadata().get("purchase_type"))
+                || !Objects.equals(order.getOrderNo(), session.getMetadata().get("upgrade_order_no"))
+                || !Objects.equals(order.getClerkUserId(), session.getMetadata().get("clerk_user_id"))
+                || !Objects.equals(order.getStripeSubscriptionId(), session.getMetadata().get("current_subscription_id")))
+            return "upgrade_refund_checkout_unverified";
+        Refund refund = createCheckoutRefund(paymentIntentId, sessionId, "manual-upgrade-refund");
+        if (refund == null || !hasText(refund.getId())) return "upgrade_refund_missing_receipt";
+        if (!paymentIntentId.equals(refund.getPaymentIntent()) || !session.getAmountTotal().equals(refund.getAmount())
+                || !session.getCurrency().equalsIgnoreCase(refund.getCurrency()))
+            return "upgrade_refund_receipt_mismatch:" + refund.getId();
+        return "succeeded".equals(refund.getStatus()) ? null
+                : "upgrade_refund_" + Objects.toString(refund.getStatus(),"unknown") + ":" + refund.getId();
+    }
+
+    // A refund may have reached Stripe before a local rollback. A redelivered
+    // paid Checkout alone must not switch the contract in that case.
+    boolean upgradePaymentAvailable(String paymentIntentId, String currency) throws StripeException {
+        if (!hasText(paymentIntentId)) return false;
+        var payment = retrieveStripePaymentIntent(paymentIntentId);
+        if (payment == null || !paymentIntentId.equals(payment.getId()) || !"succeeded".equals(payment.getStatus())
+                || payment.getAmountReceived() == null || payment.getAmountReceived() <= 0
+                || !hasText(payment.getLatestCharge())) return false;
+        var charge = retrieveStripeCharge(payment.getLatestCharge());
+        return charge != null && payment.getLatestCharge().equals(charge.getId())
+                && paymentIntentId.equals(charge.getPaymentIntent())
+                && hasText(currency) && currency.equalsIgnoreCase(payment.getCurrency())
+                && currency.equalsIgnoreCase(charge.getCurrency())
+                && payment.getAmountReceived().equals(charge.getAmountCaptured())
+                && Boolean.TRUE.equals(charge.getPaid()) && Boolean.TRUE.equals(charge.getCaptured())
+                && Boolean.FALSE.equals(charge.getRefunded()) && Long.valueOf(0L).equals(charge.getAmountRefunded())
+                && Boolean.FALSE.equals(charge.getDisputed());
+    }
+
     boolean attemptManualUpgradeSwitch(
             RechargeOrderEntity order,
             String clerkUserId,
@@ -1219,6 +1297,7 @@ public class StripeBillingWebhookService {
             return false;
         }
         Subscription subscription;
+        String refundReason = pendingRefundReason(order);
         try {
             subscription = retrieveStripeSubscription(order.getStripeSubscriptionId());
             Long frozen = frozenAnnualStart(order);
@@ -1237,8 +1316,10 @@ public class StripeBillingWebhookService {
                 markManualUpgradeReviewRequired(order, "manual_upgrade_outcome_unverified");
                 return false;
             }
-            ManualUpgradeValidation validation =
-                    validateManualUpgradeForSwitch(order, current, subscription);
+            // An unanswered refund must not become a plan switch when eligibility changes.
+            ManualUpgradeValidation validation = refundReason == null
+                    ? validateManualUpgradeForSwitch(order, current, subscription)
+                    : ManualUpgradeValidation.changed(refundReason);
             if (validation.kind() == ManualUpgradeValidationKind.REVIEW_REQUIRED) {
                 markManualUpgradeReviewRequired(order, validation.reason());
                 clearPendingUpgradeCheckoutByOrderNo(order.getOrderNo());
@@ -1253,12 +1334,22 @@ public class StripeBillingWebhookService {
                     markManualUpgradeReviewRequired(order, "annual_upgrade_outcome_unverified");
                     return false;
                 }
-                refundCheckoutPayment(
+                refundReason = validation.reason();
+                String review = manualUpgradeRefundReview(order,
                         firstNonBlank(stripePaymentIntentId, order.getStripePaymentIntentId()),
-                        firstNonBlank(stripeSessionId, order.getStripeSessionId()),
-                        validation.reason(),
-                        "manual-upgrade-refund");
-                markManualUpgradeRefunded(order, validation.reason());
+                        firstNonBlank(stripeSessionId, order.getStripeSessionId()));
+                if (review == null) markManualUpgradeRefunded(order, refundReason);
+                else markManualUpgradeReviewRequired(order, review);
+                clearPendingUpgradeCheckoutByOrderNo(order.getOrderNo());
+                return false;
+            }
+            // Legacy and non-credit quotes do not all pass through credit-basis validation.
+            // An out-of-date local membership cannot authorize a remote switch.
+            if (!BillingEntitlementPolicy.allowsPlanRefresh(subscription.getStatus())) {
+                throw new IllegalStateException("upgrade_source_status_unverified");
+            }
+            if (!upgradePaymentAvailable(firstNonBlank(stripePaymentIntentId, order.getStripePaymentIntentId()), order.getCurrency())) {
+                markManualUpgradeReviewRequired(order, "manual_upgrade_payment_unavailable");
                 clearPendingUpgradeCheckoutByOrderNo(order.getOrderNo());
                 return false;
             }
@@ -1363,8 +1454,9 @@ public class StripeBillingWebhookService {
             rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
                     .eq(RechargeOrderEntity::getId, order.getId())
                     .set(RechargeOrderEntity::getStatus, "switch_failed")
-                    .set(RechargeOrderEntity::getFailureReason, e.getMessage())
-                    .setSql("switch_attempts = switch_attempts + 1")
+                    .set(RechargeOrderEntity::getFailureReason, refundReason == null
+                            ? e.getMessage() : UPGRADE_REFUND_RETRY + refundReason)
+                    .setSql("switch_attempts = COALESCE(switch_attempts, 0) + 1")
                     .set(RechargeOrderEntity::getUpdatedAt, LocalDateTime.now()));
             log.warn("Manual subscription upgrade switch deferred for order {}: {}",
                     order.getOrderNo(), e.getMessage());
@@ -3896,6 +3988,15 @@ public class StripeBillingWebhookService {
             String stripeReferenceId,
             String reason,
             String idempotencyPrefix) {
+        try {
+            createCheckoutRefund(paymentIntentId, stripeReferenceId, idempotencyPrefix);
+        } catch (StripeException e) {
+            throw new IllegalStateException("Refund Checkout failed: " + stripeReferenceId, e);
+        }
+    }
+
+    private Refund createCheckoutRefund(String paymentIntentId, String stripeReferenceId, String idempotencyPrefix)
+            throws StripeException {
         if (!hasText(paymentIntentId)) {
             throw new IllegalStateException(
                     "Cannot refund Checkout without PaymentIntent: " + stripeReferenceId);
@@ -3910,12 +4011,7 @@ public class StripeBillingWebhookService {
         RequestOptions options = RequestOptions.builder()
                 .setIdempotencyKey(idempotencyPrefix + ":" + stripeReferenceId)
                 .build();
-        try {
-            Refund.create(params, options);
-        } catch (StripeException e) {
-            throw new IllegalStateException(
-                    "Refund Checkout failed: " + stripeReferenceId, e);
-        }
+        return Refund.create(params, options);
     }
 
     Invoice retrieveStripeInvoice(String invoiceId) throws StripeException {

@@ -2101,6 +2101,7 @@ class StripeBillingWebhookServiceTest {
         Subscription subscription = new Subscription();
         subscription.setCurrency("usd");
         subscription.setId("sub_test_clock");
+        subscription.setStatus("active");
         SubscriptionItem item = new SubscriptionItem();
         item.setId("si_test_clock");
         item.setQuantity(1L);
@@ -2130,6 +2131,9 @@ class StripeBillingWebhookServiceTest {
             Subscription retrieveStripeSubscription(String subscriptionId) {
                 return subscription;
             }
+
+            @Override
+            boolean upgradePaymentAvailable(String id, String currency) { return true; }
 
             @Override
             Subscription updateStripeSubscription(
@@ -2249,6 +2253,9 @@ class StripeBillingWebhookServiceTest {
             Subscription retrieveStripeSubscription(String subscriptionId) {
                 return trialSubscription;
             }
+
+            @Override
+            boolean upgradePaymentAvailable(String id, String currency) { return true; }
 
             @Override
             Subscription updateStripeSubscription(
@@ -2373,6 +2380,9 @@ class StripeBillingWebhookServiceTest {
             }
 
             @Override
+            boolean upgradePaymentAvailable(String id, String currency) { return true; }
+
+            @Override
             Subscription updateStripeSubscription(
                     Subscription source,
                     SubscriptionUpdateParams params,
@@ -2463,12 +2473,9 @@ class StripeBillingWebhookServiceTest {
             }
 
             @Override
-            void refundCheckoutPayment(
-                    String paymentIntentId,
-                    String stripeReferenceId,
-                    String reason,
-                    String idempotencyPrefix) {
+            String manualUpgradeRefundReview(RechargeOrderEntity order, String paymentIntentId, String sessionId) {
                 refunded.set(true);
+                return null;
             }
 
             @Override
@@ -2542,12 +2549,9 @@ class StripeBillingWebhookServiceTest {
             }
 
             @Override
-            void refundCheckoutPayment(
-                    String paymentIntentId,
-                    String stripeReferenceId,
-                    String reason,
-                    String idempotencyPrefix) {
+            String manualUpgradeRefundReview(RechargeOrderEntity order, String paymentIntentId, String sessionId) {
                 refunded.set(true);
+                return null;
             }
 
             @Override
@@ -2624,12 +2628,9 @@ class StripeBillingWebhookServiceTest {
             }
 
             @Override
-            void refundCheckoutPayment(
-                    String paymentIntentId,
-                    String stripeReferenceId,
-                    String reason,
-                    String idempotencyPrefix) {
+            String manualUpgradeRefundReview(RechargeOrderEntity order, String paymentIntentId, String sessionId) {
                 refunded.set(true);
+                return null;
             }
 
             @Override
@@ -2725,12 +2726,9 @@ class StripeBillingWebhookServiceTest {
             }
 
             @Override
-            void refundCheckoutPayment(
-                    String paymentIntentId,
-                    String stripeReferenceId,
-                    String reason,
-                    String idempotencyPrefix) {
+            String manualUpgradeRefundReview(RechargeOrderEntity order, String paymentIntentId, String sessionId) {
                 refunded.set(true);
+                return null;
             }
 
             @Override
@@ -3452,6 +3450,24 @@ class StripeBillingWebhookServiceTest {
             pi.setAmountReceived(63159L);
             pi.setInvoice("in_plus_paid");
             paymentIntents.put("pi_plus", pi);
+            var upgradePayment = new com.stripe.model.PaymentIntent();
+            upgradePayment.setId("pi_pro");
+            upgradePayment.setStatus("succeeded");
+            upgradePayment.setCurrency("hkd");
+            upgradePayment.setAmountReceived(168905L);
+            upgradePayment.setLatestCharge("ch_pro");
+            paymentIntents.put("pi_pro", upgradePayment);
+            var upgradeCharge = new com.stripe.model.Charge();
+            upgradeCharge.setId("ch_pro");
+            upgradeCharge.setPaymentIntent("pi_pro");
+            upgradeCharge.setCurrency("hkd");
+            upgradeCharge.setAmountCaptured(168905L);
+            upgradeCharge.setPaid(true);
+            upgradeCharge.setCaptured(true);
+            upgradeCharge.setAmountRefunded(0L);
+            upgradeCharge.setRefunded(false);
+            upgradeCharge.setDisputed(false);
+            charges.put("ch_pro",upgradeCharge);
 
             org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
             org.mockito.Mockito.lenient().when(subscriptionPlanMapper.selectOne(any())).thenAnswer(invocation -> {
@@ -3518,12 +3534,9 @@ class StripeBillingWebhookServiceTest {
                 }
 
                 @Override
-                void refundCheckoutPayment(
-                        String paymentIntentId,
-                        String stripeReferenceId,
-                        String reason,
-                        String idempotencyPrefix) {
+                String manualUpgradeRefundReview(RechargeOrderEntity order, String paymentIntentId, String sessionId) {
                     refunded.set(true);
+                    return null;
                 }
 
                 @Override
@@ -6161,5 +6174,69 @@ class StripeBillingWebhookServiceTest {
                 () -> invokeHandleInvoicePaid(h.service, invoice, "sub_annual", h.startEpoch));
         assertEquals("ReviewRequiredException", error.getCause().getClass().getSimpleName());
         assertFalse(h.updateValues.contains("pi_other"));
+    }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"partial","refunded","disputed","missing_charge","wrong_pi",
+            "wrong_currency","wrong_amount","unpaid","pending","capture","unknown","coupon"})
+    void upgradeOnlySwitchesForUnreversedCapture(String state) {
+        var h = new AnnualSwitchHarness();
+        h.order.setBizContext(h.newVersionSnapshot("in_plus_zero_new"));
+        var pi = h.paymentIntents.get("pi_pro");
+        var charge = h.charges.get("ch_pro");
+        switch (state) {
+            case "partial" -> charge.setAmountRefunded(1L);
+            case "refunded" -> charge.setRefunded(true);
+            case "disputed" -> charge.setDisputed(true);
+            case "missing_charge" -> pi.setLatestCharge(null);
+            case "wrong_pi" -> charge.setPaymentIntent("pi_other");
+            case "wrong_currency" -> charge.setCurrency("sgd");
+            case "wrong_amount" -> charge.setAmountCaptured(1L);
+            case "unpaid" -> charge.setPaid(false);
+            case "pending" -> pi.setStatus("processing");
+            case "capture" -> charge.setCaptured(false);
+            case "unknown" -> charge.setAmountRefunded(null);
+            case "coupon" -> { pi.setAmountReceived(120000L); charge.setAmountCaptured(120000L); }
+        }
+        boolean paid = "coupon".equals(state);
+        assertEquals(paid,h.service.attemptManualUpgradeSwitch(h.order,"user_1","cs_pro","pi_pro"));
+        assertEquals(paid,h.switched.get());
+        assertFalse(h.refunded.get());
+        if (!paid) {
+            assertTrue(h.updateValues.contains("manual_upgrade_payment_unavailable"));
+            verify(h.billingQuotaGateway,never()).grantUpgradeFromCheckout(any(),any(),any(),any(),any(),any());
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"canceled,true","incomplete_expired,true","past_due,true","unpaid,true","paused,true",
+            "canceled,false","incomplete_expired,false","past_due,false","unpaid,false","paused,false"})
+    void paidUpgradeWaitsForLocalSubscriptionWhenRemoteIsNoLongerEligible(String remoteStatus,boolean versioned) {
+        var h = new AnnualSwitchHarness();
+        h.order.setBizContext(versioned ? h.newVersionSnapshot("in_plus_zero_new") : null);
+        h.subscription.setStatus(remoteStatus);
+        assertFalse(h.service.attemptManualUpgradeSwitch(h.order,"user_1","cs_pro","pi_pro"));
+        assertFalse(h.switched.get());
+        assertFalse(h.refunded.get());
+        assertTrue(h.updateValues.contains("switch_failed"));
+        verify(h.billingQuotaGateway,never()).grantUpgradeFromCheckout(any(),any(),any(),any(),any(),any());
+    }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"user","checkout","payment","no_order"})
+    void conflictingPaidUpgradeCannotOverwriteOriginalBinding(String mismatch) {
+        var h = new AnnualSwitchHarness();
+        var event = new Session();
+        event.setId("checkout".equals(mismatch) ? "cs_other" : "cs_pro");
+        event.setPaymentIntent("payment".equals(mismatch) ? "pi_other" : "pi_pro");
+        event.setPaymentStatus("paid");
+        event.setMetadata(Map.of("purchase_type","subscription_upgrade_manual","clerk_user_id",
+                "user".equals(mismatch) ? "other" : "user_1","upgrade_order_no",h.order.getOrderNo()));
+        when(rechargeOrderMapper.selectOne(any())).thenReturn(
+                List.of("user","no_order").contains(mismatch) ? null : h.order);
+        var failure = org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class,() -> org.springframework.test.util.ReflectionTestUtils
+                .invokeMethod(h.service,"handleCheckoutCompleted","evt_mismatch","checkout.session.completed",event));
+        assertTrue(failure.getMessage().contains("does not match"));
+        verify(rechargeOrderMapper, never()).update(isNull(),any());
+        assertFalse(h.refunded.get());
+        assertFalse(h.switched.get());
     }
 }

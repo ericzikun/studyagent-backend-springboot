@@ -2377,6 +2377,9 @@ class BillingDomainServiceImplTest {
             }
 
             @Override
+            boolean upgradePaymentAvailable(String id, String currency) { return true; }
+
+            @Override
             void refundCheckoutPayment(String paymentIntentId, String stripeReferenceId,
                                        String reason, String idempotencyPrefix) {
                 refunded[0] = true;

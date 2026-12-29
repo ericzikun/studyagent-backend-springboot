@@ -1867,4 +1867,249 @@ class SubscriptionPaymentRecoveryMysqlIT {
             assertEquals(0,row.getTransportAttempts());assertNull(row.getFirstDispatchedAt());
         }
     }
+
+    @ParameterizedTest
+    @CsvSource({"succeeded,refunded", "coupon,refunded", "timeout,refunded", "wrong_checkout,review_required",
+            "late_charge,review_required", "rollback,review_required", "remote_first,refunded", "local_first,refunded", "pending,review_required", "failed,review_required",
+            "canceled,review_required", "requires_action,review_required", "missing,review_required",
+            "partial,review_required", "wrong_pi,review_required", "wrong_currency,review_required"})
+    void renewedPeriodRefundNeedsConfirmedReceipt(String response, String expected) throws Exception {
+        var db = new JdbcTemplate(ds);
+        var tx = new DataSourceTransactionManager(ds);
+        var sessions = new SqlSessionTemplate(factory);
+        var orders = sessions.getMapper(RechargeOrderMapper.class);
+        var start = LocalDateTime.of(2027,1,1,0,0);
+        db.update("""
+                UPDATE user_subscriptions SET stripe_customer_id='cus_test',stripe_subscription_id='sub_test',
+                  status='active',plan_code='basic_monthly',current_period_start=?,current_period_end=?,
+                  current_period_time_zone='UTC',cancel_at_period_end=1,pending_upgrade_order_no='upgrade'
+                WHERE id=1
+                """, start, start.plusMonths(1));
+        db.update("""
+                INSERT INTO recharge_orders(order_no,order_type,clerk_user_id,stripe_session_id,stripe_subscription_id,
+                  plan_code,target_plan_code,status,currency,price_cents,quoted_amount_cents,switch_attempts,biz_context)
+                VALUES ('upgrade','subscription_upgrade_manual','test_user','cs_upgrade','sub_test',
+                  'basic_monthly','pro_monthly','pending','sgd',3499,3499,0,
+                  '{"snapshot_version":2,"old_period_start":"2026-12-01T00:00","old_period_end":"2027-01-01T00:00","old_period_time_zone":"UTC","current_net_paid_cents":2299}')
+                """);
+        if ("rollback".equals(response)) {
+            db.update("UPDATE recharge_orders SET biz_context=NULL WHERE order_no='upgrade'");
+            db.update("UPDATE user_subscriptions SET status='past_due' WHERE id=1");
+        }
+        if ("remote_first".equals(response))
+            db.update("UPDATE user_subscriptions SET current_period_start=?,current_period_end=? WHERE id=1",start.minusMonths(1),start);
+        var checkout = new com.stripe.model.checkout.Session();
+        checkout.setId("cs_upgrade");
+        checkout.setCurrency("sgd");
+        checkout.setAmountTotal("coupon".equals(response) ? 2799L : 3499L);
+        checkout.setPaymentStatus("paid");
+        checkout.setPaymentIntent("pi_upgrade");
+        checkout.setMetadata(java.util.Map.of("purchase_type","subscription_upgrade_manual","clerk_user_id","test_user",
+                "upgrade_order_no","upgrade","current_subscription_id","sub_test"));
+        var remote = new com.stripe.model.Subscription();
+        remote.setId("sub_test");
+        remote.setCustomer("cus_test");
+        remote.setStatus("active");
+        remote.setCurrentPeriodStart(start.toEpochSecond(java.time.ZoneOffset.UTC));
+        remote.setCurrentPeriodEnd(start.plusMonths(1).toEpochSecond(java.time.ZoneOffset.UTC));
+        remote.setCancelAtPeriodEnd(true);
+        if ("local_first".equals(response)) {
+            remote.setCurrentPeriodStart(start.minusMonths(1).toEpochSecond(java.time.ZoneOffset.UTC));
+            remote.setCurrentPeriodEnd(start.toEpochSecond(java.time.ZoneOffset.UTC));
+        }
+        var webhook = new StripeBillingWebhookService(sessions.getMapper(StripeWebhookEventMapper.class),
+                sessions.getMapper(UserSubscriptionMapper.class), null, null, orders,
+                org.mockito.Mockito.mock(AnalyticsService.class), null, org.mockito.Mockito.mock(ObjectProvider.class),
+                null, tx, null, null) {
+            @Override com.stripe.model.PaymentIntent retrieveStripePaymentIntent(String id) {
+                var pi = new com.stripe.model.PaymentIntent();
+                pi.setId(id);
+                pi.setStatus("succeeded");
+                pi.setAmountReceived(3499L);
+                pi.setCurrency("sgd");
+                pi.setLatestCharge("ch_upgrade");
+                return pi;
+            }
+            @Override com.stripe.model.Charge retrieveStripeCharge(String id) {
+                var ch = new com.stripe.model.Charge();
+                ch.setId(id);
+                ch.setPaymentIntent("pi_upgrade");
+                ch.setPaid(true);
+                ch.setAmount(3499L);
+                ch.setAmountCaptured(3499L);
+                ch.setCaptured(true);
+                ch.setDisputed(false);
+                ch.setCurrency("sgd");
+                ch.setAmountRefunded(3499L);
+                ch.setRefunded(true);
+                return ch;
+            }
+            @Override com.stripe.model.checkout.Session retrieveStripeCheckoutSession(String id) {
+                assertEquals("cs_upgrade",id);
+                if ("wrong_checkout".equals(response)) {
+                    var different = new com.stripe.model.checkout.Session();
+                    different.setId(id);
+                    different.setPaymentStatus("paid");
+                    different.setPaymentIntent("pi_other");
+                    return different;
+                }
+                return checkout;
+            }
+            @Override com.stripe.model.Subscription retrieveStripeSubscription(String id) {
+                assertEquals("sub_test",id);
+                return remote;
+            }
+            @Override com.stripe.model.Subscription updateStripeSubscription(com.stripe.model.Subscription sub,
+                    com.stripe.param.SubscriptionUpdateParams params, com.stripe.net.RequestOptions opts) {
+                throw new AssertionError("A stale quote cannot change the renewed contract");
+            }
+        };
+        var receipt = new com.stripe.model.Refund();
+        receipt.setId("re_upgrade");
+        receipt.setPaymentIntent("wrong_pi".equals(response) ? "pi_other" : "pi_upgrade");
+        receipt.setAmount("partial".equals(response) ? 100L : checkout.getAmountTotal());
+        receipt.setCurrency("wrong_currency".equals(response) ? "usd" : "sgd");
+        receipt.setStatus(switch (response) {
+            case "wrong_pi","partial","wrong_currency","wrong_checkout","coupon","timeout","rollback","remote_first","local_first" -> "succeeded";
+            case "late_charge" -> "pending";
+            case "missing" -> null;
+            default -> response;
+        });
+        try (var refunds = org.mockito.Mockito.mockStatic(com.stripe.model.Refund.class)) {
+            var calls = new java.util.concurrent.atomic.AtomicInteger();
+            refunds.when(() -> com.stripe.model.Refund.create(org.mockito.Mockito.any(com.stripe.param.RefundCreateParams.class),
+                    org.mockito.Mockito.any(com.stripe.net.RequestOptions.class))).thenAnswer(call -> {
+                assertEquals("pi_upgrade",call.getArgument(0,com.stripe.param.RefundCreateParams.class).getPaymentIntent());
+                assertEquals("manual-upgrade-refund:cs_upgrade",call.getArgument(1,com.stripe.net.RequestOptions.class).getIdempotencyKey());
+                if (calls.incrementAndGet()==1 && "timeout".equals(response))
+                    throw new com.stripe.exception.ApiConnectionException("lost refund response");
+                return receipt;
+            });
+            var transaction = new TransactionTemplate(tx);
+            Runnable paid = () -> ReflectionTestUtils.invokeMethod(webhook, "handleCheckoutCompleted",
+                    "evt_upgrade", "checkout.session.completed", checkout);
+            transaction.executeWithoutResult(st -> {
+                paid.run();
+                if ("rollback".equals(response)) st.setRollbackOnly();
+            });
+            if ("rollback".equals(response)) {
+                db.update("UPDATE user_subscriptions SET status='active' WHERE id=1");
+                transaction.executeWithoutResult(st -> paid.run());
+            }
+            if ("timeout".equals(response) || "late_charge".equals(response)) {
+                var charge = new com.stripe.model.Charge();
+                charge.setId("ch_upgrade");
+                charge.setPaymentIntent("pi_upgrade");
+                charge.setAmount(3499L);
+                charge.setAmountRefunded(3499L);
+                transaction.executeWithoutResult(st -> ReflectionTestUtils.invokeMethod(webhook,"handleChargeRefunded","evt_refund",charge));
+            }
+            if ("remote_first".equals(response) || "local_first".equals(response)) {
+                assertEquals(0,calls.get());
+                assertEquals("switch_failed",db.queryForObject("SELECT status FROM recharge_orders WHERE order_no='upgrade'",String.class));
+                db.update("UPDATE user_subscriptions SET current_period_start=?,current_period_end=? WHERE id=1",start,start.plusMonths(1));
+                remote.setCurrentPeriodStart(start.toEpochSecond(java.time.ZoneOffset.UTC));
+                remote.setCurrentPeriodEnd(start.plusMonths(1).toEpochSecond(java.time.ZoneOffset.UTC));
+            }
+            if ("timeout".equals(response)) {
+                assertEquals("switch_failed",db.queryForObject("SELECT status FROM recharge_orders WHERE order_no='upgrade'",String.class));
+                remote.setCurrentPeriodEnd(null);
+            }
+            webhook.retryManualUpgradeSwitch("upgrade");
+            transaction.executeWithoutResult(st -> paid.run());
+            assertEquals("wrong_checkout".equals(response) ? 0 : "timeout".equals(response) ? 2 : 1,calls.get());
+        }
+        assertEquals(expected,db.queryForObject("SELECT status FROM recharge_orders WHERE order_no='upgrade'",String.class));
+        if ("review_required".equals(expected) && !"wrong_checkout".equals(response) && !"rollback".equals(response)) {
+            assertTrue(db.queryForObject("SELECT failure_reason FROM recharge_orders WHERE order_no='upgrade'",String.class).contains("re_upgrade"));
+        }
+        assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders WHERE stripe_payment_intent_id='pi_upgrade' AND paid_at IS NOT NULL"));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM user_subscriptions WHERE plan_code='basic_monthly' AND status='active' AND cancel_at_period_end=1 AND pending_upgrade_order_no IS NULL"));
+        assertEquals(0,scalar("SELECT COUNT(*) FROM quota_ledger"));
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"pending","checkout_created","checkout_expired","paid","review_required","refunded","switch_failed"})
+    void upgradeSchedulerOnlyOwnsConfirmedFailedSwitches(String state) {
+        var db = new JdbcTemplate(ds);
+        var tx = new DataSourceTransactionManager(ds);
+        var sessions = new SqlSessionTemplate(factory);
+        db.update("""
+                INSERT INTO recharge_orders(order_no,order_type,clerk_user_id,stripe_session_id,stripe_subscription_id,
+                  status,price_cents,currency,switch_attempts,stripe_payment_intent_id,paid_at)
+                VALUES ('upgrade','subscription_upgrade_manual','test_user','cs_upgrade','sub_test',?,3499,'sgd',1,'pi_upgrade',NOW())
+                """, state);
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        var webhook = new StripeBillingWebhookService(sessions.getMapper(StripeWebhookEventMapper.class),
+                sessions.getMapper(UserSubscriptionMapper.class), null, null, sessions.getMapper(RechargeOrderMapper.class),
+                org.mockito.Mockito.mock(AnalyticsService.class), null, org.mockito.Mockito.mock(ObjectProvider.class),
+                null, tx, null, null) {
+            @Override com.stripe.model.Subscription retrieveStripeSubscription(String id) {
+                reads.incrementAndGet();
+                assertTrue(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+                throw new IllegalStateException("subscription read timeout");
+            }
+        };
+        webhook.retryManualUpgradeSwitch("upgrade");
+        assertEquals("switch_failed".equals(state) ? 1 : 0,reads.get());
+        assertEquals(state,db.queryForObject("SELECT status FROM recharge_orders WHERE order_no='upgrade'",String.class));
+    }
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"retry_first","cancellation_first","review_first"})
+    void upgradeRetrySerializesWithNewCancellationAndRereadsOrder(String race) throws Exception {
+        var db = new JdbcTemplate(ds);
+        var tx = new DataSourceTransactionManager(ds);
+        var sessions = new SqlSessionTemplate(factory);
+        db.update("""
+                INSERT INTO recharge_orders(order_no,order_type,clerk_user_id,stripe_session_id,stripe_subscription_id,
+                  status,price_cents,currency,switch_attempts,stripe_payment_intent_id,paid_at)
+                VALUES ('upgrade','subscription_upgrade_manual','test_user','cs_upgrade','sub_test',
+                  'switch_failed',3499,'sgd',1,'pi_upgrade',NOW())
+                """);
+        var waiting = new CountDownLatch(1);
+        var users = observeLock(sessions.getMapper(UserSubscriptionMapper.class), UserSubscriptionMapper.class,
+                "selectByUserForUpdate", waiting);
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        var worker = new StripeBillingWebhookService(sessions.getMapper(StripeWebhookEventMapper.class), users,
+                null, null, sessions.getMapper(RechargeOrderMapper.class), org.mockito.Mockito.mock(AnalyticsService.class),
+                null, org.mockito.Mockito.mock(ObjectProvider.class), null, tx, null, null) {
+            @Override com.stripe.model.Subscription retrieveStripeSubscription(String id) {
+                reads.incrementAndGet();
+                if ("retry_first".equals(race)) {
+                    try (var other=ds.getConnection(); var statement=other.createStatement()) {
+                        other.setAutoCommit(false);
+                        var locked=assertThrows(SQLException.class, () -> statement.executeQuery(
+                                "SELECT id FROM user_subscriptions WHERE id=1 FOR UPDATE NOWAIT"));
+                        assertEquals(3572, locked.getErrorCode());
+                        other.rollback();
+                    } catch (SQLException e) { throw new AssertionError(e); }
+                } else {
+                    assertTrue(users.selectByUser("test_user").getCancelAtPeriodEnd());
+                }
+                throw new IllegalStateException("read interruption");
+            }
+        };
+        if ("retry_first".equals(race)) {
+            worker.retryManualUpgradeSwitch("upgrade");
+            db.update("UPDATE user_subscriptions SET cancel_at_period_end=1 WHERE id=1");
+        } else {
+            var pool=Executors.newSingleThreadExecutor();
+            try (var owner=ds.getConnection(); var statement=owner.createStatement()) {
+                owner.setAutoCommit(false);
+                statement.executeUpdate("UPDATE user_subscriptions SET cancel_at_period_end=1 WHERE id=1");
+                var retry=pool.submit(() -> worker.retryManualUpgradeSwitch("upgrade"));
+                assertTrue(waiting.await(5,TimeUnit.SECONDS));
+                if ("review_first".equals(race))
+                    statement.executeUpdate("UPDATE recharge_orders SET status='review_required' WHERE order_no='upgrade'");
+                owner.commit();
+                retry.get(6,TimeUnit.SECONDS);
+            } finally {
+                pool.shutdownNow();
+            }
+        }
+        assertEquals("review_first".equals(race) ? 0 : 1, reads.get());
+        assertEquals("review_first".equals(race) ? "review_required" : "switch_failed",
+                db.queryForObject("SELECT status FROM recharge_orders WHERE order_no='upgrade'",String.class));
+        assertEquals(1,scalar("SELECT cancel_at_period_end FROM user_subscriptions WHERE id=1"));
+    }
 }

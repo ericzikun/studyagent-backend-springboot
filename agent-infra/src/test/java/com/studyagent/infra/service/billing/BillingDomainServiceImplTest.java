@@ -2056,6 +2056,114 @@ class BillingDomainServiceImplTest {
         assertNull(fixture.service.lastCheckoutParams);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"open","expired"})
+    void upgradeMustNotReplaceAnOrderWithConflictingPaymentEvidence(String status) {
+        var f = new MonthlyUpgradeCheckoutFixture();
+        var old = new Session();
+        old.setId("cs_old_upgrade");
+        old.setClientReferenceId("user_1");
+        old.setCustomer("cus_123");
+        old.setPaymentStatus("unpaid");
+        f.current.setPendingUpgradeOrderNo("RO_old");
+        f.service.sessionsById.put(old.getId(), old);
+        old.setStatus(status);
+        var store = new CheckoutOrderTestStore();
+        org.springframework.test.util.ReflectionTestUtils.setField(f.service,"rechargeOrderMapper",store.orders);
+        store.db.update("""
+                INSERT INTO recharge_orders(clerk_user_id,order_no,order_type,status,stripe_session_id,paid_at)
+                VALUES ('user_1','RO_old','subscription_upgrade_manual','checkout_created','cs_old_upgrade',CURRENT_TIMESTAMP)
+                """);
+        assertEquals("SUBSCRIPTION_CHANGE_PENDING", assertThrows(BillingDomainException.class,
+                () -> f.service.createSubscriptionCheckout("user_1", "user@example.com", "pro_monthly",
+                        "http://localhost:3001/payment-success", "http://localhost:3001/payment-canceled", null)).getCode());
+        assertEquals("checkout_created", store.db.queryForObject("SELECT status FROM recharge_orders", String.class));
+        assertEquals("RO_old", f.current.getPendingUpgradeOrderNo());
+        assertNull(f.service.lastCheckoutParams);
+        assertNull(f.service.expiredCheckoutSessionId);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"paid", "otherUser", "completed", "clean"})
+    void incompleteResumeChecksPaidAtBeforeReturningSamePricePage(String scenario) throws Exception {
+        var member = incompleteIntroTrialSubscription("user_pending_checkout");
+        var trial = introTrialPlan();
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(trial, conversionPlan());
+        when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(member);
+        when(userSubscriptionMapper.selectByUserForUpdate(member.getClerkUserId())).thenReturn(member);
+        var service = new TestBillingDomainService();
+        setStripeSecretKey(service, "sk_test_123");
+        stubOpenResumableCheckout(service, member, trial, IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL);
+        var store = new CheckoutOrderTestStore();
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "rechargeOrderMapper", store.orders);
+        store.db.update("""
+                INSERT INTO recharge_orders(clerk_user_id,order_type,plan_code,status,stripe_session_id,price_cents,currency)
+                VALUES (?, 'subscription_intro_trial','pro_trial_to_monthly','pending','cs_test_pending_resume',299,'usd')
+                """, member.getClerkUserId());
+        switch (scenario) {
+            case "paid" -> store.db.update("UPDATE recharge_orders SET paid_at=CURRENT_TIMESTAMP");
+            case "otherUser", "completed" -> store.db.update("""
+                    INSERT INTO recharge_orders(clerk_user_id,order_type,status,stripe_session_id,paid_at)
+                    VALUES (?, 'subscription_initial', ?, 'cs_prior', CURRENT_TIMESTAMP)
+                    """, "otherUser".equals(scenario) ? "user_other" : member.getClerkUserId(),
+                    "completed".equals(scenario) ? "completed" : "pending");
+        }
+        java.util.function.Supplier<CheckoutSessionResult> checkout = () -> service.createSubscriptionCheckout(
+                member.getClerkUserId(), "user@example.com", trial.getPlanCode(), null, null, null);
+        if ("paid".equals(scenario)) {
+            assertEquals("SUBSCRIPTION_CHANGE_PENDING", assertThrows(BillingDomainException.class, checkout::get).getCode());
+            assertEquals(0, service.checkoutSessionRetrieveAttempts);
+        } else {
+            assertEquals("cs_test_pending_resume", checkout.get().getSessionId());
+        }
+        assertEquals(0, service.checkoutAttempts);
+        assertNull(service.expiredCheckoutSessionId);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void oldInitialPaymentEvidenceStopsBothMembershipReads(boolean lock) {
+        var store = new CheckoutOrderTestStore();
+        store.db.update("""
+                INSERT INTO recharge_orders(clerk_user_id,order_type,status,stripe_session_id,paid_at)
+                VALUES ('user_1', 'subscription_initial', 'payment_failed', 'cs_prior', CURRENT_TIMESTAMP)
+                """);
+        assertEquals("SUBSCRIPTION_CHANGE_PENDING", assertThrows(BillingDomainException.class,
+                () -> BillingDomainServiceImpl.membershipCheckoutOrders(store.orders, "user_1", lock)).getCode());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "subscription_upgrade,failed,true", "subscription_upgrade,failed,false",
+            "subscription_upgrade,payment_failed,true", "subscription_upgrade,payment_failed,false",
+            "subscription_upgrade_manual,failed,true", "subscription_upgrade_manual,failed,false",
+            "subscription_upgrade_manual,payment_failed,true", "subscription_upgrade_manual,payment_failed,false"
+    })
+    void failedUpgradeBlocksRetryOnlyWithPaymentEvidence(String type, String status, boolean paid) {
+        var fixture = new MonthlyUpgradeCheckoutFixture();
+        var store = new CheckoutOrderTestStore();
+        org.springframework.test.util.ReflectionTestUtils.setField(fixture.service, "rechargeOrderMapper", store.orders);
+        store.db.update("""
+                INSERT INTO recharge_orders(clerk_user_id,order_no,order_type,status,paid_at)
+                VALUES ('user_1','RO_old',?,?,?)
+                """, type, status, paid ? LocalDateTime.now() : null);
+        java.util.function.Supplier<CheckoutSessionResult> checkout = () -> fixture.service.createSubscriptionCheckout(
+                "user_1", "user@example.com", "pro_monthly", "http://localhost:3001/payment-success",
+                "http://localhost:3001/payment-canceled", null);
+        if (paid) {
+            assertEquals("SUBSCRIPTION_CHANGE_PENDING", assertThrows(BillingDomainException.class, checkout::get).getCode());
+            assertNull(fixture.service.lastCheckoutParams);
+            assertEquals("SUBSCRIPTION_CHANGE_PENDING", assertThrows(BillingDomainException.class,
+                    () -> BillingDomainServiceImpl.membershipCheckoutOrders(store.orders, "user_1", false)).getCode());
+        } else {
+            assertTrue(BillingDomainServiceImpl.membershipCheckoutOrders(store.orders, "user_1", false).isEmpty());
+            assertEquals("cs_test_manual_upgrade", checkout.get().getSessionId());
+        }
+        assertEquals(status, store.db.queryForObject(
+                "SELECT status FROM recharge_orders WHERE order_no='RO_old'", String.class));
+        assertEquals(0, fixture.service.checkoutSessionRetrieveAttempts);
+    }
+
     @Test
     void upgradeInsertMustNotReportSuccessWhenNoOrderWasSaved() throws Exception {
         var fixture = new MonthlyUpgradeCheckoutFixture();

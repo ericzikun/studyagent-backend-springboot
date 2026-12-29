@@ -235,7 +235,9 @@ class SubscriptionPaymentRecoveryMysqlIT {
     @org.junit.jupiter.params.provider.ValueSource(strings = {
             "activation", "discount", "legacy_failure", "foreign_sale", "pending_other", "preconsumed",
             "late_backfill", "renewal", "failed", "action", "amount", "checkout_pi", "same_order", "partial_invoice",
-            "balance_credit", "known_conflict", "page_local_conflict", "open_paid", "open_succeeded", "trial"})
+            "balance_credit", "known_conflict", "page_local_conflict", "open_paid", "open_succeeded", "trial",
+            "refund_initial", "refund_renewal", "refund_sibling", "refund_payment", "refund_pending", "refund_failed", "refund_remote", "refund_sync", "refund_checkout", "refund_win",
+            "refund_other_sync", "refund_other_checkout", "refund_window"})
     @SuppressWarnings("unchecked")
     void firstInvoiceAttribution(String scenario) throws Exception {
         assertNull(com.stripe.Stripe.apiKey);
@@ -245,7 +247,8 @@ class SubscriptionPaymentRecoveryMysqlIT {
         boolean consumed = scenario.equals("preconsumed");
         boolean activation = scenario.equals("activation") || consumed;
         boolean failure = scenario.equals("failed") || scenario.equals("action");
-        boolean renewal = scenario.equals("renewal");
+        boolean reversed = scenario.startsWith("refund_");
+        boolean renewal = scenario.equals("renewal") || (reversed && !scenario.equals("refund_initial"));
         boolean backfill = scenario.equals("late_backfill");
         boolean same = scenario.equals("same_order");
         boolean discount = scenario.equals("discount");
@@ -256,7 +259,7 @@ class SubscriptionPaymentRecoveryMysqlIT {
         boolean open = scenario.startsWith("open_");
         boolean trial = scenario.equals("trial");
         boolean review = !(activation || discount || same || partial || balance || open || trial);
-        boolean occupied = review && !scenario.equals("amount") && !scenario.equals("checkout_pi") && !pageConflict;
+        boolean occupied = review && !reversed && !scenario.equals("amount") && !scenario.equals("checkout_pi") && !pageConflict;
         db.update("""
                 UPDATE user_subscriptions SET tier='pro', plan_code='pro_monthly', status=?,
                     stripe_subscription_id='sub_b32',stripe_customer_id='cus_b32' WHERE id=1
@@ -333,6 +336,92 @@ class SubscriptionPaymentRecoveryMysqlIT {
         if (trial) json = json.replace("2999", "299");
         String first = balance || knownConflict || pageConflict ? json.replace("\"payment_intent\":\"pi_b32\",", "") : json;
         var event = com.stripe.net.ApiResource.GSON.fromJson(first, com.stripe.model.Event.class);
+        var refunds = org.mockito.Mockito.mock(SubscriptionRecoveryStripeGateway.class);
+        ReflectionTestUtils.setField(webhook, "refundGateway", refunds);
+        var header = new com.stripe.model.Invoice();
+        header.setId("in_b32"); header.setSubscription("sub_b32"); header.setPaymentIntent("pi_b32");
+        org.mockito.Mockito.when(refunds.readInvoiceHeader("in_b32")).thenReturn(header);
+        if ("refund_remote".equals(scenario)) {
+            org.mockito.Mockito.when(refunds.hasPaymentRefund("pi_b32")).thenReturn(true);
+        } else if ("refund_window".equals(scenario)) {
+            org.mockito.Mockito.when(refunds.hasPaymentRefund("pi_b32")).thenAnswer(call -> {
+                assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+                webhook.process(oldFinancialEvent("refund.created",
+                        "\"id\":\"re_race\",\"object\":\"refund\",\"status\":\"pending\",\"payment_intent\":\"pi_b32\""));
+                return false;
+            });
+        } else if (reversed) {
+            var signal = switch (scenario) {
+                case "refund_pending" -> oldFinancialEvent("refund.created", "\"id\":\"re_first\",\"object\":\"refund\",\"status\":\"pending\",\"payment_intent\":\"pi_b32\"");
+                case "refund_failed" -> oldFinancialEvent("refund.failed", "\"id\":\"re_first\",\"object\":\"refund\",\"status\":\"failed\",\"payment_intent\":\"pi_b32\"");
+                default -> oldFinancialEvent("charge.refunded", "\"id\":\"ch_first\",\"object\":\"charge\",\"currency\":\"usd\",\"payment_intent\":\"pi_b32\",\"amount\":2999,\"amount_refunded\":2999,\"refunded\":true");
+            };
+            if ("refund_win".equals(scenario)) {
+                db.update("""
+                    UPDATE recharge_orders SET status='disputed',stripe_subscription_id='sub_b32',
+                      stripe_payment_intent_id='pi_old',stripe_invoice_id='in_old', failure_reason='charge.dispute.created:dp_b32'
+                    WHERE id=10
+                    """);
+                db.update("""
+                    INSERT INTO quota_ledger(clerk_user_id,feature_code,ledger_type,subscription_id,source_type,source_id)
+                    VALUES ('test_user','ai_detection','plan_reset','sub_b32','invoice','in_old')
+                    """);
+                db.update("UPDATE user_subscriptions SET status='unpaid' WHERE id=1");
+                var won = new com.stripe.model.Dispute();
+                won.setId("dp_b32"); won.setStatus("won"); won.setPaymentIntent("pi_old"); won.setCharge("ch_old");
+                org.mockito.Mockito.when(refunds.readDispute("dp_b32")).thenReturn(won);
+                org.mockito.Mockito.when(refunds.hasPaymentRefund("pi_b32")).thenReturn(true);
+                header.setPaid(true); header.setStatus("paid"); header.setAmountPaid(2999L);
+                org.mockito.Mockito.doReturn(header).when(webhook).retrieveStripeInvoice("in_b32");
+                assertFalse(webhook.process(oldFinancialEvent("charge.dispute.closed",
+                        "\"id\":\"dp_b32\",\"object\":\"dispute\",\"status\":\"won\",\"payment_intent\":\"pi_old\",\"charge\":\"ch_old\"")));
+                assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders WHERE id=10 AND status='disputed'"));
+                assertEquals(1,scalar("SELECT COUNT(*) FROM quota_ledger"));
+                assertEquals(1,scalar("SELECT COUNT(*) FROM user_subscriptions WHERE id=1 AND status='unpaid'"));
+                assertEquals(1,scalar("SELECT COUNT(*) FROM stripe_webhook_events WHERE status='review_required' AND last_error LIKE '%in_b32%'"));
+                return;
+            }
+            boolean unrelated = scenario.startsWith("refund_other");
+            if (unrelated) signal = oldFinancialEvent("refund.created",
+                    "\"id\":\"re_other\",\"object\":\"refund\",\"status\":\"pending\",\"payment_intent\":\"pi_different\"");
+            webhook.process(signal);
+            assertEquals(1, scalar("SELECT COUNT(*) FROM stripe_webhook_events"));
+            if (unrelated || "refund_sync".equals(scenario) || "refund_checkout".equals(scenario)) {
+                db.update("UPDATE user_subscriptions SET status='incomplete' WHERE id=1");
+                event = com.stripe.net.ApiResource.GSON.fromJson((scenario.endsWith("_sync") ? """
+                        {"id":"evt_b32","object":"event","type":"customer.subscription.created","created":1803643201,
+                         "data":{"object":{"id":"sub_b32","object":"subscription","status":"incomplete","latest_invoice":"in_old",
+                         "customer":"cus_b32","metadata":{"clerk_user_id":"test_user","purchase_type":"subscription"}}}}
+                        """ : """
+                        {"id":"evt_b32","object":"event","type":"checkout.session.completed","created":1803643201,
+                         "data":{"object":{"id":"cs_original","object":"checkout.session","subscription":"sub_b32","customer":"cus_b32",
+                         "mode":"subscription","payment_status":"paid","metadata":{"clerk_user_id":"test_user","purchase_type":"subscription","plan_code":"pro_monthly"}}}}
+                        """), com.stripe.model.Event.class);
+                if (unrelated) {
+                    assertTrue(webhook.process(event));
+                    assertEquals(1,scalar("SELECT COUNT(*) FROM user_subscriptions WHERE id=1 AND status='active'"));
+                    assertEquals(1,scalar("SELECT COUNT(*) FROM stripe_webhook_events WHERE event_id='evt_b32' AND status='succeeded' AND attempt_count=1"));
+                    return;
+                }
+                assertFalse(webhook.process(event));
+                assertEquals(1,scalar("SELECT COUNT(*) FROM stripe_webhook_events WHERE event_id='evt_b32' AND status='review_required' AND last_error LIKE '%in_b32%'"));
+                assertEquals(1,scalar("SELECT COUNT(*) FROM user_subscriptions WHERE id=1 AND status='incomplete'"));
+                assertEquals(0,scalar("SELECT COUNT(*) FROM quota_ledger"));
+                return;
+            }
+            if ("refund_sibling".equals(scenario))
+                event = com.stripe.net.ApiResource.GSON.fromJson(json.replace("invoice.paid","invoice.payment_succeeded"), com.stripe.model.Event.class);
+            if ("refund_payment".equals(scenario)) {
+                var snapshot = com.stripe.model.StripeObject.deserializeStripeObject(
+                        event.getDataObjectDeserializer().getRawJson(), com.stripe.model.Invoice.class, null);
+                snapshot.setPaid(true); snapshot.setStatus("paid");
+                org.mockito.Mockito.doReturn(snapshot).when(webhook).retrieveStripeInvoice("in_b32");
+                event = com.stripe.net.ApiResource.GSON.fromJson("""
+                        {"id":"evt_b32","object":"event","type":"invoice_payment.paid","created":1803643201,
+                         "data":{"object":{"id":"inpay_first","object":"invoice_payment","invoice":"in_b32"}}}
+                        """, com.stripe.model.Event.class);
+            }
+        }
         if (open) {
             String stale = json.replace("evt_b32", "evt_open")
                     .replace("\"amount_paid\":2999", "\"amount_paid\":999,\"amount_remaining\":2000,\"paid\":false,\"status\":\"open\"");
@@ -368,7 +457,8 @@ class SubscriptionPaymentRecoveryMysqlIT {
             }
         }
         if (activation) {
-            assertThrows(IllegalStateException.class, () -> webhook.process(event));
+            var beforeActivation = event;
+            assertThrows(IllegalStateException.class, () -> webhook.process(beforeActivation));
             assertEquals(1, scalar("SELECT COUNT(*) FROM stripe_webhook_events WHERE status='failed'"));
             assertEquals(0, scalar("SELECT COUNT(*) FROM quota_ledger"));
             assertEquals(2, scalar("SELECT COUNT(*) FROM recharge_orders WHERE status='pending'"));
@@ -3317,7 +3407,8 @@ class SubscriptionPaymentRecoveryMysqlIT {
             });
             var transaction = new TransactionTemplate(tx);
             Runnable paid = () -> ReflectionTestUtils.invokeMethod(webhook, "handleCheckoutCompleted",
-                    "evt_upgrade", "checkout.session.completed", checkout);
+                    "evt_upgrade", "checkout.session.completed", checkout,
+                    (java.util.function.Consumer<com.stripe.model.Subscription>) ignored -> fail("Not a subscription sync"));
             transaction.executeWithoutResult(st -> {
                 paid.run();
                 if ("rollback".equals(response)) st.setRollbackOnly();
@@ -3441,5 +3532,247 @@ class SubscriptionPaymentRecoveryMysqlIT {
         assertEquals("review_first".equals(race) ? "review_required" : "switch_failed",
                 db.queryForObject("SELECT status FROM recharge_orders WHERE order_no='upgrade'",String.class));
         assertEquals(1,scalar("SELECT cancel_at_period_end FROM user_subscriptions WHERE id=1"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"subscription_cycle,refund.updated","subscription_update,refund.updated",
+            "subscription_update,charge.refunded","subscription_update,refund.failed",
+            "subscription_update,missing","subscription_update,foreign","subscription_update,pending"})
+    void detachedPaidRecoveryMustNotInterceptRenewalRefund(String reason, String type) throws Exception {
+        String scenario = type;
+        if (java.util.Set.of("missing","foreign","pending").contains(scenario)) type="refund.updated";
+        var f = paymentFixture(false);
+        var db = new JdbcTemplate(ds);
+        var boundary = java.time.Instant.parse("2027-01-27T06:28:34Z");
+        var start = LocalDateTime.ofInstant(boundary,java.time.ZoneOffset.UTC);
+        long at = boundary.getEpochSecond(), end = at + 365L * 86400;
+        db.update("""
+                UPDATE subscription_payment_recoveries SET status='PAID',grant_state='GRANTED',review_state='NONE',
+                entitlement_invoice_id='in_test',entitlement_start_at='2026-12-27 14:28:34',
+                entitlement_end_at='2027-01-27 14:28:34',anchor_sync_state='CONFIRMED',protection_state='RELEASED' WHERE id=1
+                """);
+        db.update("""
+                UPDATE user_subscriptions SET status='active',plan_code='pro_monthly',stripe_schedule_id='sched',
+                pending_plan_code='basic_yearly',pending_effective_at=? WHERE id=1
+                """, start);
+        var plan = new com.studyagent.infra.entity.SubscriptionPlanEntity();
+        plan.setPlanCode("basic_yearly"); plan.setBillingInterval("year"); plan.setCurrency("hkd");
+        plan.setStripePriceId("price_year"); plan.setPriceCents(10999);
+        var plans=(SubscriptionPlanMapper)ReflectionTestUtils.getField(f.service(),"plans");
+        org.mockito.Mockito.doReturn(java.util.List.of(plan)).when(plans).selectList(
+                org.mockito.ArgumentMatchers.any(com.baomidou.mybatisplus.core.conditions.Wrapper.class));
+        var next = paidSnapshot("in_year","hkd",10999,true);
+        var bill = next.invoice();
+        bill.setBillingReason(reason); bill.setStartingBalance(0L); bill.setCreated(at);
+        bill.getStatusTransitions().setPaidAt(at);
+        var line=next.lines().get(0);
+        line.getPrice().setId("price_year"); line.setAmount(10999L);
+        line.getPeriod().setStart(at); line.getPeriod().setEnd(end);
+        var sub=next.subscription();
+        sub.setSchedule("sched"); sub.setStatus("active"); sub.setLatestInvoice("in_year");
+        sub.setCurrentPeriodStart(at); sub.setCurrentPeriodEnd(end); sub.setPauseCollection(null);
+        sub.getItems().getData().get(0).setPrice(line.getPrice());
+        var schedule=com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"sched","customer":"cus_test","subscription":"sub_test","status":"active","end_behavior":"release",
+                 "metadata":{"change_type":"downgrade","clerk_user_id":"test_user","pending_plan_code":"basic_yearly"},
+                 "phases":[{"start_date":%d,"end_date":%d,"items":[{"price":"price_year","quantity":1}]}]}
+                """.formatted(at,end),com.stripe.model.SubscriptionSchedule.class);
+        var charge=next.charge();
+        var snapshot=new SubscriptionRecoveryStripeGateway.Snapshot(bill,sub,schedule,next.lines(),next.paymentIntent(),charge,boundary);
+        paymentReads(f.stripe(),java.util.Map.of("in_year",snapshot),false);
+        assertFalse(f.service().tryProcessEvent(paidEvent("in_year")),"normal handler must receive the new period");
+        assertEquals(1,scalar("SELECT COUNT(*) FROM user_subscriptions WHERE payment_recovery_id IS NULL"));
+        // Persist the ordinary renewal handler's sale and grant after handoff.
+        db.update("""
+                UPDATE user_subscriptions SET plan_code='basic_yearly',pending_plan_code=NULL,pending_effective_at=NULL,
+                current_period_start=?,current_period_end=?,current_period_time_zone='UTC' WHERE id=1
+                """,start,start.plusYears(1));
+        db.update("""
+                INSERT INTO recharge_orders(order_no,clerk_user_id,order_type,status,paid_at,price_cents,currency,
+                    stripe_payment_intent_id,stripe_invoice_id,stripe_subscription_id,plan_code)
+                VALUES ('next_cycle','test_user','subscription_renewal','completed',?,10999,'hkd','pi_in_year','in_year','sub_test','basic_yearly')
+                """,start);
+        db.update("""
+                INSERT INTO quota_ledger(clerk_user_id,feature_code,ledger_type,subscription_id,source_type,source_id,invoice_id,biz_context)
+                VALUES ('test_user','task_create','plan_reset','sub_test','invoice','in_year','in_year','{}')
+                """);
+        boolean failed="refund.failed".equals(type);
+        var refund=recoveryRefund("re_year",failed?"failed":"succeeded",10999L);
+        refund.setCharge("ch_in_year"); refund.setPaymentIntent("pi_in_year"); refund.setObject("refund");
+        charge.setAmountRefunded(failed?0L:10999L); charge.setRefunded(!failed);
+        var list=new com.stripe.model.RefundCollection();
+        list.setData(java.util.List.of(refund)); list.setHasMore(false); charge.setRefunds(list);
+        org.mockito.Mockito.when(f.stripe().readCharge("ch_in_year")).thenReturn(charge);
+        org.mockito.Mockito.when(f.stripe().listChargeRefunds("ch_in_year")).thenReturn(list.getData());
+        org.mockito.Mockito.when(f.stripe().invoiceForPayment("pi_in_year","ch_in_year")).thenReturn(bill);
+        var sessions=new SqlSessionTemplate(factory);
+        var quotas=org.mockito.Mockito.mock(ObjectProvider.class);
+        var quota=org.mockito.Mockito.mock(com.studyagent.service.domain.billing.BillingQuotaGateway.class);
+        org.mockito.Mockito.when(quotas.getIfAvailable()).thenReturn(quota);
+        var handler=org.mockito.Mockito.spy(new StripeBillingWebhookService(sessions.getMapper(StripeWebhookEventMapper.class),
+                sessions.getMapper(UserSubscriptionMapper.class),plans,null,sessions.getMapper(RechargeOrderMapper.class),
+                org.mockito.Mockito.mock(AnalyticsService.class),quotas,org.mockito.Mockito.mock(ObjectProvider.class),null,
+                new DataSourceTransactionManager(ds),null,null));
+        ReflectionTestUtils.setField(handler,"paymentRecoveryService",f.service());
+        ReflectionTestUtils.setField(handler,"refundGateway",f.stripe());
+        org.mockito.Mockito.doReturn(sub).when(handler).retrieveStripeSubscription("sub_test");
+        org.mockito.Mockito.doReturn(StripeBillingWebhookService.ResolvedSubscriptionPlan.legacy(plan)).when(handler).resolveSubscriptionPlan(sub);
+        org.mockito.Mockito.doAnswer(call->{sub.setStatus("canceled");return sub;}).when(handler).cancelStripeSubscription(sub);
+        var evt=com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"evt_next_refund","object":"event","api_version":"2025-12-15.clover","type":"%s","data":{"object":%s}}
+                """.formatted(type,"charge.refunded".equals(type)?charge.toJson():refund.toJson()),com.stripe.model.Event.class);
+        if ("missing".equals(scenario) || "foreign".equals(scenario)) {
+            if ("missing".equals(scenario)) db.update("DELETE FROM recharge_orders WHERE order_no='next_cycle'");
+            else db.update("UPDATE recharge_orders SET clerk_user_id='other' WHERE order_no='next_cycle'");
+            assertThrows(IllegalStateException.class,()->handler.process(evt));
+            assertEquals(1,scalar("SELECT COUNT(*) FROM stripe_webhook_events WHERE status='failed' AND next_retry_at IS NOT NULL"));
+            assertEquals(0,scalar("SELECT COUNT(*) FROM subscription_payment_recoveries WHERE owner_recovery_id IS NOT NULL"));
+            assertEquals(0,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions"));
+            org.mockito.Mockito.verifyNoInteractions(quota);
+            return;
+        }
+        if ("pending".equals(scenario)) {
+            refund.setStatus("pending");
+            var early=com.stripe.net.ApiResource.GSON.fromJson("""
+                    {"id":"evt_admit","object":"event","api_version":"2025-12-15.clover","type":"charge.refunded","data":{"object":%s}}
+                    """.formatted(charge.toJson()),com.stripe.model.Event.class);
+            assertThrows(IllegalStateException.class,()->handler.process(early));
+            org.mockito.Mockito.verifyNoInteractions(quota);
+            refund.setStatus("succeeded");
+        }
+        assertEquals(!failed,handler.process(evt));
+        if ("pending".equals(scenario)) {
+            makeInboxDue();
+            assertEquals(1,handler.retryDueEvents(1));
+            assertEquals("succeeded",inboxRow().getStatus());
+        }
+        assertEquals(failed?"review_required":"succeeded",db.queryForObject("SELECT status FROM stripe_webhook_events WHERE event_id='evt_next_refund'",String.class));
+        assertEquals(failed?"completed":"refunded",db.queryForObject("SELECT status FROM recharge_orders WHERE stripe_invoice_id='in_year'",String.class));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recoveries WHERE id=1 AND grant_state='GRANTED' AND review_state='NONE'"));
+        assertEquals(0,scalar("SELECT COUNT(*) FROM subscription_payment_recoveries WHERE owner_recovery_id IS NOT NULL"));
+        assertEquals(0,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions"));
+        if (failed) org.mockito.Mockito.verifyNoInteractions(quota);
+        else org.mockito.Mockito.verify(quota).clearPlanQuota("test_user","sub_test","basic_yearly","refund:ch_in_year:plan");
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"invoice.paid","invoice.payment_succeeded","invoice_payment.paid",
+            "refund.updated","refund.failed","charge.refunded","resolved_review"})
+    void laterReplacementCashNeedsItsOwnReviewWhileFirstInvoiceIsHeld(String type) throws Exception {
+        boolean closed = "resolved_review".equals(type);
+        if (closed) type = "invoice.paid";
+        var f=paymentFixture(false);
+        String order="held_first";
+        prepareReplacement(f,order);
+        var first=replacementPayment(order);
+        replacementReads(f,first,false);
+        var refund=recoveryRefund("re_first","pending",18900L);
+        refund.setCharge("ch_in_replacement");
+        refund.setPaymentIntent("pi_in_replacement");
+        first.charge().setAmountRefunded(18900L);
+        org.mockito.Mockito.when(f.stripe().listChargeRefunds(refund.getCharge())).thenReturn(java.util.List.of(refund));
+        assertTrue(f.service().tryProcessEvent(replacementCheckoutEvent(order)));
+        var db = new JdbcTemplate(ds);
+        assertEquals(1,db.update("""
+                UPDATE subscription_payment_recoveries SET review_state=?,review_assignee='operator'
+                WHERE id=1 AND review_reason='REPLACEMENT_PAYMENT_FINANCIAL_HOLD'
+                """,closed ? "CLOSED" : "IN_PROGRESS"));
+        var later=paidSnapshot("in_later","hkd",18900,false);
+        later.invoice().setSubscription("sub_replacement");
+        later.subscription().setId("sub_replacement");
+        later.lines().get(0).setSubscription("sub_replacement");
+        later.invoice().getStatusTransitions().setPaidAt(first.subscription().getCurrentPeriodEnd());
+        later.lines().get(0).getPeriod().setStart(first.subscription().getCurrentPeriodEnd());
+        later.lines().get(0).getPeriod().setEnd(first.subscription().getCurrentPeriodEnd()+30*86400L);
+        org.mockito.Mockito.doReturn(later).when(f.stripe()).readInvoice("in_later");
+        org.mockito.Mockito.when(f.stripe().readInvoiceHeader("in_later")).thenReturn(later.invoice());
+        org.mockito.Mockito.when(f.stripe().invoiceForPayment("pi_in_later","ch_in_later")).thenReturn(later.invoice());
+        String object = switch(type) {
+            case "invoice_payment.paid" -> """
+                    {"id":"inpay_later","object":"invoice_payment","invoice":"in_later"}
+                    """;
+            case "charge.refunded" -> later.charge().toJson();
+            case "refund.updated","refund.failed" -> """
+                    {"id":"re_later","object":"refund","charge":"ch_in_later","payment_intent":"pi_in_later",
+                    "status":"%s","amount":18900,"currency":"hkd"}
+                    """.formatted("refund.failed".equals(type)?"failed":"succeeded");
+            default -> later.invoice().toJson();
+        };
+        var evt=com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"evt_later","object":"event","api_version":"2025-12-15.clover","type":"%s","data":{"object":%s}}
+                """.formatted(type,object),com.stripe.model.Event.class);
+        var sessions=new SqlSessionTemplate(factory);
+        var inbox=new StripeBillingWebhookService(sessions.getMapper(StripeWebhookEventMapper.class),
+                sessions.getMapper(UserSubscriptionMapper.class),null,null,sessions.getMapper(RechargeOrderMapper.class),
+                org.mockito.Mockito.mock(AnalyticsService.class),null,org.mockito.Mockito.mock(ObjectProvider.class),null,
+                new DataSourceTransactionManager(ds),null,null);
+        ReflectionTestUtils.setField(inbox,"paymentRecoveryService",f.service());
+        assertFalse(inbox.process(evt));
+        assertFalse(inbox.process(evt));
+        assertEquals(1,scalar("""
+                SELECT COUNT(*) FROM stripe_webhook_events WHERE event_id='evt_later' AND status='review_required'
+                AND last_error LIKE '%in_later%' AND next_retry_at IS NULL AND attempt_count=1
+                """));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders"));
+        assertEquals(1,scalar("""
+                SELECT COUNT(*) FROM recharge_orders WHERE status='review_required' AND failure_reason='replacement_refund_pending'
+                AND stripe_invoice_id='in_replacement' AND stripe_payment_intent_id='pi_in_replacement'
+                """));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_replacements WHERE state='PROCESSING'"));
+        assertEquals(1,scalar("""
+                SELECT COUNT(*) FROM subscription_payment_recoveries WHERE id=1 AND review_state='%s'
+                AND review_assignee='operator' AND review_reason='REPLACEMENT_PAYMENT_FINANCIAL_HOLD'
+                """.formatted(closed ? "CLOSED" : "IN_PROGRESS")));
+        assertEquals(0,scalar("SELECT COUNT(*) FROM quota_ledger"));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM user_subscriptions WHERE stripe_subscription_id='sub_test'"));
+        org.mockito.Mockito.verify(f.stripe(),org.mockito.Mockito.never()).execute(org.mockito.ArgumentMatchers.any());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"refund.failed,failed,succeeded", "refund.updated,failed,succeeded",
+            "charge.refund.updated,canceled,succeeded", "refund.updated,canceled,pending",
+            "refund.failed,failed,other_failure"})
+    void switchedFailureNeedsMatchingRefundBeforeRecordingOldCash(String type, String outcome, String initial) throws Exception {
+        var both = settleBoth(false);
+        var f = both.f();
+        var charge = both.old().charge();
+        charge.setAmountRefunded(18900L);
+        charge.setRefunded(true);
+        var receipt = recoveryRefund("re_old", "pending".equals(initial) ? "pending" : "succeeded", 18900L);
+        var receipts = new java.util.ArrayList<com.stripe.model.Refund>();
+        receipts.add(receipt);
+        if ("other_failure".equals(initial)) receipts.add(recoveryRefund("re_other","failed",18900L));
+        org.mockito.Mockito.when(f.stripe().listChargeRefunds("ch_in_test")).thenReturn(receipts);
+        org.mockito.Mockito.when(f.stripe().invoiceForPayment("pi_in_test","ch_in_test")).thenReturn(both.old().invoice());
+        var event = com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"evt_admit","object":"event","api_version":"2025-12-15.clover","type":"%s",
+                "data":{"object":{"object":"refund","id":"re_old","charge":"ch_in_test","payment_intent":"pi_in_test",
+                "amount":18900,"currency":"hkd","status":"%s"}}}
+                """.formatted(type,outcome),com.stripe.model.Event.class);
+        var sessions = new SqlSessionTemplate(factory);
+        var inbox = new StripeBillingWebhookService(sessions.getMapper(StripeWebhookEventMapper.class),
+                sessions.getMapper(UserSubscriptionMapper.class),null,null,sessions.getMapper(RechargeOrderMapper.class),
+                org.mockito.Mockito.mock(AnalyticsService.class),null,org.mockito.Mockito.mock(ObjectProvider.class),null,
+                new DataSourceTransactionManager(ds),null,null);
+        ReflectionTestUtils.setField(inbox,"paymentRecoveryService",f.service());
+        assertThrows(IllegalStateException.class,()->inbox.process(event));
+        assertEquals("failed",inboxRow().getStatus());
+        assertNotNull(inboxRow().getNextRetryAt());
+        assertEquals(0,scalar("SELECT refunded_amount_minor FROM subscription_payment_recoveries WHERE id=1"));
+        assertEquals(2,scalar("SELECT COUNT(*) FROM recharge_orders WHERE status='completed'"));
+        receipt.setStatus(outcome);
+        charge.setAmountRefunded(0L);
+        charge.setRefunded(false);
+        makeInboxDue();
+        assertEquals(1,inbox.retryDueEvents(1));
+        assertEquals("succeeded",inboxRow().getStatus());
+        assertFalse(inbox.process(event));
+        assertEquals(1,scalar("""
+                SELECT COUNT(*) FROM subscription_payment_recoveries WHERE id=1 AND refund_state='FAILED'
+                AND refunded_amount_minor=0 AND review_reason='OLD_PAYMENT_AFTER_REPLACEMENT' AND grant_state='HELD'
+                """));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders WHERE stripe_invoice_id='in_test' AND status='review_required'"));
+        assertDualCashKeptNewMembership(both.order());
+        org.mockito.Mockito.verify(f.stripe(),org.mockito.Mockito.never()).execute(org.mockito.ArgumentMatchers.any());
     }
 }

@@ -3028,15 +3028,23 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                                 "failed", "payment_failed"))
                         .or(upgrade -> upgrade.in(RechargeOrderEntity::getOrderType,
                                 "subscription_upgrade", "subscription_upgrade_manual")
-                                .in(RechargeOrderEntity::getStatus, OPEN_CHECKOUT_STATES))
+                                .and(state -> state.in(RechargeOrderEntity::getStatus, OPEN_CHECKOUT_STATES)
+                                        .or(failed -> failed.in(RechargeOrderEntity::getStatus, "failed", "payment_failed")
+                                                .isNotNull(RechargeOrderEntity::getPaidAt))))
                         // An invoice adjustment may move a pending order into review
                         // between the initial eligibility check and this locking read.
                         .or(lock, unsettled -> unsettled.in(RechargeOrderEntity::getOrderType, MEMBERSHIP_PAYMENT_TYPES)
                                 .in(RechargeOrderEntity::getStatus, UNSETTLED_PAYMENT_STATES)));
-        if (!lock) return orders.selectList(query.orderByDesc(RechargeOrderEntity::getId));
-        var rows = lockCheckoutOrders(orders, query);
-        if (rows.stream().anyMatch(row -> UNSETTLED_PAYMENT_STATES.stream()
-                .anyMatch(status -> status.equalsIgnoreCase(row.getStatus())))) throw unsettledMembershipPayment();
+        var rows = lock ? lockCheckoutOrders(orders, query)
+                : orders.selectList(query.orderByDesc(RechargeOrderEntity::getId));
+        // A failed or open order with payment evidence needs reconciliation even if
+        // Checkout reports unpaid. Never resume, expire or replace it on that basis.
+        for (var order : rows) {
+            if (order.getPaidAt() != null || (lock && UNSETTLED_PAYMENT_STATES.stream()
+                    .anyMatch(status -> status.equalsIgnoreCase(order.getStatus())))) {
+                throw unsettledMembershipPayment();
+            }
+        }
         return rows;
     }
 

@@ -142,7 +142,9 @@ class SubscriptionPaymentRecoveryServiceTest {
         verify(recoveries,never()).updateById(any(SubscriptionPaymentRecoveryEntity.class));
     }
 
-    @org.junit.jupiter.api.BeforeAll static void userMapping(){com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper.initTableInfo(UserSubscriptionEntity.class);com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper.initTableInfo(SubscriptionPlanEntity.class);com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper.initTableInfo(SubscriptionPaymentRecoveryEntity.class);}
+    @org.junit.jupiter.api.BeforeAll static void userMapping(){com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper.initTableInfo(UserSubscriptionEntity.class);com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper.initTableInfo(SubscriptionPlanEntity.class);com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper.initTableInfo(SubscriptionPaymentRecoveryEntity.class);
+        com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper.initTableInfo(RechargeOrderEntity.class);
+    }
     @org.junit.jupiter.api.BeforeEach void userWriteResult(){when(users.update(any(UserSubscriptionEntity.class),any())).thenReturn(1);}
 
     @Test void testOperatorPreflightUsesExactProductionAdmissionAndDoesNotWrite() {

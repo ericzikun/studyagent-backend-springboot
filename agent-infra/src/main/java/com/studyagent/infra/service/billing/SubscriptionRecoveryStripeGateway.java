@@ -148,6 +148,18 @@ public class SubscriptionRecoveryStripeGateway {
         catch (StripeException e) { throw readFailure(id, e); }
     }
     public Charge readCharge(String id){outsideTransaction();try{return Charge.retrieve(id);}catch(StripeException e){throw readFailure(id,e);}}
+    public boolean hasPaymentRefund(String paymentId) {
+        outsideTransaction();
+        // Even a failed transfer can leave charge.amount_refunded at zero.
+        try {
+            var page = Refund.list(Map.of("payment_intent", paymentId, "limit", 1L));
+            if (page == null || page.getData() == null) throw new IllegalStateException("Missing payment refund history");
+            return !page.getData().isEmpty() || Boolean.TRUE.equals(page.getHasMore());
+        } catch (StripeException e) {
+            throw readFailure(paymentId, e);
+        }
+    }
+
     public List<Refund> listChargeRefunds(String chargeId) {
         outsideTransaction();
         try {

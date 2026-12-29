@@ -597,8 +597,33 @@ public class SubscriptionPaymentRecoveryService {
             var order=orders.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>().eq(RechargeOrderEntity::getOrderNo,replacement.getOrderNo()));
             return order!=null&&Objects.equals(invoiceId,order.getStripeInvoiceId());
         }
+        if (Set.of("invoice.paid","invoice.payment_succeeded","invoice_payment.paid").contains(event.getType()))
+            reviewLaterReplacementInvoice(replacement, subscriptionId, invoiceId);
         reconcileReplacement(replacement,event);return true;
     }
+
+    static final class ReplacementReviewRequiredException extends RuntimeException {
+        ReplacementReviewRequiredException(String first, String later) {
+            super("Unsettled replacement invoice " + first + ", separate payment or refund on " + later);
+        }
+    }
+
+    // Rechecking the original Checkout cannot account for another bill on a held subscription.
+    private void reviewLaterReplacementInvoice(SubscriptionRecoveryReplacementEntity replacement,
+                                               String subscriptionId, String invoiceId) {
+        if (!"PROCESSING".equals(replacement.getState()) || subscriptionId == null
+                || !subscriptionId.equals(replacement.getNewSubscriptionId())) return;
+        var order = orders.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getOrderNo, replacement.getOrderNo()));
+        if (order != null && "subscription_replacement".equals(order.getOrderType())
+                && subscriptionId.equals(order.getStripeSubscriptionId())
+                && order.getStripeInvoiceId() != null && !order.getStripeInvoiceId().isBlank()
+                && !order.getStripeInvoiceId().equals(invoiceId)) {
+            // Closing the first review does not book a later, independent payment.
+            throw new ReplacementReviewRequiredException(order.getStripeInvoiceId(), invoiceId);
+        }
+    }
+
     private boolean windowHasInFlight(SubscriptionRecoveryStripeGateway.Snapshot primary,List<Invoice> invoices){
         if(paymentInFlight(primary))return true;
         for(var invoice:invoices)if(!Objects.equals(invoice.getId(),primary.invoice().getId())&&!Set.of("paid","void").contains(invoice.getStatus())&&invoice.getPaymentIntent()!=null)
@@ -3025,8 +3050,14 @@ public class SubscriptionPaymentRecoveryService {
             if (replacement == null) throw incomplete(invoice.getId());
         }
         if ("PAID".equals(replacement.getState())) return false;
+        reviewLaterReplacementInvoice(replacement, subscription, invoice.getId());
         reconcileReplacement(replacement, event, invoice.getId());
         return true;
+    }
+
+    private static boolean reportsRefundFailure(Event event, JsonObject object) {
+        return "refund.failed".equals(event.getType()) || "failed".equals(string(object,"status"))
+                || "canceled".equals(string(object,"status"));
     }
 
     private static boolean refundConflict(Event event, JsonObject object, Charge paid, Charge current) {
@@ -3039,11 +3070,35 @@ public class SubscriptionPaymentRecoveryService {
                 || !Objects.equals(paid.getAmountCaptured(), current.getAmountCaptured())) return true;
         if ("charge.refunded".equals(event.getType())) return paid.getRefunds() == null
                 || paid.getRefunds().getData() == null || paid.getRefunds().getData().isEmpty();
-        boolean failed = "refund.failed".equals(event.getType()) || "failed".equals(string(object,"status"))
-                || "canceled".equals(string(object,"status"));
-        return failed && paid.getRefunds().getData().stream().noneMatch(receipt -> receipt != null
+        return reportsRefundFailure(event, object) && paid.getRefunds().getData().stream().noneMatch(receipt -> receipt != null
                 && Objects.equals(receipt.getId(), string(object,"id"))
                 && ("failed".equals(receipt.getStatus()) || "canceled".equals(receipt.getStatus())));
+    }
+
+    // detachPaidCycle releases the pointer before the ordinary handler records its sale.
+    // The old schedule may already be gone. Verify the durable renewal under the user lock,
+    // and retry a delivery in the handoff gap instead of adopting it as an old debt.
+    private boolean detachedRenewal(UserSubscriptionEntity user, SubscriptionPaymentRecoveryEntity root,
+                                    SubscriptionRecoveryStripeGateway.Snapshot snapshot) {
+        var invoice = snapshot.invoice();
+        if (!"PAID".equals(root.getStatus()) || currentRecovery(user, root)
+                || !"subscription_update".equals(invoice.getBillingReason()) || !isPaid(snapshot)) return false;
+        var boundary = instant(root.getEntitlementEndAt());
+        var start = firstPeriodStart(snapshot);
+        var created = epoch(invoice.getCreated());
+        if (boundary == null || start == null || created == null || start.isBefore(boundary)
+                || created.isBefore(boundary)) return false;
+        var order = orders.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getStripeInvoiceId, invoice.getId()).last("LIMIT 1"));
+        if (order == null || !"subscription_renewal".equals(order.getOrderType())
+                || !root.getClerkUserId().equals(order.getClerkUserId())
+                || !root.getStripeSubscriptionId().equals(order.getStripeSubscriptionId())
+                || !invoice.getId().equals(order.getStripeInvoiceId())
+                || invoice.getPaymentIntent() == null || !invoice.getPaymentIntent().equals(order.getStripePaymentIntentId())
+                || order.getPriceCents() == null || !Objects.equals(invoice.getAmountPaid(), order.getPriceCents().longValue())
+                || invoice.getCurrency() == null || !invoice.getCurrency().equalsIgnoreCase(order.getCurrency()))
+            throw incomplete(invoice.getId());
+        return true;
     }
 
     private boolean processFinancialEvent(Event event,JsonObject object){
@@ -3084,10 +3139,15 @@ public class SubscriptionPaymentRecoveryService {
         boolean conflict = !switched(parent) && refundEvent && refundConflict(event, object, snapshot.charge(), charge);
         RefundTotals receipts = switched(parent) && refundEvent
                 ? confirmedRefunds(charge, refundObject ? string(object,"id") : null) : null;
-        locked(parent.getId(),(user,root)->{
+        // A return can arrive before Stripe's list reflects it. A different failed
+        // transfer cannot corroborate this event. Leave the old receipt intact for retry.
+        if (receipts != null && refundObject && reportsRefundFailure(event, object)
+                && !receipts.failed().containsKey(string(object, "id"))) throw incomplete(invoice.getId());
+        return locked(parent.getId(),(user,root)->{
             if (switched(root) != switched(parent) || (switched(root) && !Objects.equals(root.getVersion(),parent.getVersion())))
                 throw incomplete(invoice.getId());
             var row=Objects.equals(root.getStripeInvoiceId(),invoice.getId())?root:recoveries.selectByInvoice(invoice.getId());
+            if (row == null && detachedRenewal(user, root, snapshot)) return false;
             if(row==null){insertChild(root,snapshot,event);row=recoveries.selectByInvoice(invoice.getId());}
             if(row==null || row!=root && !Objects.equals(row.getOwnerRecoveryId(),root.getId()))throw incomplete(invoice.getId());
             fillInvoice(row,snapshot);
@@ -3135,8 +3195,8 @@ public class SubscriptionPaymentRecoveryService {
                 orders.updateById(order);
             } else if(order!=null && !(switched(root) && "review_required".equals(order.getStatus()))){
                 if("FULL".equals(row.getRefundState()))order.setStatus("refunded");else if("PARTIAL".equals(row.getRefundState()))order.setStatus("partially_refunded");else if("OPEN".equals(row.getDisputeState())||"LOST".equals(row.getDisputeState()))order.setStatus("disputed");else if("WON".equals(row.getDisputeState()))order.setStatus("completed");orders.updateById(order);}
-            if(row!=root)recoveries.updateById(row);recoveries.updateById(root);return null;
-        });return true;
+            if(row!=root)recoveries.updateById(row);recoveries.updateById(root);return true;
+        });
     }
     private SubscriptionRecoveryStripeGateway.WriteResult executeApplicationAction(SubscriptionRecoveryActionEntity action,SubscriptionPaymentRecoveryEntity root){
         var payload=SubscriptionRecoveryStripeGateway.thaw(action.getPayloadJson());

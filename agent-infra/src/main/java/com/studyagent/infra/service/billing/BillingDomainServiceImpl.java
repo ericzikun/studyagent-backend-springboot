@@ -1665,12 +1665,14 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         var candidates = lockCheckoutOrders(rechargeOrderMapper, new LambdaQueryWrapper<RechargeOrderEntity>()
                 .eq(RechargeOrderEntity::getClerkUserId, clerkUserId)
                 .eq(RechargeOrderEntity::getOrderType, "study_pass")
-                .in(RechargeOrderEntity::getStatus, OPEN_CHECKOUT_STATES));
+                .in(RechargeOrderEntity::getStatus, "pending", "pending_checkout", "checkout_created",
+                        "paid", "quota_failed", "review_required", "refund_pending"));
         Session reusable = null;
         Map<RechargeOrderEntity,Session> close = new LinkedHashMap<>();
         try {
             for (var pending : candidates) {
-                if (!hasText(pending.getStripeSessionId()) || !clerkUserId.equals(pending.getClerkUserId())) {
+                if (!OPEN_CHECKOUT_STATES.contains(pending.getStatus())
+                        || !hasText(pending.getStripeSessionId()) || !clerkUserId.equals(pending.getClerkUserId())) {
                     throw studyPaymentPending();
                 }
                 Session page = retrieveStripeCheckoutSession(pending.getStripeSessionId());
@@ -1882,10 +1884,17 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 cancelStudyStripe(subscriptionId, false);
                 if (invoice != null) {
                     RechargeOrderEntity receipt = recordStudyInvoice(pass, invoice);
-                    if (pass.getLastPaidInvoiceId() == null && !"refunded".equals(receipt.getStatus())) {
-                        refundConflictingStudyInvoice(invoice, subscriptionId);
-                        receipt.setStatus("refunded");
-                        receipt.setFailureReason("study_pass_replaced_before_payment");
+                    if (pass.getLastPaidInvoiceId() == null && "completed".equals(receipt.getStatus())) {
+                        String review;
+                        try {
+                            var refund = refundConflictingStudyInvoice(invoice, subscriptionId);
+                            review = CheckoutRefundEvidence.reviewReason(refund, invoice.getPaymentIntent(),
+                                    invoice.getAmountPaid(),invoice.getCurrency());
+                        } catch (StripeException unknown) {
+                            review = "checkout_refund_unconfirmed:" + unknown.getClass().getSimpleName();
+                        }
+                        receipt.setStatus(review == null ? "refunded" : "review_required");
+                        receipt.setFailureReason(review == null ? "study_pass_replaced_before_payment" : review);
                         rechargeOrderMapper.updateById(receipt);
                     }
                 }
@@ -1918,7 +1927,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 LocalDateTime end = LocalDateTime.ofInstant(Instant.ofEpochSecond(paidLine.getPeriod().getEnd()), ZoneOffset.UTC);
                 LocalDateTime start = LocalDateTime.ofInstant(Instant.ofEpochSecond(paidLine.getPeriod().getStart()), ZoneOffset.UTC);
                 RechargeOrderEntity receipt = recordStudyInvoice(pass, invoice);
-                if (!List.of("refunded", "refund_pending").contains(receipt.getStatus())
+                if ("completed".equals(receipt.getStatus())
                         && !"canceled".equals(remote.getStatus()) && end.isAfter(pass.getExpiresAt())) {
                     pass.setStartedAt(start);
                     pass.setExpiresAt(end);
@@ -1947,10 +1956,10 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         return BillingPricingService.amountForCurrency(price, currency);
     }
 
-    void refundConflictingStudyInvoice(com.stripe.model.Invoice invoice, String subscriptionId) throws StripeException {
+    com.stripe.model.Refund refundConflictingStudyInvoice(com.stripe.model.Invoice invoice, String subscriptionId) throws StripeException {
         if (!Boolean.TRUE.equals(invoice.getPaid()) || !subscriptionId.equals(invoice.getSubscription())
                 || !hasText(invoice.getPaymentIntent())) throw new IllegalStateException("Cannot refund conflicting Study Pass invoice");
-        studyStripe().refunds().create(com.stripe.param.RefundCreateParams.builder()
+        return studyStripe().refunds().create(com.stripe.param.RefundCreateParams.builder()
                 .setPaymentIntent(invoice.getPaymentIntent()).build(), RequestOptions.builder()
                 .setIdempotencyKey("study-pass-conflict:" + invoice.getId()).build());
     }
@@ -1958,12 +1967,32 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     private RechargeOrderEntity recordStudyInvoice(StudyPassEntity pass, com.stripe.model.Invoice invoice) {
         RechargeOrderEntity receipt = rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
                 .eq(RechargeOrderEntity::getStripeInvoiceId, invoice.getId()).last("LIMIT 1 FOR UPDATE"));
-        if (receipt != null) return receipt;
+        if (receipt != null) {
+            if (!"study_pass".equals(receipt.getOrderType()) || !pass.getClerkUserId().equals(receipt.getClerkUserId())
+                    || !pass.getStripeSubscriptionId().equals(receipt.getStripeSubscriptionId())
+                    || (hasText(receipt.getStripePaymentIntentId()) && hasText(invoice.getPaymentIntent())
+                        && !receipt.getStripePaymentIntentId().equals(invoice.getPaymentIntent())))
+                throw new IllegalStateException("Study Pass invoice receipt mismatch");
+            if (!hasText(receipt.getStripePaymentIntentId()) && hasText(invoice.getPaymentIntent())) {
+                receipt.setStripePaymentIntentId(invoice.getPaymentIntent());
+                rechargeOrderMapper.updateById(receipt);
+            }
+            return receipt;
+        }
         if (pass.getLastPaidInvoiceId() == null && pass.getOrderId() != null) {
-            receipt = rechargeOrderMapper.selectById(pass.getOrderId());
+            receipt = rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                    .eq(RechargeOrderEntity::getId, pass.getOrderId()).last("LIMIT 1 FOR UPDATE"));
             if (receipt != null && hasText(receipt.getStripeInvoiceId()) && !invoice.getId().equals(receipt.getStripeInvoiceId())) receipt = null;
         }
-        if (receipt != null && List.of("refunded", "refund_pending").contains(receipt.getStatus())) return receipt;
+        if (receipt != null) {
+            if (!"study_pass".equals(receipt.getOrderType()) || !pass.getClerkUserId().equals(receipt.getClerkUserId())
+                    || !pass.getPassCode().equals(receipt.getPackageCode())
+                    || (hasText(receipt.getStripeSubscriptionId()) && !pass.getStripeSubscriptionId().equals(receipt.getStripeSubscriptionId()))
+                    || (hasText(receipt.getStripePaymentIntentId()) && !receipt.getStripePaymentIntentId().equals(invoice.getPaymentIntent())))
+                throw new IllegalStateException("Study Pass order binding mismatch");
+            if (!OPEN_CHECKOUT_STATES.contains(receipt.getStatus()) && !"failed".equals(receipt.getStatus())
+                    && !"checkout_expired".equals(receipt.getStatus())) return receipt;
+        }
         boolean fresh = receipt == null;
         if (fresh) { receipt = new RechargeOrderEntity(); receipt.setOrderNo("SP" + UUID.randomUUID().toString().replace("-", "")); }
         receipt.setClerkUserId(pass.getClerkUserId());

@@ -2380,9 +2380,10 @@ class BillingDomainServiceImplTest {
             boolean upgradePaymentAvailable(String id, String currency) { return true; }
 
             @Override
-            void refundCheckoutPayment(String paymentIntentId, String stripeReferenceId,
-                                       String reason, String idempotencyPrefix) {
+            com.stripe.model.Refund createCheckoutRefund(String paymentIntentId, String stripeReferenceId,
+                                                         String idempotencyPrefix) {
                 refunded[0] = true;
+                throw new AssertionError("No refund expected");
             }
 
             @Override

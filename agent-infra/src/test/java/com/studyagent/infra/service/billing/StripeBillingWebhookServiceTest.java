@@ -128,12 +128,19 @@ class StripeBillingWebhookServiceTest {
         when(domain.fulfillStudyPassPayment("user_1", "study_pass_30d", "cs_study", "pi_study"))
                 .thenReturn(false);
         StripeBillingWebhookService handler = org.mockito.Mockito.spy(service());
-        org.mockito.Mockito.doNothing().when(handler).refundCheckoutPayment(
-                "pi_study", "cs_study", "study_pass_already_active", "study-pass-refund");
+        var passOrder = new RechargeOrderEntity();
+        passOrder.setOrderType("study_pass"); passOrder.setStatus("pending");
+        passOrder.setPackageCode("study_pass_30d"); passOrder.setClerkUserId("user_1");
+        when(rechargeOrderMapper.selectOne(any())).thenReturn(passOrder);
+        org.mockito.Mockito.doReturn(true).when(handler).unrefundedPayment("pi_study","usd",99L);
+        org.mockito.Mockito.doReturn(confirmedRefund("pi_study",99L)).when(handler).createCheckoutRefund(
+                "pi_study","cs_study","study-pass-refund");
         Session session = new Session();
         session.setId("cs_study");
         session.setPaymentStatus("paid");
         session.setPaymentIntent("pi_study");
+        session.setAmountTotal(99L);
+        session.setCurrency("usd");
         session.setMetadata(Map.of("purchase_type", "study_pass", "clerk_user_id", "user_1", "pass_code", "study_pass_30d"));
         List<Object> updates = new ArrayList<>();
         when(rechargeOrderMapper.update(isNull(), any())).thenAnswer(invocation -> {
@@ -142,7 +149,7 @@ class StripeBillingWebhookServiceTest {
             return 1;
         });
         invokeHandleCheckoutCompleted(handler, session);
-        verify(handler).refundCheckoutPayment("pi_study", "cs_study", "study_pass_already_active", "study-pass-refund");
+        verify(handler).createCheckoutRefund("pi_study","cs_study","study-pass-refund");
         assertTrue(updates.contains("refunded"));
         assertFalse(updates.contains("completed"));
     }
@@ -346,6 +353,7 @@ class StripeBillingWebhookServiceTest {
     void chargeRefundedAdjustsAddonGrantFromCumulativeRefund() throws Exception {
         RechargeOrderEntity order = addonOrder("cs_refunded");
         order.setStripePaymentIntentId("pi_refunded");
+        when(rechargeOrderMapper.selectOne(any())).thenReturn(order);
         when(rechargeOrderMapper.selectList(any())).thenReturn(List.of(order));
         when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
         String json = """
@@ -1729,10 +1737,152 @@ class StripeBillingWebhookServiceTest {
         assertFalse(service().supports(legacy));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"completed,past_due", "completed,active", "refunded,active", "partially_refunded,active",
+            "refund_pending,active", "review_required,active"})
+    void addonPaidReplayCannotDecideThePurchaseAgain(String status,String membership) throws Exception {
+        var order = addonOrder("cs_replay");
+        order.setStatus(status);
+        order.setStripePaymentIntentId("pi_test_async_paid");
+        when(rechargeOrderMapper.selectOne(any())).thenReturn(order);
+        var member = activeSubscription();
+        member.setStatus(membership);
+        org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectByUser("user_1")).thenReturn(member);
+        org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(member);
+        org.mockito.Mockito.lenient().when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
+        var handler = org.mockito.Mockito.spy(service());
+        org.mockito.Mockito.lenient().doThrow(new AssertionError("An old payment must not be refunded on replay"))
+                .when(handler).createCheckoutRefund(any(),any(),any());
+        invokeHandle(handler, checkoutEvent("checkout.session.async_payment_succeeded","cs_replay","paid"));
+        verify(rechargeOrderMapper,never()).update(isNull(),any());
+        verify(billingQuotaGateway, never()).grantAddonFromCheckout(any(),any(AddonGrantSnapshot.class),any(),any(),any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"completed","refunded","review_required","partially_refunded"})
+    void historicalStudyPassPaidReplayDoesNotRepeatFulfillmentOrRefund(String status) throws Exception {
+        var order = new RechargeOrderEntity();
+        order.setStatus(status);
+        order.setOrderType("study_pass");
+        order.setStripeSessionId("cs_study");
+        order.setClerkUserId("user_1");
+        order.setPackageCode("study_pass_30d");
+        when(rechargeOrderMapper.selectOne(any())).thenReturn(order);
+        var session = new Session();
+        session.setId("cs_study");
+        session.setPaymentStatus("paid");
+        session.setPaymentIntent("pi_study");
+        session.setAmountTotal(99L);
+        session.setCurrency("usd");
+        session.setMetadata(Map.of("purchase_type","study_pass","clerk_user_id","user_1","pass_code","study_pass_30d"));
+        invokeHandleCheckoutCompleted(service(),session);
+        verify(billingDomainServiceProvider,never()).getIfAvailable();
+        verify(rechargeOrderMapper,never()).update(isNull(),any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"pending","failed","requires_action","canceled","partial","wrong_pi","wrong_currency","succeeded"})
+    void ineligibleAddonChecksTheRefundReceiptBeforeClosing(String outcome) throws Exception {
+        var order = addonOrder("cs_refund_outcome");
+        when(rechargeOrderMapper.selectOne(any())).thenReturn(order);
+        var member = activeSubscription();
+        member.setStatus("past_due");
+        org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectByUser("user_1")).thenReturn(member);
+        org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(member);
+        List<Object> updates = new ArrayList<>();
+        when(rechargeOrderMapper.update(isNull(), any())).thenAnswer(call -> {
+            LambdaUpdateWrapper<?> wrapper = call.getArgument(1);
+            updates.addAll(wrapper.getParamNameValuePairs().values());
+            return 1;
+        });
+        var receipt = new com.stripe.model.Refund();
+        receipt.setId("re_addon");
+        receipt.setStatus(List.of("partial","wrong_pi","wrong_currency").contains(outcome) ? "succeeded" : outcome);
+        receipt.setCurrency("wrong_currency".equals(outcome) ? "sgd" : "usd");
+        receipt.setAmount("partial".equals(outcome) ? 100L : 9900L);
+        receipt.setPaymentIntent("wrong_pi".equals(outcome) ? "pi_other" : "pi_test_async_paid");
+        try (var refunds = org.mockito.Mockito.mockStatic(com.stripe.model.Refund.class)) {
+            refunds.when(() -> com.stripe.model.Refund.create(any(com.stripe.param.RefundCreateParams.class),
+                    any(com.stripe.net.RequestOptions.class))).thenReturn(receipt);
+            invokeHandle(service(), checkoutEvent("checkout.session.async_payment_succeeded","cs_refund_outcome","paid"));
+        }
+        boolean confirmed = "succeeded".equals(outcome);
+        assertTrue(updates.contains(confirmed ? "refunded" : "review_required"));
+        assertFalse(updates.contains(confirmed ? "review_required" : "refunded"));
+        if (!confirmed) assertTrue(updates.toString().contains("re_addon"));
+        verify(billingQuotaGateway,never()).grantAddonFromCheckout(any(),any(AddonGrantSnapshot.class),any(),any(),any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"addon","study_pass"})
+    void rolledBackAutomaticRefundNeverGrantsReplayedCheckout(String type) throws Exception {
+        var order = addonOrder("cs_reversed");
+        order.setOrderType(type);
+        order.setPackageCode("study_pass_30d");
+        var page = new Session();
+        page.setId("cs_reversed"); page.setPaymentIntent("pi_reversed"); page.setPaymentStatus("paid");
+        page.setAmountTotal(9900L); page.setCurrency("usd");
+        page.setMetadata(Map.of("purchase_type",type,"clerk_user_id","user_1",
+                "pass_code","study_pass_30d","addon_code","addon_assignment_3"));
+        var intent = new com.stripe.model.PaymentIntent();
+        intent.setId("pi_reversed"); intent.setStatus("succeeded"); intent.setAmountReceived(9900L);
+        intent.setLatestCharge("ch_reversed"); intent.setCurrency("usd");
+        var charge = new com.stripe.model.Charge();
+        charge.setId("ch_reversed"); charge.setPaymentIntent("pi_reversed");
+        charge.setPaid(true); charge.setCaptured(true); charge.setDisputed(false);
+        charge.setAmountCaptured(9900L); charge.setCurrency("usd");
+        charge.setRefunded(true); charge.setAmountRefunded(9900L);
+        when(rechargeOrderMapper.selectOne(any())).thenReturn(order);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(activeSubscription());
+        when(rechargeOrderMapper.update(isNull(),any())).thenAnswer(call -> {
+            LambdaUpdateWrapper<?> wrapper = call.getArgument(1);
+            assertTrue(wrapper.getParamNameValuePairs().containsValue("review_required"));
+            return 1;
+        });
+        var handler = org.mockito.Mockito.spy(service());
+        org.mockito.Mockito.doReturn(intent).when(handler).retrieveStripePaymentIntent("pi_reversed");
+        org.mockito.Mockito.doReturn(charge).when(handler).retrieveStripeCharge("ch_reversed");
+        invokeHandleCheckoutCompleted(handler,page);
+        verify(rechargeOrderMapper).update(isNull(),any());
+        verify(handler,never()).createCheckoutRefund(any(),any(),any());
+        verify(billingDomainServiceProvider,never()).getIfAvailable();
+        verify(quotaGatewayProvider,never()).getIfAvailable();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"refunded,old,false","review_required,checkout_refund_pending:re_test,false",
+            "refund_pending,pending,false","review_required,credit_note:cn_test,true","completed,ok,true"})
+    void chargeAfterCheckoutReviewOnlyAdjustsFulfilledAddons(String status,String reason,boolean adjust) throws Exception {
+        var order=addonOrder("cs_addon");
+        order.setStatus("pending"); order.setStripePaymentIntentId("pi_confirm");
+        var current=addonOrder("cs_addon");
+        current.setStripePaymentIntentId("pi_confirm"); current.setStatus(status); current.setFailureReason(reason);
+        when(rechargeOrderMapper.selectList(any())).thenReturn(List.of(order));
+        when(rechargeOrderMapper.selectOne(any())).thenReturn(current);
+        if (adjust) when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
+        var charge=new com.stripe.model.Charge();
+        charge.setPaymentIntent("pi_confirm"); charge.setId("ch_test");
+        charge.setAmount(9900L); charge.setAmountRefunded(9900L);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(service(),"handleChargeRefunded","evt_test",charge);
+        verify(billingQuotaGateway,org.mockito.Mockito.times(adjust ? 1 : 0))
+                .adjustAddonForRefund("pi_confirm","charge:ch_test:9900",9900L,9900L);
+        verify(rechargeOrderMapper,org.mockito.Mockito.times(adjust ? 1 : 0)).update(isNull(),any());
+    }
+
+    @Test void recurringAsyncFailureDoesNotReleaseTheCheckoutBeforeSubscriptionTermination() {
+        var session = new Session();
+        session.setId("cs_pass"); session.setSubscription("sub_pass"); session.setMode("subscription");
+        session.setPaymentStatus("unpaid");
+        session.setMetadata(Map.of("purchase_type","study_pass","clerk_user_id","user_1"));
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(service(),"handleCheckoutAsyncPaymentFailed",
+                "checkout.session.async_payment_failed",session);
+        verify(rechargeOrderMapper,never()).update(isNull(),any());
+    }
+
     @Test
     void asyncAddonPaymentSuccessUsesNormalFulfillment() throws Exception {
         when(rechargeOrderMapper.selectOne(any())).thenReturn(addonOrder("cs_test_async_paid"));
-        when(userSubscriptionMapper.selectByUser("user_1")).thenReturn(activeSubscription());
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(activeSubscription());
         when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
 
         Event event = checkoutEvent(
@@ -1740,7 +1890,7 @@ class StripeBillingWebhookServiceTest {
                 "cs_test_async_paid",
                 "paid");
 
-        invokeHandle(service(), event);
+        invokeHandle(verifiedAddonHandler(), event);
 
         verify(billingQuotaGateway).grantAddonFromCheckout(
                 eq("user_1"),
@@ -1782,8 +1932,11 @@ class StripeBillingWebhookServiceTest {
                 billingDomainServiceProvider,
                 transactionManager,
                     new com.studyagent.infra.service.billing.BillingPricingService(org.mockito.Mockito.mock(com.studyagent.infra.service.billing.StripePriceGateway.class), new com.studyagent.infra.service.billing.BillingRegionalPricingProperties()), zonePricing) {
-            void refundAddonCheckout(String paymentIntentId, String stripeSessionId, String reason) {
+            @Override
+            com.stripe.model.Refund createCheckoutRefund(String paymentIntentId, String stripeSessionId, String prefix) {
+                assertEquals("addon-refund",prefix);
                 refunded.set(true);
+                return confirmedRefund(paymentIntentId,9900L);
             }
         };
         Event event = checkoutEvent(
@@ -1822,8 +1975,10 @@ class StripeBillingWebhookServiceTest {
                 transactionManager,
                     new com.studyagent.infra.service.billing.BillingPricingService(org.mockito.Mockito.mock(com.studyagent.infra.service.billing.StripePriceGateway.class), new com.studyagent.infra.service.billing.BillingRegionalPricingProperties()), zonePricing) {
             @Override
-            void refundAddonCheckout(String paymentIntentId, String stripeSessionId, String reason) {
+            com.stripe.model.Refund createCheckoutRefund(String paymentIntentId, String stripeSessionId, String prefix) {
+                assertEquals("addon-refund",prefix);
                 refunded.set(true);
+                return confirmedRefund(paymentIntentId,9900L);
             }
         };
         Event event = checkoutEvent(
@@ -1858,6 +2013,7 @@ class StripeBillingWebhookServiceTest {
         subscription.setStripeSubscriptionId("sub_test_clock");
         subscription.setStatus("active");
         when(userSubscriptionMapper.selectByUser("user_1")).thenReturn(subscription);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(subscription);
 
         when(rechargeOrderMapper.selectOne(any())).thenReturn(addonOrder("cs_addon_1"));
 
@@ -1882,6 +2038,9 @@ class StripeBillingWebhookServiceTest {
             }
 
             @Override
+            boolean unrefundedPayment(String paymentIntentId, String currency, Long total) { return true; }
+
+            @Override
             Long retrieveTestClockFrozenTime(String testClockId) {
                 return LocalDateTime.parse("2026-07-10T12:00:00")
                         .toEpochSecond(ZoneOffset.UTC);
@@ -1893,6 +2052,8 @@ class StripeBillingWebhookServiceTest {
         session.setClientReferenceId("user_1");
         session.setPaymentStatus("paid");
         session.setPaymentIntent("pi_addon_1");
+        session.setAmountTotal(9900L);
+        session.setCurrency("usd");
         session.setCreated(LocalDateTime.parse("2026-07-01T08:00:00").toEpochSecond(ZoneOffset.UTC));
         session.setMetadata(Map.of(
                 "purchase_type", "addon",
@@ -4035,7 +4196,7 @@ class StripeBillingWebhookServiceTest {
         RechargeOrderEntity order = addonOrder("cs_test_addon_paid");
         order.setFeatureCode("assignment");
         when(rechargeOrderMapper.selectOne(any())).thenReturn(order);
-        when(userSubscriptionMapper.selectByUser("user_1")).thenReturn(activeSubscription());
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(activeSubscription());
         when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
 
         Session session = new Session();
@@ -4059,7 +4220,7 @@ class StripeBillingWebhookServiceTest {
         var states = prepareRoutedInbox(event);
         var recovery = org.mockito.Mockito.mock(SubscriptionPaymentRecoveryService.class);
         when(recovery.tryProcessEvent(event)).thenReturn(false);
-        var handler = service();
+        var handler = verifiedAddonHandler();
         org.springframework.test.util.ReflectionTestUtils.setField(handler,"paymentRecoveryService",recovery);
         when(transactionManager.getTransaction(any())).thenReturn(transactionStatus);
         assertTrue(handler.supports(event));
@@ -4082,7 +4243,7 @@ class StripeBillingWebhookServiceTest {
     @Test
     void checkoutCompletedForAddonUsesOrderSnapshotNotMutableCatalog() throws Exception {
         when(rechargeOrderMapper.selectOne(any())).thenReturn(addonOrder("cs_snapshot"));
-        when(userSubscriptionMapper.selectByUser("user_1")).thenReturn(activeSubscription());
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(activeSubscription());
         when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
 
         Session session = new Session();
@@ -4097,7 +4258,7 @@ class StripeBillingWebhookServiceTest {
                 "clerk_user_id", "user_1",
                 "addon_code", "addon_assignment_3"));
 
-        invokeHandleCheckoutCompleted(service(), session);
+        invokeHandleCheckoutCompleted(verifiedAddonHandler(), session);
 
         verify(billingQuotaGateway).grantAddonFromCheckout(
                 eq("user_1"),
@@ -4113,7 +4274,7 @@ class StripeBillingWebhookServiceTest {
         when(rechargeOrderMapper.selectOne(any())).thenReturn(addonOrder("cs_refund"));
         UserSubscriptionEntity pastDue = activeSubscription();
         pastDue.setStatus("past_due");
-        when(userSubscriptionMapper.selectByUser("user_1")).thenReturn(pastDue);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(pastDue);
         List<Object> orderUpdateValues = new ArrayList<>();
         when(rechargeOrderMapper.update(isNull(), any())).thenAnswer(invocation -> {
             LambdaUpdateWrapper<?> wrapper = invocation.getArgument(1);
@@ -4134,10 +4295,12 @@ class StripeBillingWebhookServiceTest {
                 transactionManager,
                     new com.studyagent.infra.service.billing.BillingPricingService(org.mockito.Mockito.mock(com.studyagent.infra.service.billing.StripePriceGateway.class), new com.studyagent.infra.service.billing.BillingRegionalPricingProperties()), zonePricing) {
             @Override
-            void refundIneligibleAddon(String paymentIntentId, String stripeSessionId) {
+            com.stripe.model.Refund createCheckoutRefund(String paymentIntentId, String stripeSessionId, String prefix) {
+                assertEquals("addon-refund",prefix);
                 assertEquals("pi_refund", paymentIntentId);
                 assertEquals("cs_refund", stripeSessionId);
                 refundCalls[0]++;
+                return confirmedRefund(paymentIntentId,9900L);
             }
         };
 
@@ -4168,6 +4331,7 @@ class StripeBillingWebhookServiceTest {
         order.setStatus("refunded");
         order.setFailureReason("subscription_ineligible_at_fulfillment");
         order.setStripePaymentIntentId("pi_auto_refunded");
+        when(rechargeOrderMapper.selectOne(any())).thenReturn(order);
         when(rechargeOrderMapper.selectList(any())).thenReturn(List.of(order));
 
         String json = """
@@ -5503,6 +5667,22 @@ class StripeBillingWebhookServiceTest {
                 }
                 """.formatted(type, sessionId, paymentStatus);
         return com.stripe.net.ApiResource.GSON.fromJson(json, Event.class);
+    }
+
+    private StripeBillingWebhookService verifiedAddonHandler() throws Exception {
+        var handler = org.mockito.Mockito.spy(service());
+        org.mockito.Mockito.doReturn(true).when(handler).unrefundedPayment(any(),eq("usd"),eq(9900L));
+        return handler;
+    }
+
+    private static com.stripe.model.Refund confirmedRefund(String pi,long amount) {
+        var refund = new com.stripe.model.Refund();
+        refund.setId("re_test");
+        refund.setPaymentIntent(pi);
+        refund.setAmount(amount);
+        refund.setCurrency("usd");
+        refund.setStatus("succeeded");
+        return refund;
     }
 
     private RechargeOrderEntity addonOrder(String stripeSessionId) {

@@ -2783,6 +2783,7 @@ public class SubscriptionPaymentRecoveryService {
         boolean insert=order==null;
         if(insert){order=new RechargeOrderEntity();order.setOrderNo("recovery_pass_"+payment.invoice().getId());order.setOrderType("study_pass");order.setClerkUserId(root.getClerkUserId());order.setPackageCode(pass.getPassCode());}
         if(!Objects.equals(root.getClerkUserId(),order.getClerkUserId()) || !"study_pass".equals(order.getOrderType()))throw incomplete(payment.invoice().getId());
+        if (!insert && CheckoutRefundEvidence.protectedReceipt(order)) return;
         String incoming=payment.charge().getAmountRefunded()!=null && payment.charge().getAmountRefunded()>=payment.charge().getAmountCaptured()?"refunded":Boolean.TRUE.equals(payment.charge().getDisputed())?"disputed":"completed";
         if("refunded".equals(incoming) || !Set.of("refunded","partially_refunded","disputed").contains(Objects.toString(order.getStatus(),"")))order.setStatus(incoming);
         order.setCurrency(payment.invoice().getCurrency());order.setPriceCents(Math.toIntExact(payment.invoice().getAmountPaid()));order.setPaidAt(payment.invoice().getStatusTransitions()==null?null:local(epoch(payment.invoice().getStatusTransitions().getPaidAt())));

@@ -504,6 +504,7 @@ class StudyPassBillingTest {
         RechargeOrderEntity order = new RechargeOrderEntity();
         order.setStripeSessionId("cs_pending");
         order.setClerkUserId(USER); order.setCurrency("usd"); order.setPriceCents(99);
+        order.setStatus("pending");
         when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of(order));
         Session session = new Session();
         session.setId("cs_pending");
@@ -531,6 +532,7 @@ class StudyPassBillingTest {
         when(studyPassProductMapper.selectOne(any(Wrapper.class))).thenReturn(sellableProduct(99, 30));
         var order = new RechargeOrderEntity();
         order.setClerkUserId(USER);
+        order.setStatus("pending");
         when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of(order));
         var service = spy(service());
         setStripeSecretKey(service, "sk_test_study");
@@ -546,6 +548,7 @@ class StudyPassBillingTest {
         RechargeOrderEntity order = new RechargeOrderEntity();
         order.setStripeSessionId("cs_paid");
         order.setClerkUserId(USER);
+        order.setStatus("pending");
         when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of(order));
         Session session = new Session();
         session.setId("cs_paid");
@@ -703,11 +706,62 @@ class StudyPassBillingTest {
         var invoice = paidInvoice("in_late", 30);
         doReturn(invoice).when(service).retrieveStudyInvoice("in_late");
         doReturn(recurringSubscription()).when(service).cancelStudyStripe("sub_pass", false);
-        org.mockito.Mockito.doNothing().when(service).refundConflictingStudyInvoice(invoice, "sub_pass");
+        var refund = new com.stripe.model.Refund();
+        refund.setId("re_pass"); refund.setAmount(99L); refund.setCurrency("usd");
+        refund.setPaymentIntent(invoice.getPaymentIntent()); refund.setStatus("succeeded");
+        doReturn(refund).when(service).refundConflictingStudyInvoice(invoice, "sub_pass");
         service.syncStudyPassSubscription("sub_pass", "in_late");
         assertEquals("superseded", pass.getStatus());
         verify(service).refundConflictingStudyInvoice(invoice, "sub_pass");
         verify(rechargeOrderMapper).updateById(org.mockito.ArgumentMatchers.argThat((RechargeOrderEntity o) -> "refunded".equals(o.getStatus())));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"pending","failed","mismatch","timeout"})
+    void supersededPassWithUnknownRefundNeverReissuesIt(String result) throws Exception {
+        var pass=recurringPass();
+        pass.setStatus("superseded");
+        var service=recurringService(pass);
+        var invoice=paidInvoice("in_late",30);
+        doReturn(invoice).when(service).retrieveStudyInvoice("in_late");
+        doReturn(recurringSubscription()).when(service).cancelStudyStripe("sub_pass",false);
+        var refund=new com.stripe.model.Refund();
+        refund.setId("re_pending"); refund.setPaymentIntent(invoice.getPaymentIntent()); refund.setCurrency("usd");
+        refund.setAmount("mismatch".equals(result) ? 1L : 99L);
+        refund.setStatus("mismatch".equals(result) ? "succeeded" : result);
+        if ("timeout".equals(result))
+            org.mockito.Mockito.doThrow(new com.stripe.exception.ApiConnectionException("timeout"))
+                    .when(service).refundConflictingStudyInvoice(invoice,"sub_pass");
+        else doReturn(refund).when(service).refundConflictingStudyInvoice(invoice,"sub_pass");
+        service.syncStudyPassSubscription("sub_pass","in_late");
+        var receipt=ArgumentCaptor.forClass(RechargeOrderEntity.class);
+        verify(rechargeOrderMapper).updateById(receipt.capture());
+        assertEquals("review_required",receipt.getValue().getStatus());
+        String review=receipt.getValue().getFailureReason();
+        assertTrue(review.startsWith("checkout_refund_"));
+        when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(receipt.getValue());
+        service.syncStudyPassSubscription("sub_pass","in_late");
+        verify(service).refundConflictingStudyInvoice(invoice,"sub_pass");
+        assertEquals(review,receipt.getValue().getFailureReason());
+        assertEquals("superseded",pass.getStatus());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"review_required","refund_pending","quota_failed","paid"})
+    void unresolvedPassReceiptBlocksRepurchase(String state) throws Exception {
+        stubUserLock();
+        when(studyPassProductMapper.selectOne(any(Wrapper.class))).thenReturn(sellableProduct(99,30));
+        var order = new RechargeOrderEntity();
+        order.setClerkUserId(USER);
+        order.setStatus(state);
+        order.setStripeSessionId("cs_pending");
+        when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of(order));
+        var service = spy(service());
+        setStripeSecretKey(service,"sk_test_study");
+        assertEquals("STUDY_PASS_PAYMENT_PENDING",assertThrows(BillingDomainException.class,
+                () -> service.createStudyPassCheckout(USER,"user@example.com",PASS_CODE,null,null,null)).getCode());
+        verify(service, never()).retrieveStripeCheckoutSession(any());
+        verify(service, never()).createStripeCheckoutSession(any(SessionCreateParams.class));
     }
 
     @Test

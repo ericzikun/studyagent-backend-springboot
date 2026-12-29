@@ -464,6 +464,100 @@ class SubscriptionPaymentRecoveryMysqlIT {
         }
     }
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"failed","processing","paid","wrong_attempt","wrong_session",
+            "wrong_user","wrong_pi","missing_pi","old_failure","rollback"})
+    void simulationOnlyReleasesItsOwnConfirmedAsyncFailure(String scenario) {
+        var db = new JdbcTemplate(ds);
+        var tx = new DataSourceTransactionManager(ds);
+        var sessions = new SqlSessionTemplate(factory);
+        db.update("""
+                INSERT INTO billing_checkout_attempts(clerk_user_id,purchase_scope,customer_id,attempt_id,request_key,session_id)
+                VALUES ('test_user','simulation_lab_pass','','attempt_a','sim_key','cs_sim')
+                """);
+        var page = new com.stripe.model.checkout.Session();
+        page.setId("cs_sim");
+        page.setClientReferenceId("test_user");
+        page.setPaymentIntent("pi_sim");
+        page.setStatus("complete");
+        page.setMode("payment");
+        page.setPaymentStatus("unpaid");
+        page.setMetadata(java.util.Map.of("clerk_user_id","test_user","purchase_type","simulation_lab_pass",
+                "checkout_attempt_id","attempt_a","pass_code","simulation_lab_7d"));
+        var intent = new com.stripe.model.PaymentIntent();
+        intent.setId("pi_sim");
+        intent.setAmountReceived(0L);
+        intent.setStatus("requires_payment_method");
+        intent.setLastPaymentError(new com.stripe.model.StripeError());
+        var event = com.stripe.net.ApiResource.GSON.fromJson(page.toJson(),com.stripe.model.checkout.Session.class);
+        switch (scenario) {
+            case "wrong_session" -> db.update("UPDATE billing_checkout_attempts SET session_id='cs_other'");
+            case "wrong_attempt" -> db.update("UPDATE billing_checkout_attempts SET attempt_id='newer'");
+            case "paid" -> page.setPaymentStatus("paid");
+            case "wrong_user" -> page.setClientReferenceId("other");
+            case "wrong_pi" -> page.setPaymentIntent("pi_other");
+            case "missing_pi" -> event.setPaymentIntent((String)null);
+            case "processing" -> intent.setStatus("processing");
+        }
+        var handler = new StripeBillingWebhookService(sessions.getMapper(StripeWebhookEventMapper.class),
+                sessions.getMapper(UserSubscriptionMapper.class),null,null,sessions.getMapper(RechargeOrderMapper.class),
+                org.mockito.Mockito.mock(AnalyticsService.class),null,org.mockito.Mockito.mock(ObjectProvider.class),null,tx,null,null) {
+            @Override com.stripe.model.checkout.Session retrieveStripeCheckoutSession(String id) {return page;}
+            @Override com.stripe.model.PaymentIntent retrieveStripePaymentIntent(String id) {return intent;}
+        };
+        var guard = new CheckoutCreationGuard(db,tx);
+        ReflectionTestUtils.setField(handler,"checkoutGuard",guard);
+        var transaction = new TransactionTemplate(tx);
+        Runnable failure = () -> ReflectionTestUtils.invokeMethod(handler,"handleCheckoutAsyncPaymentFailed",
+                "checkout.session.async_payment_failed",event);
+        transaction.executeWithoutResult(st -> {
+            failure.run();
+            if ("rollback".equals(scenario)) st.setRollbackOnly();
+        });
+        if ("old_failure".equals(scenario)) {
+            assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM billing_checkout_attempts",Integer.class));
+            db.update("""
+                    INSERT INTO billing_checkout_attempts(clerk_user_id,purchase_scope,customer_id,attempt_id,request_key,session_id)
+                    VALUES ('test_user','simulation_lab_pass','','next','second','cs_new')
+                    """);
+            transaction.executeWithoutResult(st -> failure.run());
+        }
+        assertEquals("failed".equals(scenario) ? 0 : 1,
+                db.queryForObject("SELECT COUNT(*) FROM billing_checkout_attempts",Integer.class));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"match,failed","user,pending","type,pending","paid,pending","pi,pending","late,completed"})
+    void asyncFailureOnlyClosesMatchingOpenAddon(String scenario,String expected) {
+        var tx = new DataSourceTransactionManager(ds);
+        var db = new JdbcTemplate(ds);
+        var sessions = new SqlSessionTemplate(factory);
+        db.update("""
+                INSERT INTO recharge_orders(order_no,clerk_user_id,order_type,status,paid_at,stripe_session_id,stripe_payment_intent_id)
+                VALUES ('addon_retry',?,?,?,?, 'cs_addon',?)
+                ""","user".equals(scenario) ? "other" : "test_user", "type".equals(scenario) ? "study_pass" : "addon",
+                "late".equals(scenario) ? "completed" : "pending","paid".equals(scenario) ? NOW : null,
+                "pi".equals(scenario) ? "pi_other" : "pi_addon");
+        var event = new com.stripe.model.checkout.Session();
+        event.setId("cs_addon"); event.setStatus("complete"); event.setPaymentStatus("unpaid"); event.setMode("payment");
+        event.setClientReferenceId("test_user"); event.setPaymentIntent("pi_addon");
+        event.setMetadata(java.util.Map.of("purchase_type","addon","clerk_user_id","test_user",
+                "addon_code","addon_assignment_3","checkout_attempt_id","addon_attempt"));
+        var handler = new StripeBillingWebhookService(sessions.getMapper(StripeWebhookEventMapper.class),
+                sessions.getMapper(UserSubscriptionMapper.class),null,null,sessions.getMapper(RechargeOrderMapper.class),
+                org.mockito.Mockito.mock(AnalyticsService.class),null,org.mockito.Mockito.mock(ObjectProvider.class),null,tx,null,null) {
+            @Override com.stripe.model.checkout.Session retrieveStripeCheckoutSession(String id) { return event; }
+            @Override com.stripe.model.PaymentIntent retrieveStripePaymentIntent(String id) {
+                var intent = new com.stripe.model.PaymentIntent();
+                intent.setId(id); intent.setStatus("canceled"); intent.setAmountReceived(0L);
+                return intent;
+            }
+        };
+        new TransactionTemplate(tx).executeWithoutResult(st -> ReflectionTestUtils.invokeMethod(
+                handler,"handleCheckoutAsyncPaymentFailed","checkout.session.async_payment_failed",event));
+        assertEquals(expected,db.queryForObject("SELECT status FROM recharge_orders WHERE order_no='addon_retry'",String.class));
+    }
+
     private static com.stripe.model.Event checkoutExpiry(String type) {
         return com.stripe.net.ApiResource.GSON.fromJson("""
                 {"id":"evt_891","type":"checkout.session.expired","data":{"object":{

@@ -40,10 +40,15 @@ public class SubscriptionController {
         }
     }
 
+    public record CancelRequest(String expectedSubscriptionId) {}
+
     @PostMapping("/cancel")
     public Result<SubscriptionResult> cancel(
-            @RequestAttribute(value = "clerkUserId", required = false) String clerkUserId) {
-        return execute(clerkUserId, () -> billingDomainService.cancelAtPeriodEnd(clerkUserId));
+            @RequestAttribute(value = "clerkUserId", required = false) String clerkUserId,
+            @RequestBody(required = false) CancelRequest request) {
+        return execute(clerkUserId, () -> request == null
+                ? billingDomainService.cancelAtPeriodEnd(clerkUserId)
+                : billingDomainService.cancelAtPeriodEnd(clerkUserId, request.expectedSubscriptionId()));
     }
 
     @PostMapping("/resume")

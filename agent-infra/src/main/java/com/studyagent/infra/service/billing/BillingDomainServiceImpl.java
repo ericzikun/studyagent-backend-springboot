@@ -2686,8 +2686,12 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 ? encodeBillingRecordCursor(pageOrders.get(pageOrders.size() - 1))
                 : null;
 
+        var candidates = pageOrders.stream()
+                .filter(o -> "subscription_replacement".equals(o.getOrderType()) && "pending".equals(o.getStatus()))
+                .map(RechargeOrderEntity::getId).filter(Objects::nonNull).toList();
+        Set<Long> expired = candidates.isEmpty() ? Set.of() : rechargeOrderMapper.expiredReplacementIds(clerkUserId, candidates);
         return BillingRecordPageResult.builder()
-                .items(pageOrders.stream().map(this::toBillingRecord).toList())
+                .items(pageOrders.stream().map(o -> toBillingRecord(o, o.getId() != null && expired.contains(o.getId()))).toList())
                 .nextCursor(nextCursor)
                 .build();
     }
@@ -2787,7 +2791,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         }
     }
 
-    private BillingRecordResult toBillingRecord(RechargeOrderEntity order) {
+    private BillingRecordResult toBillingRecord(RechargeOrderEntity order, boolean expired) {
         return BillingRecordResult.builder()
                 .id(hasText(order.getOrderNo())
                         ? order.getOrderNo()
@@ -2795,7 +2799,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 .paidAt(firstNonNull(order.getPaidAt(), order.getCreatedAt(), order.getUpdatedAt()))
                 .amountCents(order.getPriceCents() == null ? 0 : order.getPriceCents())
                 .currency(normalizeCurrency(order.getCurrency()))
-                .status(order.getStatus())
+                .status(expired ? "replacement_expired" : order.getStatus())
                 .orderType(order.getOrderType())
                 .hostedInvoiceAvailable(isHostedInvoiceCandidate(order))
                 .build();
@@ -3291,17 +3295,30 @@ public class BillingDomainServiceImpl implements BillingDomainService {
 
     @Override
     public SubscriptionResult cancelAtPeriodEnd(String clerkUserId) {
-        return setCancellationPreference(clerkUserId, true);
+        return setCancellationPreference(clerkUserId, true, null);
+    }
+
+    @Override
+    public SubscriptionResult cancelAtPeriodEnd(String user, String expectedSubscriptionId) {
+        if (!hasText(expectedSubscriptionId)) throw changedSubscription();
+        return setCancellationPreference(user, true, expectedSubscriptionId);
+    }
+
+    private static BillingDomainException changedSubscription() {
+        return new BillingDomainException("PAYMENT_PROCESSING", "Subscription changed; refresh before continuing");
     }
 
     @Override
     public SubscriptionResult resumeSubscription(String clerkUserId) {
-        return setCancellationPreference(clerkUserId, false);
+        return setCancellationPreference(clerkUserId, false, null);
     }
 
-    private SubscriptionResult setCancellationPreference(String user, boolean cancel) {
+    private SubscriptionResult setCancellationPreference(String user, boolean cancel, String expected) {
         requireStripeConfigured();
         UserSubscriptionEntity current = findByUser(user);
+        if (expected != null && (current == null || !expected.equals(current.getStripeSubscriptionId()))) {
+            throw changedSubscription();
+        }
         if (current != null && hasText(current.getStripeSubscriptionId()) && current.getPaymentRecoveryId() != null) {
             Long recoveryId = current.getPaymentRecoveryId();
             var next = paymentRecoveryService.followingRenewal(user, recoveryId);
@@ -3311,11 +3328,16 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             }
             // A failed or unsettled bill remains under Recovery's durable cancellation preference.
             paymentRecoveryService.setCancellationPreference(user, recoveryId, cancel);
-            return getCurrentSubscription(user);
+            var result = getCurrentSubscription(user);
+            if (expected != null && result.getStripeSubscriptionId() != null
+                    && !expected.equals(result.getStripeSubscriptionId())) throw changedSubscription();
+            if (cancel && result.getPaymentRecovery() != null && result.getPaymentRecovery().cancellationPending())
+                throw new BillingDomainException("PAYMENT_PROCESSING", "Cancellation requires confirmation");
+            return result;
         }
-        if (transactionManager == null) return setCancelAtPeriodEnd(user, cancel);
+        if (transactionManager == null) return setCancelAtPeriodEnd(user, cancel, expected);
         return new org.springframework.transaction.support.TransactionTemplate(transactionManager)
-                .execute(status -> setCancelAtPeriodEnd(user, cancel));
+                .execute(status -> setCancelAtPeriodEnd(user, cancel, expected));
     }
 
     SubscriptionResult cancelAfterPaidRecovery(String user, Long recoveryId,
@@ -3932,9 +3954,10 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         return start.plusMonths(1);
     }
 
-    private SubscriptionResult setCancelAtPeriodEnd(String clerkUserId, boolean cancel) {
+    private SubscriptionResult setCancelAtPeriodEnd(String clerkUserId, boolean cancel, String expected) {
         requireStripeConfigured();
         UserSubscriptionEntity current = requireCurrentSubscription(clerkUserId);
+        if (expected != null && !expected.equals(current.getStripeSubscriptionId())) throw changedSubscription();
         if (current.getPaymentRecoveryId() != null)
             throw new BillingDomainException("PAYMENT_PROCESSING", "Refresh the current recovery before changing its cancellation preference");
         assertRecoveryMutationAllowed(current, true);
@@ -5966,6 +5989,12 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         }
         BasicTrialAccount basicTrial = recoveryControlsAccess ? null
                 : resolveBasicTrialAccount(entity, canConsume, onIntroTrial, introTrialUsed);
+        var available = resolveAvailableActions(accessState, canPurchaseAddon, introTrialUsed);
+        if (recovery.locked() && summary != null && hasText(entity.getStripeSubscriptionId())
+                && !Boolean.TRUE.equals(entity.getCancelAtPeriodEnd()) && !"canceled".equalsIgnoreCase(status)
+                && Set.of("OPEN_AUTO", "OPEN_MANUAL", "REVIEW").contains(summary.state())) {
+            available = List.of("resolve_payment", "cancel_subscription");
+        }
         return SubscriptionResult.builder()
                 .paymentRecovery(summary)
                 .tier(tier)
@@ -5976,7 +6005,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 .canConsumePaidEntitlements(canConsume)
                 .canRefreshPlan(canRefresh)
                 .canPurchaseAddon(canPurchaseAddon)
-                .availableActions(resolveAvailableActions(accessState, canPurchaseAddon, introTrialUsed))
+                .availableActions(available)
                 .stripeCustomerId(entity.getStripeCustomerId())
                 .stripeSubscriptionId(entity.getStripeSubscriptionId())
                 .stripeScheduleId(entity.getStripeScheduleId())

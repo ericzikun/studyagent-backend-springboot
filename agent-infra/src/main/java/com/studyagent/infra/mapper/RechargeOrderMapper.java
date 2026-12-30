@@ -9,6 +9,34 @@ import org.apache.ibatis.annotations.Select;
  * 充值订单 Mapper
  */
 public interface RechargeOrderMapper extends BaseMapper<RechargeOrderEntity> {
+    // Bill-only projection. An expired checkout is not a terminal payment decision.
+    @Select("""
+            <script>
+            SELECT o.id FROM recharge_orders o
+            JOIN subscription_payment_recovery_replacements r
+              ON r.order_no = BINARY o.order_no
+             AND BINARY r.clerk_user_id = BINARY o.clerk_user_id
+             AND BINARY r.checkout_session_id = BINARY o.stripe_session_id
+             AND BINARY r.target_plan_code = BINARY o.target_plan_code
+            WHERE o.id IN
+              <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+              AND BINARY o.clerk_user_id = BINARY #{user}
+              AND o.order_type='subscription_replacement' AND o.status='pending'
+              AND LENGTH(TRIM(o.stripe_session_id)) > 0 AND LENGTH(TRIM(o.order_no)) > 0
+              AND o.paid_at IS NULL AND o.stripe_payment_intent_id IS NULL
+              AND o.stripe_invoice_id IS NULL AND o.stripe_subscription_id IS NULL
+              AND o.failure_reason IS NULL
+              AND r.state='EXPIRED' AND r.closed_at IS NOT NULL
+              AND r.active_subscription_key IS NULL AND r.new_subscription_id IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM stripe_webhook_events e
+                  WHERE e.object_id = BINARY o.stripe_session_id
+                    AND e.event_type IN ('checkout.session.completed','checkout.session.async_payment_succeeded')
+              )
+            </script>
+            """)
+    java.util.Set<Long> expiredReplacementIds(@Param("user") String user, @Param("ids") java.util.List<Long> ids);
+
     @Select("""
             SELECT COUNT(*)
             FROM recharge_orders o

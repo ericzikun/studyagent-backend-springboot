@@ -64,7 +64,7 @@ public class PaymentRecoveryAccessServiceImpl implements PaymentRecoveryAccessSe
         catch(IllegalStateException unavailable){if(!registeredClock)throw unavailable;}
         boolean timeUnavailable=registeredClock&&testNow==null;
         if(testNow!=null)now=testNow;
-        var selected = selectedInvoice(recovery, currentRead);
+        var selected = selectedInvoice(recoveries, recovery, currentRead);
         boolean financialHold = "OPEN".equals(selected.getDisputeState()) || "LOST".equals(selected.getDisputeState()) || "FULL".equals(selected.getRefundState());
         boolean paid = !timeUnavailable && !financialHold && sameSubscription && "PAID".equals(recovery.getStatus()) && "GRANTED".equals(recovery.getGrantState())
                 && start != null && end != null && !now.isBefore(start) && now.isBefore(end);
@@ -78,10 +78,25 @@ public class PaymentRecoveryAccessServiceImpl implements PaymentRecoveryAccessSe
                 recovery.getDisplayTier(), recovery.getPlanCode(), selected.getAmountDueMinor(), selected.getAmountPaidMinor(),
                 selected.getAmountRemainingMinor(), selected.getCurrency(), recovery.getFirstFailedAt(), recovery.getDeadlineAt(),
                 timeUnavailable?null:nextRetry(recovery, replacement != null), timeUnavailable?List.of():allowedActions(recovery,locked,replacement!=null,now), recovery.getAnchorSyncState(), recovery.getReviewState(),
-                replacement == null ? null : new PaymentRecoverySummary.Replacement(replacement.getOrderNo(), replacement.getState(), replacement.getExpiresAt()));
+                replacement == null ? null : new PaymentRecoverySummary.Replacement(replacement.getOrderNo(), replacement.getState(), replacement.getExpiresAt()),
+                selected.getStripeInvoiceStatus(), cancellationPending(recovery, user.getCancelAtPeriodEnd()));
         return new PaymentRecoveryAccess(locked, paid, paid||timeUnavailable ? start : null, paid||timeUnavailable ? end : null, summary);
     }
-    private SubscriptionPaymentRecoveryEntity selectedInvoice(SubscriptionPaymentRecoveryEntity root, boolean currentRead) {
+    private boolean cancellationPending(SubscriptionPaymentRecoveryEntity root, Boolean canceled) {
+        boolean paid = "PAID".equals(root.getStatus());
+        if (!paid && !Set.of("OPEN_MANUAL", "OPEN_AUTO", "REVIEW").contains(Objects.toString(root.getStatus(), ""))) return false;
+        if (!paid && Boolean.TRUE.equals(canceled) && !"ACTIVE".equals(root.getProtectionState())) return true;
+        if (root.getContractSnapshot() == null || !root.getContractSnapshot().contains("cancellation_intent")) return false;
+        var intent = com.google.gson.JsonParser.parseString(root.getContractSnapshot()).getAsJsonObject()
+                .getAsJsonObject("cancellation_intent");
+        if (intent == null || !intent.has("requested") || !intent.get("requested").getAsBoolean()) return false;
+        if (intent.has("read_conflict")) return true;
+        var action = SubscriptionPaymentRecoveryService.verifiedCancellationAction(actions, root, intent);
+        return action == null || !"SUCCEEDED".equals(action.getStatus()) || !Boolean.TRUE.equals(canceled);
+    }
+
+    static SubscriptionPaymentRecoveryEntity selectedInvoice(SubscriptionPaymentRecoveryMapper recoveries,
+            SubscriptionPaymentRecoveryEntity root, boolean currentRead) {
         if (root.getEntitlementInvoiceId() == null || root.getEntitlementInvoiceId().equals(root.getStripeInvoiceId())) return root;
         var selected = currentRead ? recoveries.selectByInvoiceForUpdate(root.getEntitlementInvoiceId()) : recoveries.selectByInvoice(root.getEntitlementInvoiceId());
         if (selected == null || !root.getId().equals(selected.getOwnerRecoveryId())

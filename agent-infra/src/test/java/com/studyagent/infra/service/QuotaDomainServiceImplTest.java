@@ -2156,4 +2156,87 @@ class QuotaDomainServiceImplTest {
         verify(quotaLedgerAllocationMapper, times(count)).insert(allocationCaptor.capture());
         return allocationCaptor.getAllValues();
     }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"active","paused","disputed","refunded"})
+    void independentExpiredPackShouldRespectFinancialHold(String state) {
+        var now = DateTimeFormats.now();
+        var grant = addonGrant(99L, state, 1L, now.minusMinutes(1));
+        grant.setInitialAmount(3L);
+        if ("paused".equals(state)) grant.setPausedAt(now.minusMinutes(5));
+        if ("disputed".equals(state)) grant.setPreDisputeStatus("active");
+        if ("refunded".equals(state)) {
+            grant.setRemainingAmount(0L);
+            grant.setReversedAmount(3L);
+            grant.setQuotaDebtAmount(2L);
+        }
+        var allocation = taskAddonAllocation(99L, 2L);
+        allocation.setSourcePeriodEnd(grant.getExpiresAt());
+        var quota = assignmentQuota(0,0,0);
+        var added = new ArrayList<UserAddonGrantEntity>();
+        when(quotaLedgerMapper.selectById(501L)).thenReturn(taskDebit(2L));
+        when(quotaLedgerAllocationMapper.selectList(any(Wrapper.class))).thenReturn(List.of(allocation));
+        when(userAiQuotaMapper.selectOne(any(Wrapper.class))).thenReturn(quota);
+        when(userAiQuotaMapper.updateById(quota)).thenReturn(1);
+        when(userAddonGrantMapper.selectById(99L)).thenReturn(grant);
+        when(userAddonGrantMapper.updateById(grant)).thenReturn(1);
+        org.mockito.Mockito.lenient().when(userAddonGrantMapper.insert(any(UserAddonGrantEntity.class))).thenAnswer(c -> {
+            UserAddonGrantEntity g=c.getArgument(0);g.setId(100L);added.add(g);return 1;});
+        org.mockito.Mockito.lenient().when(userAddonGrantMapper.selectList(any(Wrapper.class))).thenAnswer(c ->
+                added.stream().filter(g -> "active".equals(g.getStatus()) && g.getExpiresAt().isAfter(now)).toList());
+        when(quotaLedgerMapper.insert(any(QuotaLedgerEntity.class))).thenAnswer(c -> {
+            QuotaLedgerEntity row=c.getArgument(0);row.setId(600L);return 1;});
+        serviceWithResolvedNow(now).refund(501L,"task_failed");
+        long usable=added.stream().filter(g -> "active".equals(g.getStatus()) && g.getExpiresAt().isAfter(now))
+                .mapToLong(UserAddonGrantEntity::getRemainingAmount).sum();
+        assertEquals("active".equals(state) ? 2L : 0L, usable,
+                "Source " + state + " became " + grant.getStatus() + " and created spendable credit");
+    }
+
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
+    void reviewAgainLateCashReversalAfterExpiry(boolean resumeBeforeTaskFailure) {
+        com.baomidou.mybatisplus.core.metadata.TableInfoHelper.initTableInfo(
+            new org.apache.ibatis.builder.MapperBuilderAssistant(
+                new com.baomidou.mybatisplus.core.MybatisConfiguration(),"unit"),UserAddonGrantEntity.class);
+        var now=DateTimeFormats.now();
+        var original=addonGrant(99L,"paused",1L,now.minusMinutes(1));
+        original.setPausedAt(now.minusMinutes(5));original.setInitialAmount(3L);original.setVersion(1);
+        original.setSourceOrderId(7L);original.setStripePaymentIntentId("pi_orig");
+        var allocation=taskAddonAllocation(99L,2L);allocation.setId(60L);allocation.setSourcePeriodEnd(original.getExpiresAt());
+        var quota=assignmentQuota(0,0,0);var children=new ArrayList<UserAddonGrantEntity>();
+        when(quotaLedgerMapper.selectById(501L)).thenReturn(taskDebit(2L));
+        when(quotaLedgerAllocationMapper.selectList(any(Wrapper.class))).thenReturn(List.of(allocation));
+        when(userAiQuotaMapper.selectOne(any(Wrapper.class))).thenReturn(quota);
+        when(userAiQuotaMapper.updateById(quota)).thenReturn(1);
+        when(userAddonGrantMapper.selectById(99L)).thenReturn(original);
+        when(userAddonGrantMapper.selectOne(any(Wrapper.class))).thenReturn(original);
+        when(userAddonGrantMapper.updateById(any(UserAddonGrantEntity.class))).thenReturn(1);
+        when(userAddonGrantMapper.update(any(UserAddonGrantEntity.class),any(Wrapper.class))).thenReturn(1);
+        when(userAddonGrantMapper.insert(any(UserAddonGrantEntity.class))).thenAnswer(c->{
+            UserAddonGrantEntity g=c.getArgument(0);g.setId(100L);children.add(g);return 1;});
+        when(userAddonGrantMapper.selectList(any(Wrapper.class))).thenAnswer(c->{
+            var q=(com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<?>)c.getArgument(0);
+            String sql=q.getSqlSegment();
+            if(sql.contains("migration_key")) return children.stream().filter(g->Long.valueOf(7).equals(g.getSourceOrderId())
+                && g.getMigrationKey()!=null&&g.getMigrationKey().startsWith("task-return:99:")).toList();
+            if(q.getParamNameValuePairs().values().contains("paused"))return List.of(original);
+            return children.stream().filter(g->"active".equals(g.getStatus())).toList();
+        });
+        when(quotaLedgerMapper.insert(any(QuotaLedgerEntity.class))).thenAnswer(c->{
+            QuotaLedgerEntity row=c.getArgument(0);row.setId(600L);return 1;});
+        org.mockito.Mockito.lenient().when(quotaLedgerAllocationMapper.insert(any(QuotaLedgerAllocationEntity.class))).thenReturn(1);
+        var cash=new AddonGrantServiceImpl(null,userAddonGrantMapper,quotaLedgerMapper,userSubscriptionMapper);
+        Runnable resume=()->cash.resumeEligibleAt("user_1","sub_new","payment:resume",java.time.Instant.now());
+        if(resumeBeforeTaskFailure)resume.run();
+        serviceWithResolvedNow(now).refund(501L,"task_failed");
+        if(!resumeBeforeTaskFailure)resume.run();
+        assertEquals("expired",original.getStatus());assertEquals(1,children.size());
+        cash.adjustForRefund("pi_orig","refund_full",1200,1200);
+        assertEquals("refunded",original.getStatus());
+        assertEquals(0L,children.stream().filter(g->"active".equals(g.getStatus()))
+            .mapToLong(UserAddonGrantEntity::getRemainingAmount).sum(),"Unspent compensation survived full refund");
+    }
+
 }

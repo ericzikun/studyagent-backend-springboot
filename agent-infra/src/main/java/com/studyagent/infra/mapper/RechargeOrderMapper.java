@@ -61,4 +61,20 @@ public interface RechargeOrderMapper extends BaseMapper<RechargeOrderEntity> {
             ORDER BY id DESC LIMIT 1 FOR SHARE
             """)
     String selectCurrentGrantInvoiceId(@Param("userId") String userId, @Param("subscriptionId") String subscriptionId);
+
+    // Keep the failure reason and status usable by late payments and subsequent rechecks.
+    @org.apache.ibatis.annotations.Update("""
+            UPDATE recharge_orders
+               SET biz_context = JSON_SET(COALESCE(biz_context, JSON_OBJECT()), '$.initial_payment_review', #{reason}),
+                   updated_at = NOW()
+             WHERE id = #{id} AND BINARY clerk_user_id = BINARY #{user} AND BINARY stripe_session_id <=> BINARY #{session,jdbcType=VARCHAR}
+               AND status = #{expectedStatus}
+               AND order_type = 'subscription_initial' AND paid_at IS NULL
+               AND status IN ('pending','pending_checkout','checkout_created','failed','payment_failed')
+               AND (biz_context IS NULL OR JSON_TYPE(biz_context) = 'OBJECT')
+               AND JSON_EXTRACT(biz_context, '$.initial_payment_review') IS NULL
+            """)
+    int flagInitialCheckoutReview(@Param("id") Long id, @Param("user") String user,
+                                  @Param("session") String session, @Param("expectedStatus") String expectedStatus,
+                                  @Param("reason") String reason);
 }

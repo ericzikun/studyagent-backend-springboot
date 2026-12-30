@@ -77,6 +77,10 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -667,7 +671,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             RechargeOrderEntity order = rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
                     .eq(RechargeOrderEntity::getOrderNo, active.getOrderNo())
                     .eq(RechargeOrderEntity::getClerkUserId, user).last("LIMIT 1"));
-            return recoveryCheckoutResult(user, id, current, plan, quote, active, order, command.resumeToken());
+            return recoveryCheckoutResult(user, id, current, plan, active, order, command.resumeToken());
         }
         Instant expires = Instant.now().plusSeconds(31 * 60);
         if (summary.deadlineAt() == null) throw new BillingDomainException("PAYMENT_PROCESSING", "Recovery deadline is being verified");
@@ -695,11 +699,11 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         var saved = paymentRecoveryService.replacement(user, reservation.orderNo());
         if (saved != null && "CANCELED".equals(saved.getState()) && !hasText(saved.getCheckoutSessionId()))
             throw new BillingDomainException("STRIPE_ERROR", "Checkout was not created. Refresh your subscription before trying again.");
-        return recoveryCheckoutResult(user, id, current, plan, quote, saved, order, command.resumeToken());
+        return recoveryCheckoutResult(user, id, current, plan, saved, order, command.resumeToken());
     }
 
     private CheckoutSessionResult recoveryCheckoutResult(String user, long id, UserSubscriptionEntity current,
-            SubscriptionPlanEntity plan, BillingQuote quote,
+            SubscriptionPlanEntity plan,
             com.studyagent.infra.entity.SubscriptionRecoveryReplacementEntity replacement, RechargeOrderEntity order, String resumeToken) {
         if (replacement == null || !"OPEN".equals(replacement.getState()) || !hasText(replacement.getCheckoutSessionId()))
             throw new BillingDomainException("PAYMENT_PROCESSING", "Checkout creation is being verified");
@@ -713,9 +717,16 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 || !current.getStripeCustomerId().equals(session.getCustomer())
                 || session.getExpiresAt() == null || session.getExpiresAt() <= Instant.now().getEpochSecond() || !hasText(session.getUrl()))
             throw new BillingDomainException("PAYMENT_PROCESSING", "Checkout status must be verified");
+        // The request already confirmed the current price. Reconfirming it cannot
+        // change an existing Checkout. Keep its reservation until an explicit exit.
         if (order == null || !"subscription_replacement".equals(order.getOrderType())
+                || !replacement.getOrderNo().equals(order.getOrderNo())
+                || !replacement.getCheckoutSessionId().equals(session.getId())
+                || (hasText(order.getStripeSessionId()) && !session.getId().equals(order.getStripeSessionId()))
+                || !plan.getPlanCode().equals(metadata.get("plan_code"))
+                || !plan.getPlanCode().equals(order.getTargetPlanCode())
                 || !matchesCheckoutSnapshot(session, order, plan.getPriceCents(), plan.getCurrency(), plan.getStripePriceId()))
-            throw new com.studyagent.service.domain.billing.BillingPricingException("PRICING_QUOTE_CHANGED", quote);
+            throw new BillingDomainException("PAYMENT_PROCESSING", "Refresh the existing replacement checkout");
         try {
             paymentRecoveryService.assertReplacementEligible(user, id);
         } catch (BillingDomainException noLongerEligible) {
@@ -966,7 +977,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             assertIntroTrialEligible(userSubscription, userSubscription.getStripeCustomerId());
         }
         CheckoutSessionResult reusableCheckout = findReusableInitialCheckout(
-                clerkUserId, planCode, plan, resumeToken, orderType);
+                clerkUserId, planCode, plan, resumeToken, orderType, InitialCheckoutMode.CREATE, userSubscription.getStripeCustomerId());
         if (reusableCheckout != null) {
             return reusableCheckout;
         }
@@ -1144,17 +1155,8 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             String planCode,
             SubscriptionPlanEntity plan,
             String resumeToken,
-            String orderType) {
-        return findReusableInitialCheckout(clerkUserId, planCode, plan, resumeToken, orderType, InitialCheckoutMode.CREATE);
-    }
-
-    private CheckoutSessionResult findReusableInitialCheckout(
-            String clerkUserId,
-            String planCode,
-            SubscriptionPlanEntity plan,
-            String resumeToken,
             String orderType,
-            InitialCheckoutMode mode) {
+            InitialCheckoutMode mode, String lockedCustomer) {
         // Resuming a real payment needs a locked read but cannot close another page.
         boolean expireWhenUnusable = mode == InitialCheckoutMode.CREATE;
         var pendingOrders = membershipCheckoutOrders(rechargeOrderMapper, clerkUserId, mode != InitialCheckoutMode.QUOTE);
@@ -1162,11 +1164,21 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         Map<Long, Session> toClose = new LinkedHashMap<>();
         try {
             for (var order : pendingOrders) {
-                if (!hasText(order.getStripeSessionId()) || !clerkUserId.equals(order.getClerkUserId())) {
+                if (!clerkUserId.equals(order.getClerkUserId())) throw initialPaymentPending();
+                boolean formalPurchase = expireWhenUnusable && "subscription_initial".equals(orderType)
+                        && "subscription_initial".equals(order.getOrderType());
+                if (!hasText(order.getStripeSessionId())) {
+                    if (formalPurchase) recordInitialReviewAfterRollback(order, InitialPaymentCheck.Result.MISSING_SESSION);
                     throw initialPaymentPending();
                 }
-                Session session = retrieveStripeCheckoutSession(order.getStripeSessionId());
-                verifyUnpaidCheckout(order, session);
+                Session session;
+                if (formalPurchase) {
+                    session = inspectInitialCheckout(order, lockedCustomer);
+                    if (session == null) continue; // Confirmed terminal, never reuse or expire remotely.
+                } else {
+                    session = retrieveStripeCheckoutSession(order.getStripeSessionId());
+                    verifyUnpaidCheckout(order, session);
+                }
                 if ("expired".equals(session.getStatus())) {
                     if (expireWhenUnusable) toClose.put(order.getId(), session);
                     continue;
@@ -1204,6 +1216,94 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 .build();
     }
 
+    InitialPaymentHistory initialPaymentHistory(String invoice) throws StripeException {
+        return InitialPaymentHistory.Reader.retrieve(invoice);
+    }
+
+    com.stripe.model.ChargeCollection initialPaymentCharges(String payment) throws StripeException {
+        return Charge.list(Map.of("payment_intent", payment, "limit", 100L));
+    }
+
+    boolean hasConflictingInitialReceipt(RechargeOrderEntity order, String subscription, String invoice, String payment) {
+        Long others = rechargeOrderMapper.selectCount(new LambdaQueryWrapper<RechargeOrderEntity>()
+                .ne(RechargeOrderEntity::getId, order.getId())
+                .and(q -> q.eq(RechargeOrderEntity::getStripeSessionId, order.getStripeSessionId())
+                        .or().eq(RechargeOrderEntity::getStripeSubscriptionId, subscription)
+                        .or().eq(RechargeOrderEntity::getStripeInvoiceId, invoice)
+                        .or().eq(RechargeOrderEntity::getStripePaymentIntentId, payment)));
+        return others == null || others != 0 || studyPaymentEvents.hasInitialPaymentEvidence(
+                order.getStripeSessionId(), invoice, payment);
+    }
+
+    // The member and candidate orders are already locked. Do not release a different row or
+    // overwrite a receipt. The release rolls back with the replacement Checkout on any error.
+    Session inspectInitialCheckout(RechargeOrderEntity order, String customer) {
+        InitialPaymentCheck.Result result;
+        try {
+            var page = retrieveStripeCheckoutSession(order.getStripeSessionId());
+            if (page == null) {
+                result = InitialPaymentCheck.Result.LOOKUP_FAILED;
+            } else if ("complete".equals(page.getStatus()) && "unpaid".equals(page.getPaymentStatus())) {
+                result = InitialPaymentCheck.verify(this, order, page, customer);
+            } else {
+                try {
+                    verifyUnpaidCheckout(order, page);
+                } catch (BillingDomainException blocked) {
+                    recordInitialReviewAfterRollback(order, InitialPaymentCheck.Result.IDENTITY);
+                    throw blocked;
+                }
+                return page;
+            }
+        } catch (StripeException | com.google.gson.JsonParseException e) {
+            log.warn("Cannot verify initial payment order={} error={}", order.getId(), e.getClass().getSimpleName());
+            result = InitialPaymentCheck.Result.LOOKUP_FAILED;
+        }
+        if (result != InitialPaymentCheck.Result.FAILED_FINAL) {
+            if (result != InitialPaymentCheck.Result.STILL_PENDING) {
+                recordInitialReviewAfterRollback(order, result);
+            }
+            throw initialPaymentPending();
+        }
+        int changed = rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getId, order.getId())
+                .eq(RechargeOrderEntity::getClerkUserId, order.getClerkUserId())
+                .eq(RechargeOrderEntity::getOrderType, "subscription_initial")
+                .eq(RechargeOrderEntity::getStripeSessionId, order.getStripeSessionId())
+                .eq(RechargeOrderEntity::getStatus, order.getStatus())
+                .isNull(RechargeOrderEntity::getPaidAt)
+                .set(RechargeOrderEntity::getStatus, "checkout_expired")
+                .set(RechargeOrderEntity::getFailureReason, InitialPaymentCheck.RELEASE_REASON)
+                .set(RechargeOrderEntity::getUpdatedAt, LocalDateTime.now()));
+        if (changed != 1) throw initialPaymentPending();
+        return null;
+    }
+
+    // The rejected purchase rolls back. Wait for its order lock to be released before
+    // storing a single review marker, without suppressing a later successful webhook.
+    private void recordInitialReviewAfterRollback(RechargeOrderEntity order, InitialPaymentCheck.Result reason) {
+        if (!TransactionSynchronizationManager.isSynchronizationActive() || transactionManager == null) {
+            log.warn("Initial checkout requires review order={} reason={}", order.getId(), reason);
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override public void afterCompletion(int status) {
+                if (status != STATUS_ROLLED_BACK) return;
+                var tx = new TransactionTemplate(transactionManager);
+                tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+                try {
+                    tx.executeWithoutResult(s -> {
+                        if (rechargeOrderMapper.flagInitialCheckoutReview(order.getId(), order.getClerkUserId(),
+                                order.getStripeSessionId(), order.getStatus(), reason.name()) == 1) {
+                            log.warn("Initial checkout requires review order={} reason={}", order.getId(), reason);
+                        }
+                    });
+                } catch (RuntimeException failure) {
+                    log.error("Initial checkout review persist failed order={} reason={}", order.getId(), reason, failure);
+                }
+            }
+        });
+    }
+
     private BillingDomainException initialPaymentPending() {
         return new BillingDomainException("SUBSCRIPTION_CHANGE_PENDING",
                 "The existing subscription payment must be verified first");
@@ -1227,7 +1327,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             orderType = "subscription_initial";
         }
         return findReusableInitialCheckout(
-                clerkUserId, pricedPlan.getPlanCode(), pricedPlan, resumeToken, orderType, mode);
+                clerkUserId, pricedPlan.getPlanCode(), pricedPlan, resumeToken, orderType, mode, null);
     }
 
     private boolean isIncompleteSubscription(UserSubscriptionEntity subscription) {
@@ -2335,7 +2435,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 planCode,
                 plan,
                 resumeToken,
-                IntroTrialPlans.ORDER_TYPE_PRO_TRIAL_ONCE);
+                IntroTrialPlans.ORDER_TYPE_PRO_TRIAL_ONCE, InitialCheckoutMode.CREATE, userSubscription.getStripeCustomerId());
         if (reusableCheckout != null) {
             return reusableCheckout;
         }

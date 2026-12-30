@@ -254,6 +254,7 @@ public class StripeBillingWebhookService {
             if (paymentRecoveryService == null || !paymentRecoveryService.tryProcessEvent(event)) {
                 VerifiedRefund refund = prepareRefund(event);
                 DisputeReceipt dispute = event.getType().startsWith("charge.dispute.") ? verifyDisputeDelivery(event) : null;
+                verifySimulationPayment(event);
                 var verifiedPayment = verifyUnissuedPayment(event);
                 TransactionTemplate transaction = new TransactionTemplate(transactionManager);
                 if (refund != null || event.getType().startsWith("charge.dispute.")
@@ -282,10 +283,18 @@ public class StripeBillingWebhookService {
                                 needed.subscriptionId, needed.invoiceId, needed.payment))
                             throw new ReviewRequiredException("Study Pass binding changed: " + needed.invoiceId);
                     });
+                } catch (NeedFinalPaymentCheck needed) {
+                    // The invoice acquired a payment while waiting for the membership lock.
+                    // Roll back, check that exact receipt outside the transaction and bind
+                    // the second pass to it. A second change cannot authorize a grant.
+                    CheckedInvoice checked = needed.receipt;
+                    verifyNoRefund(checked.invoice(), checked.payment());
+                    transaction.executeWithoutResult(status ->
+                            handle(event, subscription -> checkProjection(subscription, null), checked, dispute));
                 } catch (NeedInvoiceCheck needed) {
                     // No external mutation precedes this signal. Release the user lock
                     // for the Stripe read, then re-lock and compare the actual invoice.
-                    var checked = checkRemoteInvoice(needed.invoice, needed.subscription);
+                    var checked = checkRemoteInvoice(needed.invoice, needed.subscription, true);
                     transaction.executeWithoutResult(status ->
                             handle(event, subscription -> checkProjection(subscription, checked), verifiedPayment, dispute));
                 }
@@ -371,6 +380,7 @@ public class StripeBillingWebhookService {
                             || (hasText(invoice.getCurrency()) && !invoice.getCurrency().equalsIgnoreCase(settled.getCurrency()))) {
                         throw new ReviewRequiredException("Conflicting settled invoice: " + invoice.getId());
                     }
+                    rejectLostCashEvidence(settled, invoice.getAmountPaid(), invoice.getPaymentIntent());
                     handleInvoicePaid(settled, subscriptionId, event.getCreated(), settled.getRawJsonObject(), verifiedPayment);
                 } else {
                     handleInvoicePaid(invoice, subscriptionId, event.getCreated(), raw, verifiedPayment);
@@ -820,7 +830,27 @@ public class StripeBillingWebhookService {
                 .build());
     }
 
-    private record CheckedInvoice(String invoice, String subscription, String payment) {}
+    private record CheckedInvoice(String invoice, String subscription, String payment,
+                                  Long amountPaid, String customer, String currency, boolean unsettled) {
+        CheckedInvoice(String invoice, String subscription, String payment) {
+            this(invoice, subscription, payment, null, null, null, false);
+        }
+
+        // Capture immutable values, not the SDK object that a subsequent read may replace.
+        CheckedInvoice(Invoice receipt, String subscription, boolean unsettled) {
+            this(receipt.getId(), subscription, receipt.getPaymentIntent(), receipt.getAmountPaid(),
+                    receipt.getCustomer(), receipt.getCurrency(), unsettled);
+        }
+    }
+
+    private static final class NeedFinalPaymentCheck extends RuntimeException {
+        private final CheckedInvoice receipt;
+
+        NeedFinalPaymentCheck(CheckedInvoice receipt) {
+            super("Recheck final payment for invoice " + receipt.invoice());
+            this.receipt = receipt;
+        }
+    }
 
     private static final class NeedInvoiceCheck extends RuntimeException {
         final String invoice;
@@ -842,7 +872,8 @@ public class StripeBillingWebhookService {
         if (booked != null) {
             if (!live.getId().equals(booked.getStripeSubscriptionId()) || protectedInvoiceOrder(booked))
                 throw new ReviewRequiredException("Protected subscription invoice: " + id);
-            if ("completed".equals(booked.getStatus())) return;
+            if ("completed".equals(booked.getStatus()) && (hasText(booked.getStripePaymentIntentId())
+                    || Integer.valueOf(0).equals(booked.getPriceCents()))) return;
         }
         if (checked == null || !id.equals(checked.invoice()) || !live.getId().equals(checked.subscription()))
             throw new NeedInvoiceCheck(live);
@@ -850,17 +881,47 @@ public class StripeBillingWebhookService {
             throw new ReviewRequiredException("Refund during activation: " + id);
     }
 
-    private CheckedInvoice checkRemoteInvoice(String id, String subscription) {
+    private CheckedInvoice checkRemoteInvoice(String id, String subscription, boolean projection) {
         Invoice invoice = refundGateway.readInvoiceHeader(id);
         if (invoice == null) throw new IllegalStateException("Cannot verify invoice " + id);
         String actualSubscription = resolveInvoiceSubscriptionId(invoice);
         if (!id.equals(invoice.getId()) || (hasText(subscription) && !subscription.equals(actualSubscription)))
             throw new ReviewRequiredException("Mismatched invoice: " + id);
-        // A standalone invoice has no membership payment to verify.
-        if (!hasText(actualSubscription)) return null;
+        // A standalone invoice cannot authorize a later membership projection.
+        if (!hasText(actualSubscription)) return new CheckedInvoice(id, null, null, invoice.getAmountPaid(),
+                invoice.getCustomer(), invoice.getCurrency(), hasUnsettledEvidence(invoice));
         String pi = invoice.getPaymentIntent();
         if (hasText(pi)) verifyNoRefund(id, pi);
-        return new CheckedInvoice(id, actualSubscription, pi);
+        // A subscription/Checkout projection has no later invoice read to fill in missing cash proof.
+        else if (projection && invoice.getAmountPaid() != null && invoice.getAmountPaid() > 0)
+            throw new ReviewRequiredException("Unverified cash before subscription activation: " + id);
+        boolean unsettled = hasUnsettledEvidence(invoice)
+                || (Long.valueOf(0L).equals(invoice.getAmountPaid()) && !"paid".equals(invoice.getStatus()));
+        return new CheckedInvoice(invoice, actualSubscription, unsettled);
+    }
+
+    private void verifySimulationPayment(Event event) {
+        if (!"checkout.session.completed".equals(event.getType())
+                && !"checkout.session.async_payment_succeeded".equals(event.getType())) return;
+        var page = resolveRequired(event, Session.class);
+        var meta = page.getMetadata();
+        if (meta == null || !com.studyagent.infra.service.simulation.SimulationPassService.PURCHASE_TYPE
+                .equals(meta.get("purchase_type")) || !"paid".equals(page.getPaymentStatus())) return;
+        if (simulationPassService == null) throw new IllegalStateException("SimulationPassService unavailable");
+        String price = meta.get("stripe_price_id");
+        if (!hasText(price) && !meta.containsKey("checkout_attempt_id"))
+            price = simulationPassService.configuredPriceId();
+        String user = meta.get("clerk_user_id");
+        if (!hasText(user) || !user.equals(page.getClientReferenceId()) || !hasText(price)
+                || !com.studyagent.infra.service.simulation.SimulationPassService.PASS_CODE.equals(meta.get("pass_code"))
+                || !hasText(page.getId()) || !hasText(page.getPaymentIntent()) || !hasText(page.getCurrency())
+                || !"payment".equals(page.getMode()) || !"complete".equals(page.getStatus())
+                || page.getAmountTotal() == null || page.getAmountTotal() <= 0
+                || page.getAmountTotal() > Integer.MAX_VALUE)
+            throw new ReviewRequiredException("Incomplete Simulation Pass receipt: " + page.getId());
+        verifyNoRefund(page.getInvoice(), page.getPaymentIntent());
+        if (refundGateway.hasSimulationPaymentConflict(page, price))
+            throw new ReviewRequiredException("Conflicting Simulation Pass payment: " + page.getId());
     }
 
     private CheckedInvoice verifyUnissuedPayment(Event event) {
@@ -868,13 +929,27 @@ public class StripeBillingWebhookService {
         JsonObject raw = invoiceEventData(event);
         boolean invoicePayment = "invoice_payment.paid".equals(event.getType());
         String id = readString(raw, invoicePayment ? "invoice" : "id");
-        if (!hasText(id)) return null;
+        // Every paid delivery carries an explicit preflight result, even when the
+        // initial read did not require a check. A later positive grant must not
+        // acquire a subscription or an unverified payment from that earlier skip.
+        CheckedInvoice noGrant = new CheckedInvoice(id, null, null);
+        if (!hasText(id)) return noGrant;
         String subscription = invoicePayment ? null : resolveInvoiceSubscriptionId(raw);
-        if (!invoicePayment && (!hasText(subscription)
-                || (Long.valueOf(0L).equals(readLong(raw,"amount_paid")) && Long.valueOf(0L).equals(readLong(raw,"total"))))) return null;
+        if (!invoicePayment && !hasText(subscription)) return noGrant;
+        Long paid = readLong(raw, "amount_paid");
+        if (!invoicePayment && (paid == null || paid <= 0)) {
+            // A real zero-value technical invoice needs no extra remote lookup.
+            // A credit offset on a priced invoice must agree with the settled receipt,
+            // including when the event already names a payment.
+            if (Long.valueOf(0L).equals(paid) && Long.valueOf(0L).equals(readLong(raw, "total"))
+                    && !hasText(readString(raw, "payment_intent"))) return noGrant;
+            return checkRemoteInvoice(id, subscription, false);
+        }
         if (rechargeOrderMapper.selectCount(new LambdaQueryWrapper<RechargeOrderEntity>()
                 .eq(RechargeOrderEntity::getStripeInvoiceId, id)
-                .eq(RechargeOrderEntity::getStatus, "completed")) > 0) return null;
+                .eq(RechargeOrderEntity::getStatus, "completed")
+                .isNotNull(RechargeOrderEntity::getStripePaymentIntentId)
+                .ne(RechargeOrderEntity::getStripePaymentIntentId, "")) > 0) return noGrant;
         String pi = invoicePayment ? null : readString(raw, "payment_intent");
         if (hasText(pi)) {
             verifyNoRefund(id, pi);
@@ -882,10 +957,7 @@ public class StripeBillingWebhookService {
         }
         // A legacy event may be open and omit its PI. A later paid snapshot
         // must not acquire a payment we never checked for refunds.
-        if (invoicePayment || hasText(readString(raw, "parent", "subscription_details","subscription"))
-                || "subscription_update".equals(readString(raw, "billing_reason")))
-            return checkRemoteInvoice(id, subscription);
-        return null;
+        return checkRemoteInvoice(id, subscription, false);
     }
 
     private void verifyNoRefund(String id, String pi) {
@@ -1120,14 +1192,20 @@ public class StripeBillingWebhookService {
             return;
         }
         var settled = readSettledInvoice(invoiceId);
-        if (isSubscriptionUpdateBillingReason(settled) && settled.getAmountPaid() != null && settled.getAmountPaid() > 0) {
-            var raw = invoiceEventData(event);
-            String expanded = readString(raw, "payment", "payment_intent", "id");
-            String notified = expanded != null ? expanded : readString(raw, "payment", "payment_intent");
-            if (hasText(notified) && !notified.equals(settled.getPaymentIntent()))
-                throw new ReviewRequiredException("Conflicting invoice payment: " + invoiceId);
-        }
+        var raw = invoiceEventData(event);
+        String expanded = readString(raw, "payment", "payment_intent", "id");
+        String notified = expanded != null ? expanded : readString(raw, "payment", "payment_intent");
+        rejectLostCashEvidence(settled, readLong(raw, "amount_paid"), notified);
+        if (hasText(notified) && !notified.equals(settled.getPaymentIntent()))
+            throw new ReviewRequiredException("Conflicting invoice payment: " + invoiceId);
         handleInvoicePaid(settled, null, event.getCreated(), settled.getRawJsonObject(), verifiedPayment);
+    }
+
+    // An allocation or a partial snapshot need not equal the whole invoice, but
+    // positive payment evidence cannot disappear into a zero-cash settlement.
+    private void rejectLostCashEvidence(Invoice settled, Long amount, String payment) {
+        if (Long.valueOf(0L).equals(settled.getAmountPaid()) && ((amount != null && amount > 0) || hasText(payment)))
+            throw new ReviewRequiredException("Payment evidence conflicts with zero settlement: " + settled.getId());
     }
 
     private boolean hasUnsettledEvidence(Invoice invoice) {
@@ -1171,7 +1249,17 @@ public class StripeBillingWebhookService {
             if (simulationPassService == null) {
                 throw new IllegalStateException("SimulationPassService unavailable for pass fulfill");
             }
+            // Recheck local events that may have arrived while Stripe was being queried.
+            if (!hasText(session.getPaymentIntent())
+                    || webhookEventMapper.hasInvoiceRefund(session.getInvoice(), session.getPaymentIntent())
+                    || webhookEventMapper.hasPaymentDispute(session.getPaymentIntent()))
+                throw new ReviewRequiredException("Simulation Pass reversal before grant: " + session.getId());
             simulationPassService.fulfillCheckout(clerkUserId, session);
+            // Under READ COMMITTED a reversal can arrive during fulfillment or while
+            // waiting for the checkout attempt. Roll back the grant and release together.
+            if (webhookEventMapper.hasInvoiceRefund(session.getInvoice(), session.getPaymentIntent())
+                    || webhookEventMapper.hasPaymentDispute(session.getPaymentIntent()))
+                throw new ReviewRequiredException("Simulation Pass reversal during grant: " + session.getId());
             return;
         }
         if (IntroTrialPlans.PURCHASE_TYPE_PRO_TRIAL_ONCE.equals(purchaseType)) {
@@ -2506,6 +2594,7 @@ public class StripeBillingWebhookService {
             log.info("Paid invoice has no subscription, ignored: invoice={}", invoice.getId());
             return;
         }
+        verifyInvoiceAmount(invoice, subscriptionId, verifiedPayment);
         // Match subscription.updated: a cancellation can commit while we wait
         // for the user row. Never project a pre-lock Stripe snapshot over it.
         UserSubscriptionEntity bound = userSubscriptionMapper.selectByStripeSubscriptionId(subscriptionId);
@@ -2533,8 +2622,23 @@ public class StripeBillingWebhookService {
         if (!sameBinding && isEndedSubscription(subscription)) return;
         boolean conflict = (bound != null && !sameBinding)
                 || shouldIgnorePaidInvoiceSync(existing, subscriptionId, eventCreatedEpoch);
-        boolean repurchase = conflict && bound == null && !sameBinding
+        boolean repurchaseCandidate = conflict && bound == null && !sameBinding
                 && isRepurchaseInvoice(existing, subscription, invoice, rawInvoice, eventCreatedEpoch);
+        if (repurchaseCandidate && "incomplete".equals(subscription.getStatus())) {
+            // The old contract is terminal. Only defer a verifiable new Checkout.
+            // On retry the active path still verifies the actual plan and original order.
+            String planCode = subscription.getMetadata().get("plan_code");
+            if (!hasText(planCode) || hasText(existing.getPendingPlanCode())
+                    || hasText(existing.getPendingUpgradeOrderNo())
+                    || hasText(existing.getStripeScheduleId())
+                    || hasOpenSubscriptionDispute(clerkUserId, subscriptionId))
+                throw new ReviewRequiredException("Cannot verify pending repurchase: " + invoice.getId());
+            var order = initialCheckoutOrder(invoice, subscription, clerkUserId, planCode, null, true);
+            if (order == null || hasText(order.getStripeInvoiceId()))
+                throw new ReviewRequiredException("Cannot verify new Checkout for invoice: " + invoice.getId());
+            throw new IllegalStateException("Paid invoice awaiting subscription activation: " + invoice.getId());
+        }
+        boolean repurchase = repurchaseCandidate && BillingEntitlementPolicy.allowsPlanRefresh(subscription.getStatus());
         if (conflict && !repurchase) {
             // A paid, non-terminal contract in conflict with our row is not proof of a replay.
             if (!isEndedSubscription(subscription) && invoice.getAmountPaid() != null && invoice.getAmountPaid() > 0) {
@@ -2587,15 +2691,30 @@ public class StripeBillingWebhookService {
         if (protectedInvoiceOrder(existingInvoiceOrder)) return;
         if (existingInvoiceOrder == null || !"completed".equals(existingInvoiceOrder.getStatus())
                 || !hasText(existingInvoiceOrder.getStripePaymentIntentId())) {
-            resolveInvoicePaymentReference(invoice, rawInvoice, subscriptionId);
+            resolveInvoicePaymentReference(invoice, rawInvoice, subscriptionId, verifiedPayment);
         }
         verifyInvoiceBinding(existingInvoiceOrder, invoice, clerkUserId, subscriptionId);
         if ((existingInvoiceOrder == null || !"completed".equals(existingInvoiceOrder.getStatus()))
-                && invoice.getAmountPaid() != null && invoice.getAmountPaid() > 0
-                && webhookEventMapper.hasInvoiceRefund(invoice.getId(), invoice.getPaymentIntent())) {
-            throw new ReviewRequiredException("Refund before invoice grant: " + invoice.getId());
+                && invoice.getAmountPaid() != null && invoice.getAmountPaid() > 0) {
+            if (webhookEventMapper.hasInvoiceRefund(invoice.getId(), invoice.getPaymentIntent()))
+                throw new ReviewRequiredException("Refund before invoice grant: " + invoice.getId());
         }
         verifyInitialBackfill(existingInvoiceOrder,invoice,subscription);
+        // Completed historical invoices can acquire their first PI long after fulfillment.
+        // Reconcile it before any early return or quota projection, without re-granting.
+        boolean firstBinding = verifiedPayment != null && existingInvoiceOrder != null
+                && "completed".equals(existingInvoiceOrder.getStatus())
+                && !hasText(existingInvoiceOrder.getStripePaymentIntentId())
+                && (hasText(invoice.getPaymentIntent()) || (invoice.getAmountPaid() != null && invoice.getAmountPaid() > 0));
+        if (firstBinding) {
+            String payment = invoice.getPaymentIntent();
+            if (!hasText(payment) || invoice.getAmountPaid() == null || invoice.getAmountPaid() <= 0
+                    || existingInvoiceOrder.getPriceCents() == null
+                    || invoice.getAmountPaid().longValue() != existingInvoiceOrder.getPriceCents().longValue()
+                    || webhookEventMapper.hasInvoiceRefund(invoice.getId(), payment))
+                throw new ReviewRequiredException("Unverified completed invoice payment: " + invoice.getId());
+            verifyGrantReceipt(invoice, subscriptionId, verifiedPayment);
+        }
         Long invoiceStart = resolveInvoicePeriodStart(invoice);
         Long currentStart = resolveSubscriptionPeriodStart(subscription);
         // Replays of a settled renewal must not project the period of a leading credit
@@ -2719,6 +2838,11 @@ public class StripeBillingWebhookService {
             periodStartEpoch = currentStart;
         }
 
+        // Keep the existing historical upgrade and current-grant checks above.
+        if (firstBinding) {
+            backfillInvoiceIntent(existingInvoiceOrder, invoice);
+            return;
+        }
         if ("subscription_create".equals(invoice.getBillingReason())) {
             selectedInitialOrder = initialCheckoutOrder(invoice, subscription, clerkUserId,
                     plan.getPlanCode(), existingInvoiceOrder, repurchase);
@@ -2734,6 +2858,11 @@ public class StripeBillingWebhookService {
             throw new ReviewRequiredException("Cannot verify new Checkout for invoice: " + invoice.getId());
         }
 
+        if ((existingInvoiceOrder == null || !"completed".equals(existingInvoiceOrder.getStatus()))
+                && invoice.getAmountPaid() != null && invoice.getAmountPaid() > 0) {
+            verifyGrantReceipt(invoice, subscriptionId, verifiedPayment);
+        }
+
         // Old technical updates belong to Checkout even when the live tier has since dropped.
         if (downgrade) {
             requireScheduledDowngrade(existing, plan, subscription, invoice, rawInvoice);
@@ -2745,7 +2874,11 @@ public class StripeBillingWebhookService {
                 && !IntroTrialPlans.isIntroTrialPlan(plan.getPlanCode(), plan.getOfferKind())
                 ? periodStart.atZone(ZoneOffset.UTC).plusMonths(1).toInstant()
                 : instant(periodEndEpoch);
-        if (!shouldApplyQuotaGrantForInvoice(upgrade, matchingManualUpgradeOrder)) {
+        if (wasBackfilled(existingInvoiceOrder)) {
+            // Historical receipts can predate the quota ledger. Only the contract
+            // may be synced on subsequent deliveries of a backfilled invoice.
+            log.debug("Skip quota for backfilled invoice {}", invoice.getId());
+        } else if (!shouldApplyQuotaGrantForInvoice(upgrade, matchingManualUpgradeOrder)) {
             log.info("Skip duplicate manual-upgrade quota grant for invoice={}, subscription={}, orderNo={}",
                     invoice.getId(),
                     subscriptionId,
@@ -2870,6 +3003,10 @@ public class StripeBillingWebhookService {
                 new LambdaQueryWrapper<RechargeOrderEntity>()
                         .eq(RechargeOrderEntity::getStripeInvoiceId, invoice.getId())
                         .last("LIMIT 1"));
+        // A delayed failure or authentication request cannot reopen a verified terminal first invoice.
+        if (order != null && "subscription_initial".equals(order.getOrderType())
+                && "checkout_expired".equals(order.getStatus())
+                && InitialPaymentCheck.RELEASE_REASON.equals(order.getFailureReason())) return;
         // A decline or authentication request can precede Checkout completion. Keep
         // the event, but never assign an invoice to a guessed pending order.
         if (protectedInvoiceOrder(order) || (order != null && "completed".equals(order.getStatus()))) return;
@@ -2878,6 +3015,10 @@ public class StripeBillingWebhookService {
             rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
                     .eq(RechargeOrderEntity::getId, order.getId())
                     .notIn(RechargeOrderEntity::getStatus, "refunded", "partially_refunded", "review_required", "completed")
+                    .and("subscription_initial".equals(order.getOrderType()), q -> q
+                            .ne(RechargeOrderEntity::getStatus, "checkout_expired")
+                            .or().isNull(RechargeOrderEntity::getFailureReason)
+                            .or().ne(RechargeOrderEntity::getFailureReason, InitialPaymentCheck.RELEASE_REASON))
                     .eq(RechargeOrderEntity::getStripeInvoiceId, invoice.getId())
                     .eq(RechargeOrderEntity::getStripeSubscriptionId, subscriptionId)
                     .set(hasText(invoice.getPaymentIntent()), RechargeOrderEntity::getStripePaymentIntentId, invoice.getPaymentIntent())
@@ -3781,7 +3922,8 @@ public class StripeBillingWebhookService {
         if (current == null || current.getPaymentRecoveryId() != null
                 || !("canceled".equals(current.getStatus()) || "incomplete_expired".equals(current.getStatus()))
                 || !"subscription_create".equals(invoice.getBillingReason())
-                || !BillingEntitlementPolicy.allowsPlanRefresh(subscription.getStatus())
+                || (!BillingEntitlementPolicy.allowsPlanRefresh(subscription.getStatus())
+                    && !"incomplete".equals(subscription.getStatus()))
                 || invoice.getAmountPaid() == null || invoice.getAmountPaid() <= 0
                 || !hasText(invoice.getId()) || !invoice.getId().equals(subscription.getLatestInvoice())
                 || !hasText(invoice.getCustomer()) || !invoice.getCustomer().equals(current.getStripeCustomerId())
@@ -3944,12 +4086,51 @@ public class StripeBillingWebhookService {
                 .contains(Objects.toString(order.getStatus(), ""));
     }
 
+    private void verifyInvoiceAmount(Invoice invoice, String subscription, CheckedInvoice checked) {
+        if (checked == null) return;
+        // Do not compare an open invoice's partial amount with a later full settlement.
+        // Retry from a fresh header rather than turning this transient state into review.
+        if (checked.unsettled())
+            throw new IllegalStateException("Awaiting full settlement of invoice: " + invoice.getId());
+        Long amount = invoice.getAmountPaid();
+        if (amount == null || amount < 0 || amount > Integer.MAX_VALUE
+                || (checked.amountPaid() != null && !amount.equals(checked.amountPaid())))
+            throw new ReviewRequiredException("Missing or conflicting invoice amount: " + invoice.getId());
+        if (amount != 0) return;
+        if (hasText(invoice.getPaymentIntent()) || hasText(checked.payment()))
+            throw new ReviewRequiredException("Unexpected payment on zero-cash invoice: " + invoice.getId());
+        if (Long.valueOf(0L).equals(invoice.getTotal())) return;
+        if (!amount.equals(checked.amountPaid()) || !Objects.equals(invoice.getId(), checked.invoice())
+                || !subscription.equals(checked.subscription()) || !hasText(invoice.getCustomer())
+                || !invoice.getCustomer().equals(checked.customer()) || !hasText(invoice.getCurrency())
+                || !invoice.getCurrency().equalsIgnoreCase(checked.currency()))
+            throw new ReviewRequiredException("Unverified zero-cash invoice: " + invoice.getId());
+    }
+
+    private void verifyGrantReceipt(Invoice invoice, String subscription, CheckedInvoice checked) {
+        // A failed attempt can leave an intent on the order. Only the settled
+        // invoice can identify the payment; local fields can only veto a mismatch.
+        String payment = invoice.getPaymentIntent();
+        String id = invoice.getId();
+        if (checked != null && (!Objects.equals(id, checked.invoice())
+                || !Objects.equals(subscription, checked.subscription())
+                || hasText(checked.payment()) && !checked.payment().equals(payment)))
+            throw new ReviewRequiredException("Payment changed before invoice grant: " + id);
+        if (hasText(payment) && (checked == null || !hasText(checked.payment())))
+            throw new NeedFinalPaymentCheck(new CheckedInvoice(invoice, subscription, false));
+        // A balance offset only explains the discount. Any positive remainder still
+        // needs an independently checked payment. Pure credit has no cash grant check.
+        if (checked != null && !hasText(payment))
+            throw new ReviewRequiredException("Unverified positive invoice payment: " + id);
+    }
+
     // Clover no longer carries the legacy top-level payment_intent in invoice events.
     // Read the exact invoice using the SDK's pinned version, without replacing the event's
     // original lines, price or period with a newer snapshot.
-    private void resolveInvoicePaymentReference(Invoice invoice, JsonObject raw, String subscriptionId) {
+    private void resolveInvoicePaymentReference(Invoice invoice, JsonObject raw, String subscriptionId, CheckedInvoice checked) {
         if (hasText(invoice.getPaymentIntent()) || invoice.getAmountPaid() == null || invoice.getAmountPaid() <= 0
-                || !hasText(readString(raw, "parent", "subscription_details", "subscription"))) return;
+                || ((checked == null || !hasText(checked.subscription()))
+                    && !hasText(readString(raw, "parent", "subscription_details", "subscription")))) return;
         Invoice paid;
         try {
             paid = retrieveStripeInvoice(invoice.getId());
@@ -4052,6 +4233,12 @@ public class StripeBillingWebhookService {
                         .contains(Objects.toString(order.getStatus(), ""))) {
             throw new ReviewRequiredException("Conflicting initial order for invoice: " + invoice.getId());
         }
+        if (!hasText(invoice.getPaymentIntent()) && hasText(session.getPaymentIntent())
+                && invoice.getAmountPaid() != null && invoice.getAmountPaid() > 0) {
+            // The session can expose a conflicting receipt, but it cannot by itself
+            // identify the payment that settled this invoice.
+            throw new ReviewRequiredException("Missing invoice payment for Checkout: " + invoice.getId());
+        }
         verifyInvoiceIntent(order, invoice);
         return order;
     }
@@ -4119,14 +4306,28 @@ public class StripeBillingWebhookService {
         }
     }
 
+    private boolean wasBackfilled(RechargeOrderEntity order) {
+        return order != null && "completed".equals(order.getStatus()) && hasText(order.getBizContext())
+                && order.getBizContext().contains("invoice_pi_backfilled")
+                && "1".equals(readString(com.google.gson.JsonParser.parseString(order.getBizContext())
+                        .getAsJsonObject(), "invoice_pi_backfilled"));
+    }
+
     private void backfillInvoiceIntent(RechargeOrderEntity order, Invoice invoice) {
         if (hasText(order.getStripePaymentIntentId()) || !hasText(invoice.getPaymentIntent())) return;
-        rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
+        int changed = rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
                 .eq(RechargeOrderEntity::getId, order.getId())
+                .eq(RechargeOrderEntity::getStatus, "completed")
                 .eq(RechargeOrderEntity::getStripeInvoiceId, invoice.getId())
-                .isNull(RechargeOrderEntity::getStripePaymentIntentId)
+                .isNull(order.getStripePaymentIntentId() == null, RechargeOrderEntity::getStripePaymentIntentId)
+                .eq(order.getStripePaymentIntentId() != null, RechargeOrderEntity::getStripePaymentIntentId,
+                        order.getStripePaymentIntentId())
+                .and(q -> q.isNull(RechargeOrderEntity::getBizContext).or().apply("JSON_TYPE(biz_context) = 'OBJECT'"))
+                .setSql("biz_context = JSON_SET(COALESCE(biz_context, JSON_OBJECT()), '$.invoice_pi_backfilled', 1)")
                 .set(RechargeOrderEntity::getStripePaymentIntentId, invoice.getPaymentIntent())
                 .set(RechargeOrderEntity::getUpdatedAt, LocalDateTime.now()));
+        if (changed != 1)
+            throw new ReviewRequiredException("Invoice changed during payment backfill: " + invoice.getId());
     }
 
     private void completeSubscriptionOrder(RechargeOrderEntity order, Invoice invoice, String subscriptionId) {

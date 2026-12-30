@@ -590,7 +590,32 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 || !("month".equals(plan.getBillingInterval()) || "year".equals(plan.getBillingInterval()))) {
             throw new BillingDomainException("PRICING_NOT_ELIGIBLE", "Choose a current formal subscription plan");
         }
-        SubscriptionPlanEntity selected = pricedPlanForSale(plan, true);
+        return plan;
+    }
+
+    private SubscriptionPlanEntity priceReplacement(SubscriptionPlanEntity plan, UserSubscriptionEntity current,
+                                                      PaymentRecoverySummary summary) {
+        String currency = summary == null ? null : summary.currency();
+        if (currency == null || !currency.matches("[a-zA-Z]{3}")
+                || (hasText(current.getCurrency()) && !currency.equalsIgnoreCase(current.getCurrency())))
+            throw BillingPricingService.unavailable("Cannot verify the original subscription currency");
+        // Reuse the existing contract price registry. Legacy contracts also require a live price lookup,
+        // even when new-purchase regional pricing is disabled.
+        SubscriptionPlanEntity selected = zonePricing.memberSelection(current, plan.getPlanCode(),
+                        ZonePricingSelectionService.KIND_SUBSCRIPTION_PLAN)
+                .map(selection -> applyPlanSelection(plan, selection))
+                .orElseGet(() -> {
+                    if (!hasText(plan.getStripePriceId()))
+                        throw BillingPricingService.unavailable("Missing replacement price");
+                    SubscriptionPlanEntity copy = new SubscriptionPlanEntity();
+                    org.springframework.beans.BeanUtils.copyProperties(plan, copy);
+                    copy.setCurrency(currency.toLowerCase(java.util.Locale.ROOT));
+                    copy.setPriceCents(pricingService.amount(plan.getStripePriceId(), copy.getCurrency(), null, null,
+                            plan.getBillingInterval(), true, plan.getStripeProductId()));
+                    return copy;
+                });
+        if (!currency.equalsIgnoreCase(selected.getCurrency()) || selected.getPriceCents() == null || selected.getPriceCents() <= 0)
+            throw BillingPricingService.unavailable("Replacement price unavailable in subscription currency");
         if (!hasText(selected.getStripePriceId()))
             throw new BillingDomainException("PLAN_PRICE_NOT_CONFIGURED", "Stripe Price is not configured for the formal target");
         return selected;
@@ -609,7 +634,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         paymentRecoveryService.assertReplacementEligible(user, id);
         UserSubscriptionEntity current = findByUser(user);
         if (current == null) throw new BillingDomainException("BILLING_RECORD_NOT_FOUND", "Recovery record not found");
-        return recoveryReplacementQuote(user, id, plan, current);
+        return recoveryReplacementQuote(user, id, priceReplacement(plan, current, paymentRecoveryService.summary(user,id)), current);
     }
 
     @Override
@@ -628,6 +653,8 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         UserSubscriptionEntity current = findByUser(user);
         if (current == null || !hasText(current.getStripeCustomerId()))
             throw new BillingDomainException("STRIPE_CUSTOMER_NOT_FOUND", "Recovery billing customer is unavailable");
+        PaymentRecoverySummary summary = paymentRecoveryService.summary(user, id);
+        plan = priceReplacement(plan, current, summary);
         BillingQuote quote = recoveryReplacementQuote(user, id, plan, current);
         if (!hasText(command.quoteVersion()) || !hasText(command.expectedCurrency()) || command.expectedAmountCents() == null)
             throw new com.studyagent.service.domain.billing.BillingPricingException("PRICING_QUOTE_REQUIRED", quote);
@@ -642,7 +669,6 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                     .eq(RechargeOrderEntity::getClerkUserId, user).last("LIMIT 1"));
             return recoveryCheckoutResult(user, id, current, plan, quote, active, order, command.resumeToken());
         }
-        PaymentRecoverySummary summary = paymentRecoveryService.summary(user, id);
         Instant expires = Instant.now().plusSeconds(31 * 60);
         if (summary.deadlineAt() == null) throw new BillingDomainException("PAYMENT_PROCESSING", "Recovery deadline is being verified");
         Instant deadline = summary.deadlineAt().atZone(com.studyagent.common.datetime.DateTimeFormats.APP_ZONE).toInstant();
@@ -667,6 +693,8 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         var reservation = paymentRecoveryService.reserveReplacement(user, id, order, params, expires);
         paymentRecoveryService.runDueAction(reservation.actionId());
         var saved = paymentRecoveryService.replacement(user, reservation.orderNo());
+        if (saved != null && "CANCELED".equals(saved.getState()) && !hasText(saved.getCheckoutSessionId()))
+            throw new BillingDomainException("STRIPE_ERROR", "Checkout was not created. Refresh your subscription before trying again.");
         return recoveryCheckoutResult(user, id, current, plan, quote, saved, order, command.resumeToken());
     }
 

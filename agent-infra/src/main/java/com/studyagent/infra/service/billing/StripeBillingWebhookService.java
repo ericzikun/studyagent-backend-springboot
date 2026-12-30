@@ -254,7 +254,7 @@ public class StripeBillingWebhookService {
             if (paymentRecoveryService == null || !paymentRecoveryService.tryProcessEvent(event)) {
                 VerifiedRefund refund = prepareRefund(event);
                 if (event.getType().startsWith("charge.dispute.")) verifyDisputeDelivery(event);
-                verifyUnissuedPayment(event);
+                var verifiedPayment = verifyUnissuedPayment(event);
                 TransactionTemplate transaction = new TransactionTemplate(transactionManager);
                 if (refund != null || event.getType().startsWith("charge.dispute.")
                         || "customer.subscription.updated".equals(event.getType())
@@ -271,7 +271,7 @@ public class StripeBillingWebhookService {
                 try {
                     transaction.executeWithoutResult(status -> {
                         if (refund != null) applyVerifiedRefund(event.getId(), refund);
-                        else handle(event, subscription -> checkProjection(subscription, null));
+                        else handle(event, subscription -> checkProjection(subscription, null), verifiedPayment);
                     });
                 } catch (BillingDomainServiceImpl.StudyPaymentCheckRequired needed) {
                     // The first transaction rolled back before granting or canceling anything.
@@ -287,7 +287,7 @@ public class StripeBillingWebhookService {
                     // for the Stripe read, then re-lock and compare the actual invoice.
                     var checked = checkRemoteInvoice(needed.invoice, needed.subscription);
                     transaction.executeWithoutResult(status ->
-                            handle(event, subscription -> checkProjection(subscription, checked)));
+                            handle(event, subscription -> checkProjection(subscription, checked), verifiedPayment));
                 }
             }
             return markSucceeded(row, attempt);
@@ -335,6 +335,10 @@ public class StripeBillingWebhookService {
     }
 
     private void handle(Event event, Consumer<Subscription> guard) {
+        handle(event, guard, null);
+    }
+
+    private void handle(Event event, Consumer<Subscription> guard, CheckedInvoice verifiedPayment) {
         switch (event.getType()) {
             case "checkout.session.completed", "checkout.session.async_payment_succeeded" -> handleCheckoutCompleted(
                     event.getId(), event.getType(), resolveRequired(event, Session.class), guard);
@@ -362,12 +366,12 @@ public class StripeBillingWebhookService {
                             || (hasText(invoice.getCurrency()) && !invoice.getCurrency().equalsIgnoreCase(settled.getCurrency()))) {
                         throw new ReviewRequiredException("Conflicting settled invoice: " + invoice.getId());
                     }
-                    handleInvoicePaid(settled, subscriptionId, event.getCreated());
+                    handleInvoicePaid(settled, subscriptionId, event.getCreated(), settled.getRawJsonObject(), verifiedPayment);
                 } else {
-                    handleInvoicePaid(invoice, subscriptionId, event.getCreated(), raw);
+                    handleInvoicePaid(invoice, subscriptionId, event.getCreated(), raw, verifiedPayment);
                 }
             }
-            case "invoice_payment.paid" -> handleInvoicePaymentPaid(event);
+            case "invoice_payment.paid" -> handleInvoicePaymentPaid(event, verifiedPayment);
             case "invoice.payment_failed", "invoice.payment_action_required" ->
                     handleInvoiceFailed(
                             event.getId(),
@@ -831,29 +835,39 @@ public class StripeBillingWebhookService {
     private CheckedInvoice checkRemoteInvoice(String id, String subscription) {
         Invoice invoice = refundGateway.readInvoiceHeader(id);
         if (invoice == null) throw new IllegalStateException("Cannot verify invoice " + id);
-        if (!id.equals(invoice.getId()) || (hasText(subscription) && !subscription.equals(resolveInvoiceSubscriptionId(invoice))))
+        String actualSubscription = resolveInvoiceSubscriptionId(invoice);
+        if (!id.equals(invoice.getId()) || (hasText(subscription) && !subscription.equals(actualSubscription)))
             throw new ReviewRequiredException("Mismatched invoice: " + id);
+        // A standalone invoice has no membership payment to verify.
+        if (!hasText(actualSubscription)) return null;
         String pi = invoice.getPaymentIntent();
-        if (hasText(pi) && hasText(resolveInvoiceSubscriptionId(invoice))) verifyNoRefund(id, pi);
-        return new CheckedInvoice(id, subscription, pi);
+        if (hasText(pi)) verifyNoRefund(id, pi);
+        return new CheckedInvoice(id, actualSubscription, pi);
     }
 
-    private void verifyUnissuedPayment(Event event) {
-        if (!PAID_INVOICE_EVENTS.contains(event.getType())) return;
+    private CheckedInvoice verifyUnissuedPayment(Event event) {
+        if (!PAID_INVOICE_EVENTS.contains(event.getType())) return null;
         JsonObject raw = invoiceEventData(event);
         boolean invoicePayment = "invoice_payment.paid".equals(event.getType());
         String id = readString(raw, invoicePayment ? "invoice" : "id");
-        if (!hasText(id)) return;
+        if (!hasText(id)) return null;
         String subscription = invoicePayment ? null : resolveInvoiceSubscriptionId(raw);
         if (!invoicePayment && (!hasText(subscription)
-                || (Long.valueOf(0L).equals(readLong(raw,"amount_paid")) && Long.valueOf(0L).equals(readLong(raw,"total"))))) return;
+                || (Long.valueOf(0L).equals(readLong(raw,"amount_paid")) && Long.valueOf(0L).equals(readLong(raw,"total"))))) return null;
         if (rechargeOrderMapper.selectCount(new LambdaQueryWrapper<RechargeOrderEntity>()
                 .eq(RechargeOrderEntity::getStripeInvoiceId, id)
-                .eq(RechargeOrderEntity::getStatus, "completed")) > 0) return;
+                .eq(RechargeOrderEntity::getStatus, "completed")) > 0) return null;
         String pi = invoicePayment ? null : readString(raw, "payment_intent");
-        if (hasText(pi)) verifyNoRefund(id, pi);
-        else if (invoicePayment || hasText(readString(raw, "parent", "subscription_details","subscription")))
-            checkRemoteInvoice(id, subscription);
+        if (hasText(pi)) {
+            verifyNoRefund(id, pi);
+            return new CheckedInvoice(id, subscription, pi);
+        }
+        // A legacy event may be open and omit its PI. A later paid snapshot
+        // must not acquire a payment we never checked for refunds.
+        if (invoicePayment || hasText(readString(raw, "parent", "subscription_details","subscription"))
+                || "subscription_update".equals(readString(raw, "billing_reason")))
+            return checkRemoteInvoice(id, subscription);
+        return null;
     }
 
     private void verifyNoRefund(String id, String pi) {
@@ -1040,13 +1054,21 @@ public class StripeBillingWebhookService {
                 eventType + ":" + creditNote.getId());
     }
 
-    private void handleInvoicePaymentPaid(Event event) {
+    private void handleInvoicePaymentPaid(Event event, CheckedInvoice verifiedPayment) {
         String invoiceId = resolveInvoiceIdFromInvoicePayment(event);
         if (invoiceId == null) {
             log.info("invoice_payment.paid has no invoice id, ignored: event={}", event.getId());
             return;
         }
-        handleInvoicePaid(readSettledInvoice(invoiceId), null, event.getCreated());
+        var settled = readSettledInvoice(invoiceId);
+        if (isSubscriptionUpdateBillingReason(settled) && settled.getAmountPaid() != null && settled.getAmountPaid() > 0) {
+            var raw = invoiceEventData(event);
+            String expanded = readString(raw, "payment", "payment_intent", "id");
+            String notified = expanded != null ? expanded : readString(raw, "payment", "payment_intent");
+            if (hasText(notified) && !notified.equals(settled.getPaymentIntent()))
+                throw new ReviewRequiredException("Conflicting invoice payment: " + invoiceId);
+        }
+        handleInvoicePaid(settled, null, event.getCreated(), settled.getRawJsonObject(), verifiedPayment);
     }
 
     private boolean hasUnsettledEvidence(Invoice invoice) {
@@ -2400,11 +2422,11 @@ public class StripeBillingWebhookService {
     }
 
     private void handleInvoicePaid(Invoice invoice, String eventSubscriptionId, Long eventCreatedEpoch) {
-        handleInvoicePaid(invoice, eventSubscriptionId, eventCreatedEpoch, invoice.getRawJsonObject());
+        handleInvoicePaid(invoice, eventSubscriptionId, eventCreatedEpoch, invoice.getRawJsonObject(), null);
     }
 
     private void handleInvoicePaid(Invoice invoice, String eventSubscriptionId, Long eventCreatedEpoch,
-            JsonObject rawInvoice) {
+            JsonObject rawInvoice, CheckedInvoice verifiedPayment) {
         String subscriptionId = firstNonBlank(resolveInvoiceSubscriptionId(invoice), eventSubscriptionId);
         if (subscriptionId == null) {
             log.info("Paid invoice has no subscription, ignored: invoice={}", invoice.getId());
@@ -2500,8 +2522,15 @@ public class StripeBillingWebhookService {
         verifyInitialBackfill(existingInvoiceOrder,invoice,subscription);
         Long invoiceStart = resolveInvoicePeriodStart(invoice);
         Long currentStart = resolveSubscriptionPeriodStart(subscription);
+        // Replays of a settled renewal must not project the period of a leading credit
+        // line onto the contract after the original pending plan has been consumed.
+        boolean bookedMultiLineRenewal = isOrderType(existingInvoiceOrder, "subscription_renewal")
+                && invoice.getLines() != null && (Boolean.TRUE.equals(invoice.getLines().getHasMore())
+                    || invoice.getLines().getData() != null && invoice.getLines().getData().size() > 1)
+                && isSubscriptionUpdateBillingReason(invoice)
+                && invoice.getAmountPaid() != null && invoice.getAmountPaid() > 0;
         if (existingInvoiceOrder != null && "completed".equals(existingInvoiceOrder.getStatus())
-                && (invoiceStart != null && currentStart != null && invoiceStart < currentStart
+                && (bookedMultiLineRenewal || invoiceStart != null && currentStart != null && invoiceStart < currentStart
                     || "subscription_create".equals(invoice.getBillingReason())
                         && (hasText(subscription.getLatestInvoice()) && !invoice.getId().equals(subscription.getLatestInvoice())
                             || !Objects.equals(existingInvoiceOrder.getPlanCode(), plan.getPlanCode())))) {
@@ -2510,7 +2539,16 @@ public class StripeBillingWebhookService {
             backfillInvoiceIntent(existingInvoiceOrder, invoice);
             return;
         }
-        Long periodStartEpoch = resolvePeriodEpoch(invoiceStart, subscription.getCurrentPeriodStart());
+        boolean paidUpdate = isSubscriptionUpdateBillingReason(invoice)
+                && invoice.getAmountPaid() != null && invoice.getAmountPaid() > 0;
+        // A proration line can precede the actual service period. Classify a
+        // reserved annual renewal from the live start and verify the main line below.
+        boolean annualReservation = paidUpdate && existingInvoiceOrder == null && existing != null
+                && "year".equals(plan.getBillingInterval()) && hasText(plan.getTier())
+                && plan.getTier().equals(existing.getTier())
+                && plan.getPlanCode().equals(existing.getPendingPlanCode());
+        Long periodStartEpoch = annualReservation ? currentStart
+                : resolvePeriodEpoch(invoiceStart, subscription.getCurrentPeriodStart());
         // Replays arrive after syncSubscription clears the pending plan. Keep the original grant mode.
         boolean downgrade = existingInvoiceOrder == null && canDowngrade(existing, subscription, invoice)
                 && isLowerFormalTier(existing, plan);
@@ -2546,7 +2584,8 @@ public class StripeBillingWebhookService {
                 ? null : details.getMetadata().get(UPGRADE_ORDER));
         String liveOrder = subscription.getMetadata() == null ? null : subscription.getMetadata().get(UPGRADE_ORDER);
         String appliedOrder = technicalUpdate ? firstNonBlank(snapshotOrder, liveOrder) : null;
-        RechargeOrderEntity matchingManualUpgradeOrder = findMatchingManualUpgradeOrder(
+        // A previous Checkout on this plan cannot account for a different paid invoice.
+        RechargeOrderEntity matchingManualUpgradeOrder = paidUpdate ? null : findMatchingManualUpgradeOrder(
                 clerkUserId, subscriptionId, invoice.getPaymentIntent(), plan.getPlanCode(), appliedOrder);
         if (technicalUpdate && (hasText(appliedOrder) || matchingManualUpgradeOrder != null)) {
             // Checkout owns fulfillment. A technical invoice must not rewind the current
@@ -2581,6 +2620,29 @@ public class StripeBillingWebhookService {
             return;
         }
 
+        if (annualReservation && !scheduledRenewal)
+            throw new ReviewRequiredException("Cannot confirm scheduled annual period: " + invoice.getId());
+        if ((upgrade || annualReservation) && paidUpdate) {
+            String id = invoice.getId();
+            if (existingInvoiceOrder != null && "completed".equals(existingInvoiceOrder.getStatus())) {
+                // A historical completed order may have skipped its original grant.
+                // Never back-pay it as a side effect of a later webhook.
+                if (!id.equals(rechargeOrderMapper.selectCurrentGrantInvoiceId(clerkUserId, subscriptionId)))
+                    throw new ReviewRequiredException("Check prior paid upgrade grant: " + id);
+                backfillInvoiceIntent(existingInvoiceOrder, invoice);
+                return;
+            }
+            if (!hasText(invoice.getPaymentIntent())
+                    || verifiedPayment == null || !id.equals(verifiedPayment.invoice())
+                    || !subscriptionId.equals(verifiedPayment.subscription())
+                    || !invoice.getPaymentIntent().equals(verifiedPayment.payment())
+                    || !matchesPaidUpgrade(invoice, rawInvoice, subscription, plan, currentStart)) {
+                throw new ReviewRequiredException("Cannot confirm independent upgrade payment: " + id);
+            }
+            // A credit line may precede the actual service line.
+            periodStartEpoch = currentStart;
+        }
+
         if ("subscription_create".equals(invoice.getBillingReason())) {
             selectedInitialOrder = initialCheckoutOrder(invoice, subscription, clerkUserId,
                     plan.getPlanCode(), existingInvoiceOrder, repurchase);
@@ -2600,7 +2662,8 @@ public class StripeBillingWebhookService {
         if (downgrade) {
             requireScheduledDowngrade(existing, plan, subscription, invoice, rawInvoice);
         }
-        Long periodEndEpoch = resolvePeriodEpoch(resolveInvoicePeriodEnd(invoice), subscription.getCurrentPeriodEnd());
+        Long periodEndEpoch = (upgrade || annualReservation) && paidUpdate ? resolveSubscriptionPeriodEnd(subscription)
+                : resolvePeriodEpoch(resolveInvoicePeriodEnd(invoice), subscription.getCurrentPeriodEnd());
         Instant periodStart = instant(periodStartEpoch);
         Instant quotaPeriodEnd = "year".equals(plan.getBillingInterval())
                 && !IntroTrialPlans.isIntroTrialPlan(plan.getPlanCode(), plan.getOfferKind())
@@ -3656,12 +3719,61 @@ public class StripeBillingWebhookService {
         return matchesContractLine(invoice, raw, subscription, resolveSubscriptionPeriodStart(subscription));
     }
 
+    private boolean matchesPaidUpgrade(Invoice invoice, JsonObject raw, Subscription subscription,
+                                        SubscriptionPlanEntity plan, Long start) {
+        Long end = resolveSubscriptionPeriodEnd(subscription);
+        if (!hasText(invoice.getId()) || !invoice.getId().equals(subscription.getLatestInvoice())
+                || !hasText(invoice.getCustomer()) || !invoice.getCustomer().equals(subscription.getCustomer())
+                || !hasText(invoice.getCurrency()) || !invoice.getCurrency().equalsIgnoreCase(subscription.getCurrency())
+                || start == null || end == null || end <= start || invoice.getLines() == null
+                || invoice.getLines().getData() == null || subscription.getItems() == null
+                || Boolean.TRUE.equals(subscription.getItems().getHasMore())) return false;
+
+        // One service line must independently identify the live product and period.
+        // Explicit prorations on the same contract may change the net amount.
+        int serviceLine = -1;
+        var lines = invoice.getLines().getData();
+        for (int i = 0; i < lines.size(); i++) {
+            var line = lines.get(i);
+            if (line == null || line.getPeriod() == null || line.getPeriod().getStart() == null
+                    || line.getPeriod().getEnd() == null || line.getPeriod().getEnd() <= line.getPeriod().getStart()
+                    || (hasText(line.getCurrency()) && !invoice.getCurrency().equalsIgnoreCase(line.getCurrency()))) return false;
+            var nativeLine = rawInvoiceLine(raw, i);
+            String nativeProration = readString(nativeLine, "parent", "subscription_item_details", "proration");
+            if (Boolean.TRUE.equals(line.getProration()) || "true".equals(nativeProration)) {
+                String owner = firstNonBlank(line.getSubscription(),
+                        readString(nativeLine, "parent", "subscription_item_details", "subscription"));
+                if (!subscription.getId().equals(owner)) return false;
+                continue;
+            }
+            if (serviceLine != -1 || (line.getAmount() != null && line.getAmount() <= 0)) return false;
+            serviceLine = i;
+        }
+        if (serviceLine < 0 || !matchesContractLine(invoice, raw, subscription, start, serviceLine)) return false;
+        var price = subscription.getItems().getData().get(0).getPrice().getId();
+        return price.equals(plan.getStripePriceId()) || zonePricing.skuCodeForPriceId(price)
+                .map(plan.getPlanCode()::equals).orElse(false);
+    }
+
+    private JsonObject rawInvoiceLine(JsonObject raw, int index) {
+        if (raw == null || !raw.has("lines") || !raw.get("lines").isJsonObject()) return null;
+        var data = raw.getAsJsonObject("lines").get("data");
+        if (data == null || !data.isJsonArray() || data.getAsJsonArray().size() <= index) return null;
+        var line = data.getAsJsonArray().get(index);
+        return line.isJsonObject() ? line.getAsJsonObject() : null;
+    }
+
     private boolean matchesContractLine(Invoice invoice, JsonObject raw, Subscription subscription, Long effectiveAt) {
-        if (effectiveAt == null || invoice.getLines() == null || invoice.getLines().getData() == null
-                || invoice.getLines().getData().size() != 1 || Boolean.TRUE.equals(invoice.getLines().getHasMore())
+        return invoice.getLines() != null && invoice.getLines().getData() != null
+                && invoice.getLines().getData().size() == 1
+                && matchesContractLine(invoice, raw, subscription, effectiveAt, 0);
+    }
+
+    private boolean matchesContractLine(Invoice invoice, JsonObject raw, Subscription subscription, Long effectiveAt, int index) {
+        if (effectiveAt == null || Boolean.TRUE.equals(invoice.getLines().getHasMore())
                 || subscription.getItems() == null || subscription.getItems().getData() == null
                 || subscription.getItems().getData().size() != 1) return false;
-        InvoiceLineItem line = invoice.getLines().getData().get(0);
+        InvoiceLineItem line = invoice.getLines().getData().get(index);
         SubscriptionItem item = subscription.getItems().getData().get(0);
         if (line == null || item == null || item.getPrice() == null) return false;
         // A fully discounted renewal can still have a positive subtotal.
@@ -3681,8 +3793,7 @@ public class StripeBillingWebhookService {
         String lineItem = line.getSubscriptionItem();
         if (priceId == null) {
             // Clover moved the Price and subscription item out of the legacy SDK fields.
-            if (raw == null || !raw.has("lines")) return false;
-            JsonObject rawLine = raw.getAsJsonObject("lines").getAsJsonArray("data").get(0).getAsJsonObject();
+            JsonObject rawLine = rawInvoiceLine(raw, index);
             priceId = readString(rawLine, "pricing", "price_details", "price");
             lineSubscription = readString(rawLine, "parent", "subscription_item_details", "subscription");
             lineItem = readString(rawLine, "parent", "subscription_item_details", "subscription_item");

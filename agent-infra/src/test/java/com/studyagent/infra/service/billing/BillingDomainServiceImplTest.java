@@ -291,6 +291,10 @@ class BillingDomainServiceImplTest {
         var formal = plan("pro_monthly", "pro", "month", 7999); formal.setStripePriceId("price_formal_current");
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(formal);
         var coordinator = org.mockito.Mockito.mock(SubscriptionPaymentRecoveryService.class);
+        when(regionalPrices.retrieve(eq("price_formal_current"),org.mockito.ArgumentMatchers.anyBoolean()))
+                .thenReturn(regionalPrice("price_formal_current","month",7999,499));
+        when(coordinator.summary("user_recovery",91L)).thenReturn(new com.studyagent.service.domain.billing.PaymentRecoverySummary(
+                "91","OPEN_MANUAL",true,"pro","pro_monthly",7999L,0L,7999L,"usd",null,LocalDateTime.now().plusDays(2),null,List.of(),null,null,null));
         // A pending replacement must not weaken the earlier mandatory quote admission.
         org.mockito.Mockito.lenient().when(coordinator.activeReplacement("user_recovery", 91L))
                 .thenReturn(new com.studyagent.infra.entity.SubscriptionRecoveryReplacementEntity());
@@ -436,6 +440,56 @@ class BillingDomainServiceImplTest {
         }
     }
 
+    @Test
+    void replacementUsesOriginalInvoiceCurrencyAndRejectsStaleUsdConfirmation() throws Exception {
+        var fixture = recoveryCheckoutFixture();
+        var summary = new com.studyagent.service.domain.billing.PaymentRecoverySummary("91", "OPEN_MANUAL", true,
+                "pro","pro_monthly",18900L,0L,18900L,"hkd",null,LocalDateTime.now().plusDays(2),null,List.of(),null,null,null);
+        when(fixture.coordinator().summary("user_recovery",91L)).thenReturn(summary);
+        Price price = regionalPrice("price_formal_current","month",7999,499);
+        var option = new Price.CurrencyOption(); option.setUnitAmount(12900L);
+        price.setCurrencyOptions(java.util.Map.of("hkd",option));
+        when(regionalPrices.retrieve(eq("price_formal_current"),org.mockito.ArgumentMatchers.anyBoolean())).thenReturn(price);
+        var quote = fixture.service().getRecoveryReplacementQuote("user_recovery","91","pro_monthly");
+        assertEquals("hkd",quote.getCurrency());
+        assertEquals(12900,quote.getAmountCents());
+        assertThrows(com.studyagent.service.domain.billing.BillingPricingException.class, () ->
+                fixture.service().createRecoveryReplacementCheckout("user_recovery",null,fixture.command("resume")));
+        assertNull(fixture.order().get());
+        var command = new com.studyagent.service.domain.billing.RecoveryReplacementCheckoutCommand("91","pro_monthly",
+                "http://localhost:3000/success","http://localhost:3000/cancel","resume",
+                quote.getQuoteVersion(),quote.getCurrency(),quote.getAmountCents());
+        fixture.service().createRecoveryReplacementCheckout("user_recovery", null, command);
+        assertEquals("hkd",fixture.params().get().getCurrency());
+        assertEquals("hkd",fixture.order().get().getCurrency());
+        assertEquals(12900,fixture.order().get().getPriceCents());
+    }
+
+    @Test
+    void unavailableReplacementCurrencyNeverFallsBackToNewSale() throws Exception {
+        var fixture = recoveryCheckoutFixture();
+        var summary = new com.studyagent.service.domain.billing.PaymentRecoverySummary("91", "OPEN_MANUAL", true,
+                "pro","pro_monthly",18900L,0L,18900L,"hkd",null,LocalDateTime.now().plusDays(2),null,List.of(),null,null,null);
+        when(fixture.coordinator().summary("user_recovery",91L)).thenReturn(summary);
+        var failure = assertThrows(BillingDomainException.class, () ->
+                fixture.service().getRecoveryReplacementQuote("user_recovery","91","pro_monthly"));
+        assertEquals("PRICING_CURRENCY_UNAVAILABLE",failure.getCode());
+        assertThrows(BillingDomainException.class, () ->
+                fixture.service().createRecoveryReplacementCheckout("user_recovery",null,fixture.command("resume")));
+        assertNull(fixture.order().get());
+    }
+
+    @Test
+    void canceledUncreatedReplacementReportsFailureInsteadOfIndefiniteProcessing() throws Exception {
+        var fixture = recoveryCheckoutFixture();
+        var rejected = new com.studyagent.infra.entity.SubscriptionRecoveryReplacementEntity();
+        rejected.setState("CANCELED");
+        when(fixture.coordinator().replacement(eq("user_recovery"),anyString())).thenReturn(rejected);
+        var failure = assertThrows(BillingDomainException.class, () ->
+                fixture.service().createRecoveryReplacementCheckout("user_recovery",null,fixture.command("resume")));
+        assertEquals("STRIPE_ERROR",failure.getCode());
+    }
+
     private RecoveryCheckoutFixture recoveryCheckoutFixture() throws Exception {
         var current = new UserSubscriptionEntity(); current.setClerkUserId("user_recovery");
         current.setStripeSubscriptionId("sub_old"); current.setStripeCustomerId("cus_recovery");
@@ -449,20 +503,22 @@ class BillingDomainServiceImplTest {
         var summary = new com.studyagent.service.domain.billing.PaymentRecoverySummary("91", "OPEN_MANUAL", true,
                 "pro", "pro_monthly", 7999L, 0L, 7999L, "usd", null, LocalDateTime.now().plusDays(2), null, List.of(), null, null, null);
         when(coordinator.summary("user_recovery", 91L)).thenReturn(summary);
-        when(coordinator.reserveReplacement(eq("user_recovery"), eq(91L), any(), any(), any())).thenAnswer(call -> {
+        when(regionalPrices.retrieve(eq("price_formal_current"),org.mockito.ArgumentMatchers.anyBoolean()))
+                .thenReturn(regionalPrice("price_formal_current","month",7999,499));
+        org.mockito.Mockito.lenient().when(coordinator.reserveReplacement(eq("user_recovery"), eq(91L), any(), any(), any())).thenAnswer(call -> {
             savedOrder.set(call.getArgument(2)); frozen.set(call.getArgument(3));
             return new SubscriptionPaymentRecoveryService.ReplacementReservation(91L, 92L, 93L, savedOrder.get().getOrderNo(), call.getArgument(4));
         });
-        when(coordinator.replacement(eq("user_recovery"), anyString())).thenAnswer(call -> {
+        org.mockito.Mockito.lenient().when(coordinator.replacement(eq("user_recovery"), anyString())).thenAnswer(call -> {
             var replacement = new com.studyagent.infra.entity.SubscriptionRecoveryReplacementEntity();
             replacement.setCheckoutSessionId("cs_recovery"); replacement.setOrderNo(call.getArgument(1));
             replacement.setRecoveryId(91L); replacement.setState("OPEN"); replacement.setTargetPlanCode("pro_monthly");
             return replacement;
         });
-        when(gateway.readCheckout("cs_recovery")).thenAnswer(call -> {
+        org.mockito.Mockito.lenient().when(gateway.readCheckout("cs_recovery")).thenAnswer(call -> {
             var session = new Session(); session.setId("cs_recovery"); session.setUrl("https://checkout.stripe.com/c/recovery");
             session.setStatus("open"); session.setPaymentStatus("unpaid"); session.setCustomer("cus_recovery");
-            session.setClientReferenceId("user_recovery"); session.setCurrency("usd"); session.setAmountSubtotal(7999L); session.setAmountTotal(6999L);
+            session.setClientReferenceId("user_recovery"); session.setCurrency(savedOrder.get().getCurrency()); session.setAmountSubtotal(savedOrder.get().getPriceCents().longValue()); session.setAmountTotal(session.getAmountSubtotal()-1000L);
             session.setExpiresAt(frozen.get().getExpiresAt()); session.setMetadata(frozen.get().getMetadata());
             var item = new com.stripe.model.LineItem(); item.setQuantity(1L); var price = new Price(); price.setId(formal.getStripePriceId()); item.setPrice(price);
             var items = new com.stripe.model.LineItemCollection(); items.setData(List.of(item)); session.setLineItems(items);
@@ -476,7 +532,7 @@ class BillingDomainServiceImplTest {
     }
 
     @Test
-    void recoveryReplacementQuoteAllowsSameFormalTierAndBindsRootToSignature() {
+    void recoveryReplacementQuoteAllowsSameFormalTierAndBindsRootToSignature() throws Exception {
         var current = new UserSubscriptionEntity(); current.setClerkUserId("user_recovery");
         current.setStripeSubscriptionId("sub_old");
         when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(current);
@@ -485,6 +541,10 @@ class BillingDomainServiceImplTest {
         var coordinator = org.mockito.Mockito.mock(SubscriptionPaymentRecoveryService.class);
         var service = service();
         org.springframework.test.util.ReflectionTestUtils.setField(service, "paymentRecoveryService", coordinator);
+        when(regionalPrices.retrieve("price_formal_current",false)).thenReturn(regionalPrice("price_formal_current","month",7999,499));
+        when(coordinator.summary(eq("user_recovery"),org.mockito.ArgumentMatchers.anyLong())).thenAnswer(call ->
+                new com.studyagent.service.domain.billing.PaymentRecoverySummary(call.getArgument(1).toString(), "OPEN_MANUAL", true,
+                        "pro","pro_monthly",7999L,0L,7999L,"usd",null,LocalDateTime.now().plusDays(2),null,List.of(),null,null,null));
         var quote = service.getRecoveryReplacementQuote("user_recovery", "91", "pro_monthly");
         var other = service.getRecoveryReplacementQuote("user_recovery", "92", "pro_monthly");
         assertEquals("subscription_replacement", quote.getKind());

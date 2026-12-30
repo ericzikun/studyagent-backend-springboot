@@ -606,8 +606,6 @@ class StripeBillingWebhookServiceTest {
         plan.setTier("plus");
         plan.setStripePriceId("price_plus");
         plan.setBillingInterval("month");
-        when(subscriptionPlanMapper.selectOne(any())).thenReturn(plan);
-
         Subscription authoritative = new Subscription();
         authoritative.setCurrency("usd");
         authoritative.setId("sub_disputed");
@@ -664,18 +662,12 @@ class StripeBillingWebhookServiceTest {
         verify(userSubscriptionMapper, org.mockito.Mockito.atLeastOnce())
                 .selectByUserForUpdate("user_1");
         verify(userSubscriptionMapper).update(isNull(), any());
-        verify(billingQuotaGateway).resetFromPaidInvoice(
-                eq("user_1"),
-                eq("sub_disputed"),
-                eq("plus_monthly"),
-                any(),
-                any(),
-                eq("in_paid_during_dispute"),
-                any());
+        verify(billingQuotaGateway, never()).resetFromPaidInvoice(
+                any(), any(), any(), any(), any(), any(), any());
         verify(billingQuotaGateway).resumeEligibleAddons(
                 "user_1",
                 "sub_disputed",
-                "subscription:sub_disputed:resume-addons:in_paid_during_dispute");
+                "dispute:obj_external:resume-addons");
     }
 
     @Test
@@ -1163,6 +1155,37 @@ class StripeBillingWebhookServiceTest {
         verify(userSubscriptionMapper, never()).update(isNull(), any());
         assertEquals("sched_new", after.getStripeScheduleId());
         assertEquals("plus_monthly", after.getPendingPlanCode());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"newRecovery","newCustomer","otherOwner","unchanged"})
+    void terminalScheduleRechecksOwnershipAfterRecoveryRouting(String scenario) {
+        var before = activeSubscription();
+        before.setStripeCustomerId("cus_1");
+        var current = activeSubscription();
+        current.setId(11L);
+        current.setStripeCustomerId("newCustomer".equals(scenario) ? "cus_other" : "cus_1");
+        current.setStripeScheduleId("sched_target");
+        current.setPendingPlanCode("basic_monthly");
+        if ("newRecovery".equals(scenario)) current.setPaymentRecoveryId(9L);
+        if ("otherOwner".equals(scenario)) current.setClerkUserId("other");
+        when(userSubscriptionMapper.selectByStripeSubscriptionId("sub_active")).thenReturn(before);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
+        var event = new SubscriptionSchedule();
+        event.setId("sched_target");
+        event.setCustomer("cus_1");
+        event.setSubscription("sub_active");
+        event.setStatus("canceled");
+        service().handleSubscriptionScheduleEvent(event);
+        if ("unchanged".equals(scenario)) {
+            assertNull(current.getStripeScheduleId());
+            assertNull(current.getPendingPlanCode());
+            verify(userSubscriptionMapper).update(isNull(), any());
+        } else {
+            assertEquals("sched_target", current.getStripeScheduleId());
+            assertEquals("basic_monthly", current.getPendingPlanCode());
+            verify(userSubscriptionMapper, never()).update(isNull(), any());
+        }
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -1998,6 +2021,90 @@ class StripeBillingWebhookServiceTest {
         verify(billingQuotaGateway,org.mockito.Mockito.times(adjust ? 1 : 0))
                 .adjustAddonForRefund("pi_confirm","charge:ch_test:9900",9900L,9900L);
         verify(rechargeOrderMapper,org.mockito.Mockito.times(adjust ? 1 : 0)).update(isNull(),any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "confirmed", "paid", "processing", "received", "wrongOwner", "wrongOrder", "wrongContract",
+            "wrongType", "wrongIntent", "wrongAttempt", "wrongRemoteOrder", "paidAt", "completed",
+            "initialMetadata", "trialMetadata", "legacy", "readTimeout", "chargePaid"
+    })
+    void asyncUpgradeFailureCannotUnblockAnUnverifiedPayment(String scenario) throws Exception {
+        var store = new CheckoutOrderTestStore();
+        String state = "completed".equals(scenario) ? "completed" : "checkout_created";
+        store.db.update("""
+                INSERT INTO recharge_orders (order_no,clerk_user_id,order_type,status,stripe_session_id,
+                       stripe_subscription_id,stripe_payment_intent_id,paid_at)
+                VALUES (?,?,?,?, 'cs_async', ?, ?, ?)
+                """, "wrongOrder".equals(scenario) ? "RO_other" : "RO_test",
+                "wrongOwner".equals(scenario) ? "other" : "user_1",
+                "wrongType".equals(scenario) ? "addon" : "subscription_upgrade_manual", state,
+                "wrongContract".equals(scenario) ? "sub_other" : "sub_current",
+                "wrongIntent".equals(scenario) ? "pi_other" : "pi_async",
+                "paidAt".equals(scenario) ? LocalDateTime.now() : null);
+        String type = switch (scenario) {
+            case "initialMetadata" -> "subscription";
+            case "trialMetadata" -> "subscription_intro_trial";
+            default -> "subscription_upgrade_manual";
+        };
+        String json = """
+                {"id":"cs_async","object":"checkout.session","mode":"payment","status":"complete","payment_status":"unpaid",
+                 "customer":"cus_1","client_reference_id":"user_1","payment_intent":"pi_async",
+                 "metadata":{"purchase_type":"%s","clerk_user_id":"user_1","upgrade_order_no":"RO_test",
+                   "current_subscription_id":"sub_current"%s}}
+                """.formatted(type, "legacy".equals(scenario) ? "" : ",\"checkout_attempt_id\":\"attempt_one\"");
+        var event = com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"evt_async","type":"checkout.session.async_payment_failed","data":{"object":%s}}
+                """.formatted(json), Event.class);
+        var remote = com.stripe.net.ApiResource.GSON.fromJson(json, Session.class);
+        var intent = new com.stripe.model.PaymentIntent();
+        intent.setId("pi_async"); intent.setStatus("canceled"); intent.setAmountReceived(0L);
+        if ("paid".equals(scenario)) remote.setPaymentStatus("paid");
+        if ("processing".equals(scenario)) intent.setStatus("processing");
+        if ("received".equals(scenario)) intent.setAmountReceived(250L);
+        if ("wrongAttempt".equals(scenario)) remote.getMetadata().put("checkout_attempt_id", "attempt_two");
+        if ("wrongRemoteOrder".equals(scenario)) remote.getMetadata().put("upgrade_order_no", "RO_other");
+        var handler = org.mockito.Mockito.spy(service());
+        org.springframework.test.util.ReflectionTestUtils.setField(handler, "rechargeOrderMapper", store.orders);
+        org.springframework.test.util.ReflectionTestUtils.setField(handler, "transactionManager",
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(store.dataSource));
+        var recovery = org.mockito.Mockito.mock(SubscriptionPaymentRecoveryService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(handler, "paymentRecoveryService", recovery);
+        org.mockito.Mockito.lenient().doReturn(remote).when(handler).retrieveStripeCheckoutSession("cs_async");
+        org.mockito.Mockito.lenient().doReturn(intent).when(handler).retrieveStripePaymentIntent("pi_async");
+        if ("chargePaid".equals(scenario)) {
+            var charge = new com.stripe.model.Charge();
+            intent.setLatestCharge("ch_async"); charge.setId("ch_async"); charge.setPaymentIntent("pi_async");
+            charge.setPaid(true); charge.setStatus("succeeded");
+            org.mockito.Mockito.lenient().doReturn(charge).when(handler).retrieveStripeCharge("ch_async");
+        }
+        var inbox = prepareRoutedInbox(event);
+        assertTrue(handler.supports(event));
+        if ("readTimeout".equals(scenario)) {
+            org.mockito.Mockito.doThrow(new com.stripe.exception.ApiConnectionException("read timeout"))
+                    .doReturn(remote).when(handler).retrieveStripeCheckoutSession("cs_async");
+            org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> handler.process(event));
+            assertTrue(inbox.contains("failed"));
+            assertEquals("checkout_created", store.db.queryForObject("SELECT status FROM recharge_orders", String.class));
+            var stored = webhookEvent(event, "failed");
+            stored.setAttemptCount(1);
+            when(webhookEventMapper.selectList(any())).thenReturn(List.of(stored));
+            assertEquals(1, handler.retryDueEvents(1));
+        } else {
+            handler.process(event);
+        }
+        verify(recovery, org.mockito.Mockito.atLeastOnce()).tryProcessEvent(event);
+        boolean confirmed = "confirmed".equals(scenario) || "readTimeout".equals(scenario);
+        assertEquals(confirmed ? "failed" : state, store.db.queryForObject("SELECT status FROM recharge_orders", String.class));
+        if (confirmed) {
+            assertTrue(inbox.contains("succeeded"));
+            assertTrue(BillingDomainServiceImpl.membershipCheckoutOrders(store.orders, "user_1", true).isEmpty());
+        } else {
+            org.mockito.Mockito.verifyNoInteractions(analyticsService);
+            if ("processing".equals(scenario) || "paid".equals(scenario) || "received".equals(scenario)) {
+                assertEquals(1, BillingDomainServiceImpl.membershipCheckoutOrders(store.orders, "user_1", true).size());
+            }
+        }
     }
 
     @Test void recurringAsyncFailureDoesNotReleaseTheCheckoutBeforeSubscriptionTermination() {
@@ -5252,6 +5359,7 @@ class StripeBillingWebhookServiceTest {
                 "customer.subscription.created","customer.subscription.updated","customer.subscription.deleted",
                 "subscription_schedule.updated","subscription_schedule.released","subscription_schedule.canceled","subscription_schedule.aborted","subscription_schedule.completed",
                 "checkout.session.completed","checkout.session.expired","checkout.session.async_payment_succeeded","checkout.session.async_payment_failed",
+                "refund.created","refund.updated","refund.failed","charge.refund.updated",
                 "charge.refunded","charge.dispute.created","charge.dispute.funds_withdrawn","charge.dispute.funds_reinstated","charge.dispute.closed",
                 "credit_note.created","credit_note.updated","credit_note.voided","customer.updated","customer.subscription.trial_will_end");
     }
@@ -5317,6 +5425,7 @@ class StripeBillingWebhookServiceTest {
     private Event recoveryRouteEvent(String type) {
         String object = type.startsWith("checkout.")?"checkout.session":type.startsWith("invoice_payment.")?"invoice_payment":
                 type.startsWith("invoice.")?"invoice":type.startsWith("subscription_schedule.")?"subscription_schedule":
+                type.startsWith("refund.")||"charge.refund.updated".equals(type)?"refund":
                 type.startsWith("charge.dispute.")?"dispute":type.startsWith("charge.")?"charge":
                 type.startsWith("credit_note.")?"credit_note":"customer.updated".equals(type)?"customer":"subscription";
         return event(type,object,type.startsWith("checkout.")?"subscription_replacement":null);

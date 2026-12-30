@@ -319,27 +319,52 @@ class AddonGrantServiceImplTest {
 
     @Test
     void restoreAfterDisputeLocksSubscriptionBeforeReactivatingGrant() {
-        UserAddonGrantEntity disputed = grant("disputed", LocalDateTime.now().plusDays(3), 2L);
-        disputed.setStripePaymentIntentId("pi_disputed");
+        var grant = grant("active", LocalDateTime.now().plusDays(3), 2L);
+        grant.setStripePaymentIntentId("pi_disputed");
+        grant.setSourceOrderId(7L);
+        grant.setStripeSessionId("cs_disputed");
+        var order = new com.studyagent.infra.entity.RechargeOrderEntity();
+        order.setId(7L);
+        order.setOrderType("addon");
+        order.setOrderNo("RO_original");
+        order.setStripePaymentIntentId(grant.getStripePaymentIntentId());
+        order.setStripeSessionId(grant.getStripeSessionId());
+        order.setClerkUserId(grant.getClerkUserId());
+        order.setFeatureCode(grant.getFeatureCode());
+        order.setAddonCode(grant.getAddonCode());
+        order.setPackageCode(grant.getAddonCode());
+        order.setQuotaAmount(grant.getInitialAmount());
+        order.setPaidAt(LocalDateTime.now());
+        order.setStatus("completed");
+        var orders = org.mockito.Mockito.mock(com.studyagent.infra.mapper.RechargeOrderMapper.class);
+        when(orders.selectList(any(Wrapper.class))).thenReturn(List.of(order));
         UserSubscriptionEntity active = new UserSubscriptionEntity();
         active.setClerkUserId("user_1");
         active.setStatus("active");
-        when(quotaLedgerMapper.selectOne(any(Wrapper.class))).thenReturn(null);
-        when(userAddonGrantMapper.selectOne(any(Wrapper.class))).thenReturn(disputed);
         when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(active);
-        when(userAddonGrantMapper.updateById(any(UserAddonGrantEntity.class))).thenReturn(1);
-        when(userAddonGrantMapper.selectList(any(Wrapper.class))).thenReturn(List.of(disputed));
-        when(quotaLedgerMapper.insert(any(QuotaLedgerEntity.class))).thenReturn(1);
-        AddonGrantServiceImpl service = new AddonGrantServiceImpl(
-                addonPackageDefMapper,
-                userAddonGrantMapper,
-                quotaLedgerMapper,
-                userSubscriptionMapper);
+        when(userAddonGrantMapper.updateById(grant)).thenReturn(1);
+        when(userAddonGrantMapper.update(org.mockito.ArgumentMatchers.eq(grant), any(Wrapper.class))).thenReturn(1);
+        when(userAddonGrantMapper.selectList(any(Wrapper.class))).thenReturn(List.of(grant));
+        var evidence = new java.util.ArrayList<QuotaLedgerEntity>();
+        when(quotaLedgerMapper.selectList(any(Wrapper.class))).thenAnswer(call -> List.copyOf(evidence));
+        when(quotaLedgerMapper.insert(any(QuotaLedgerEntity.class))).thenAnswer(call -> {
+            evidence.add(call.getArgument(0));
+            return 1;
+        });
+        var service = new AddonGrantServiceImpl(addonPackageDefMapper, userAddonGrantMapper,
+                quotaLedgerMapper, userSubscriptionMapper);
+        ReflectionTestUtils.setField(service, "rechargeOrderMapper", orders);
 
+        service.freezeForDispute("pi_disputed", "dp_1");
+        order.setStatus("disputed");
+        order.setFailureReason("charge.dispute.created:dp_1");
+        org.mockito.Mockito.clearInvocations(userSubscriptionMapper, userAddonGrantMapper);
         service.restoreAfterDispute("pi_disputed", "dp_1");
 
-        verify(userSubscriptionMapper).selectByUserForUpdate("user_1");
-        assertEquals("active", disputed.getStatus());
+        var sequence = org.mockito.Mockito.inOrder(userSubscriptionMapper, userAddonGrantMapper);
+        sequence.verify(userSubscriptionMapper).selectByUserForUpdate("user_1");
+        sequence.verify(userAddonGrantMapper).update(org.mockito.ArgumentMatchers.eq(grant), any(Wrapper.class));
+        assertEquals("active", grant.getStatus());
     }
 
     private AddonPackageDefEntity addon(String code, String featureCode, long amount, int validityMonths) {

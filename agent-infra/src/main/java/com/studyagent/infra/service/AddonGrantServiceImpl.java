@@ -10,6 +10,8 @@ import com.stripe.model.testhelpers.TestClock;
 import com.studyagent.common.datetime.DateTimeFormats;
 import com.studyagent.infra.entity.AddonPackageDefEntity;
 import com.studyagent.infra.entity.QuotaLedgerEntity;
+import com.studyagent.infra.entity.RechargeOrderEntity;
+import com.studyagent.infra.mapper.RechargeOrderMapper;
 import com.studyagent.infra.entity.UserAddonGrantEntity;
 import com.studyagent.infra.entity.UserSubscriptionEntity;
 import com.studyagent.infra.mapper.AddonPackageDefMapper;
@@ -47,6 +49,9 @@ public class AddonGrantServiceImpl implements AddonGrantService {
     private final UserAddonGrantMapper userAddonGrantMapper;
     private final QuotaLedgerMapper quotaLedgerMapper;
     private final UserSubscriptionMapper userSubscriptionMapper;
+
+    @Autowired
+    private RechargeOrderMapper rechargeOrderMapper;
 
     @Autowired
     private QuotaGrantAnalyticsPublisher quotaGrantAnalyticsPublisher;
@@ -216,6 +221,14 @@ public class AddonGrantServiceImpl implements AddonGrantService {
         if (hasLedger(LEDGER_TYPE_ADDON_PAUSE, idempotencyKey)) {
             return;
         }
+        boolean disputed = idempotencyKey.startsWith("dispute:") || idempotencyKey.startsWith("recovery:dispute:");
+        // A separate grant dispute can otherwise hide an active grant from the
+        // membership pause, then leave it silently frozen after the two wins.
+        boolean overlap = disputed && userAddonGrantMapper.selectCount(new LambdaQueryWrapper<UserAddonGrantEntity>()
+                .eq(UserAddonGrantEntity::getClerkUserId, clerkUserId)
+                .eq(UserAddonGrantEntity::getGrantType, "addon")
+                .eq(UserAddonGrantEntity::getStatus, "disputed")) > 0;
+        var paused = new java.util.LinkedHashMap<String,Integer>();
         List<UserAddonGrantEntity> grants = userAddonGrantMapper.selectList(
                 new LambdaQueryWrapper<UserAddonGrantEntity>()
                         .eq(UserAddonGrantEntity::getClerkUserId, clerkUserId)
@@ -230,9 +243,11 @@ public class AddonGrantServiceImpl implements AddonGrantService {
                 grant.setPausedAt(now);
                 grant.setUpdatedAt(now);
                 updateGrantOrThrow(grant, "pause add-on grants");
+                if (disputed) paused.put(grant.getId().toString(), grant.getVersion());
             }
         }
-        insertLifecycleLedger(clerkUserId, subscriptionId, idempotencyKey, LEDGER_TYPE_ADDON_PAUSE, now);
+        insertLifecycleLedger(clerkUserId, subscriptionId, idempotencyKey, LEDGER_TYPE_ADDON_PAUSE, now,
+                disputed ? GSON.toJson(Map.of("paused_grants",paused,"overlap",overlap)) : null);
     }
 
     @Override
@@ -253,6 +268,8 @@ public class AddonGrantServiceImpl implements AddonGrantService {
         if (hasLedger(LEDGER_TYPE_ADDON_RESUME, idempotencyKey)) {
             return;
         }
+        var paused = disputePause(clerkUserId, subscriptionId, idempotencyKey);
+        int matched = 0;
         List<UserAddonGrantEntity> grants = userAddonGrantMapper.selectList(
                 new LambdaQueryWrapper<UserAddonGrantEntity>()
                         .eq(UserAddonGrantEntity::getClerkUserId, clerkUserId)
@@ -260,6 +277,13 @@ public class AddonGrantServiceImpl implements AddonGrantService {
                         .eq(UserAddonGrantEntity::getStatus, "paused")
                         .gt(UserAddonGrantEntity::getRemainingAmount, 0));
         for (UserAddonGrantEntity grant : grants) {
+            if (paused != null) {
+                String id = grant.getId().toString();
+                if (!paused.has(id)) continue;
+                matched++;
+                if (!new com.google.gson.JsonPrimitive(grant.getVersion()).equals(paused.get(id)))
+                    throw new DisputeReviewRequiredException();
+            }
             if (grant.getExpiresAt() != null && !grant.getExpiresAt().isAfter(now)) {
                 expireGrantIfNeeded(grant, now, "subscription_resume");
             } else {
@@ -269,7 +293,37 @@ public class AddonGrantServiceImpl implements AddonGrantService {
                 resumeGrantOrThrow(grant, now);
             }
         }
-        insertLifecycleLedger(clerkUserId, subscriptionId, idempotencyKey, LEDGER_TYPE_ADDON_RESUME, now);
+        // A missing grant may be frozen independently or its balance may have
+        // changed. Roll back the entire restoration until ownership is reviewed.
+        if (paused != null && matched != paused.size()) throw new DisputeReviewRequiredException();
+        insertLifecycleLedger(clerkUserId, subscriptionId, idempotencyKey, LEDGER_TYPE_ADDON_RESUME, now, null);
+    }
+
+    // A dispute win is not a new membership purchase. Resume only the exact grant
+    // versions paused by this dispute, not a different hold on the same account.
+    private com.google.gson.JsonObject disputePause(String user, String subscription, String key) {
+        String pause;
+        if (key.startsWith("dispute:") && key.endsWith(":resume-addons")) {
+            pause = key.substring(0,key.length()-":resume-addons".length()) + ":pause-addons";
+        } else if (key.startsWith("recovery:dispute-won:")) {
+            pause = "recovery:dispute:" + key.substring("recovery:dispute-won:".length());
+        } else return null;
+        var entries = quotaLedgerMapper.selectList(new LambdaQueryWrapper<QuotaLedgerEntity>()
+                .eq(QuotaLedgerEntity::getIdempotencyKey,pause).last("LIMIT 2 FOR UPDATE"));
+        if (entries.size()!=1) throw new DisputeReviewRequiredException();
+        var entry=entries.get(0);
+        if (!user.equals(entry.getClerkUserId()) || !subscription.equals(entry.getSubscriptionId())
+                || !pause.equals(entry.getIdempotencyKey()) || !LEDGER_TYPE_ADDON_PAUSE.equals(entry.getLedgerType())
+                || entry.getBizContext()==null) throw new DisputeReviewRequiredException();
+        try {
+            var context = com.google.gson.JsonParser.parseString(entry.getBizContext()).getAsJsonObject();
+            if (new com.google.gson.JsonPrimitive(false).equals(context.get("overlap"))
+                    && context.has("paused_grants") && context.get("paused_grants").isJsonObject())
+                return context.getAsJsonObject("paused_grants");
+        } catch (com.google.gson.JsonParseException | IllegalStateException malformed) {
+            throw new DisputeReviewRequiredException();
+        }
+        throw new DisputeReviewRequiredException();
     }
 
     @Override
@@ -340,58 +394,143 @@ public class AddonGrantServiceImpl implements AddonGrantService {
         quotaLedgerMapper.insert(ledger);
     }
 
+    public static final class DisputeReviewRequiredException extends RuntimeException {
+        private DisputeReviewRequiredException() {
+            super("Add-on dispute order, grant or freeze evidence is unverified");
+        }
+    }
+
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void freezeForDispute(String paymentIntentId, String disputeId) {
-        String idempotencyKey = "addon-dispute-freeze:" + disputeId;
-        if (hasLedger(LEDGER_TYPE_ADDON_DISPUTE_FREEZE, idempotencyKey)) {
-            return;
-        }
-        UserAddonGrantEntity grant = requireGrantByPaymentIntent(paymentIntentId, "dispute");
-        LocalDateTime now = DateTimeFormats.now();
-        if (!"refunded".equals(grant.getStatus())) {
-            if (!"disputed".equals(grant.getStatus())) {
-                grant.setPreDisputeStatus(grant.getStatus());
-            }
-            grant.setStatus("disputed");
-            grant.setUpdatedAt(now);
-            updateGrantOrThrow(grant, "freeze disputed add-on");
-        }
-        insertDisputeLedger(grant, disputeId, idempotencyKey, LEDGER_TYPE_ADDON_DISPUTE_FREEZE, now);
+        applyDispute(paymentIntentId, disputeId, false);
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void restoreAfterDispute(String paymentIntentId, String disputeId) {
-        String idempotencyKey = "addon-dispute-restore:" + disputeId;
-        if (hasLedger(LEDGER_TYPE_ADDON_DISPUTE_RESTORE, idempotencyKey)) {
-            return;
-        }
-        UserAddonGrantEntity grant = requireGrantByPaymentIntent(paymentIntentId, "dispute restoration");
-        LocalDateTime now = DateTimeFormats.now();
-        if ("disputed".equals(grant.getStatus())) {
-            UserSubscriptionEntity subscription = userSubscriptionMapper.selectByUserForUpdate(grant.getClerkUserId());
-            boolean subscriptionAllowsUse = subscription != null
-                    && BillingEntitlementPolicy.allowsPaidEntitlementConsumption(
-                            subscription.getStatus(), subscription.getGraceEndAt(), now);
-            boolean unexpired = grant.getExpiresAt() == null || grant.getExpiresAt().isAfter(now);
-            grant.setStatus(unexpired && subscriptionAllowsUse ? "active" : "paused");
-            grant.setPreDisputeStatus(null);
-            grant.setUpdatedAt(now);
-            updateGrantOrThrow(grant, "restore disputed add-on");
-        }
-        insertDisputeLedger(grant, disputeId, idempotencyKey, LEDGER_TYPE_ADDON_DISPUTE_RESTORE, now);
+        applyDispute(paymentIntentId, disputeId, true);
     }
 
-    private UserAddonGrantEntity requireGrantByPaymentIntent(String paymentIntentId, String action) {
-        UserAddonGrantEntity grant = userAddonGrantMapper.selectOne(
-                new LambdaQueryWrapper<UserAddonGrantEntity>()
-                        .eq(UserAddonGrantEntity::getStripePaymentIntentId, paymentIntentId)
-                        .last("LIMIT 1"));
-        if (grant == null) {
-            throw new IllegalStateException("Add-on grant not found for " + action + ": " + paymentIntentId);
+    private void applyDispute(String payment, String dispute, boolean restore) {
+        if (payment == null || payment.isBlank() || dispute == null || dispute.isBlank()) {
+            throw new DisputeReviewRequiredException();
         }
-        return grant;
+        // Discover the owner without a lock, then follow the webhook's member -> order -> grant order.
+        var candidate = disputeOrder(payment, false);
+        var member = userSubscriptionMapper.selectByUserForUpdate(candidate.getClerkUserId());
+        var order = disputeOrder(payment, true);
+        if (!order.getId().equals(candidate.getId()) || !order.getClerkUserId().equals(candidate.getClerkUserId())
+                || member == null || !order.getClerkUserId().equals(member.getClerkUserId())) {
+            throw new DisputeReviewRequiredException();
+        }
+        var grants = userAddonGrantMapper.selectList(new LambdaQueryWrapper<UserAddonGrantEntity>()
+                .eq(UserAddonGrantEntity::getStripePaymentIntentId, payment).last("LIMIT 2 FOR UPDATE"));
+        if (grants.size() != 1) throw new DisputeReviewRequiredException();
+        var grant = grants.get(0);
+        if (grant.getId() == null || !"addon".equals(grant.getGrantType())
+                || !payment.equals(grant.getStripePaymentIntentId())
+                || !order.getId().equals(grant.getSourceOrderId())
+                || !order.getClerkUserId().equals(grant.getClerkUserId())
+                || !order.getStripeSessionId().equals(grant.getStripeSessionId())
+                || !order.getFeatureCode().equals(grant.getFeatureCode())
+                || !order.getAddonCode().equals(grant.getAddonCode())
+                || !order.getQuotaAmount().equals(grant.getInitialAmount())
+                || grant.getRemainingAmount() == null || grant.getRemainingAmount() < 0
+                || grant.getRemainingAmount() > grant.getInitialAmount()
+                || defaultLong(grant.getReversedAmount()) != 0 || defaultLong(grant.getQuotaDebtAmount()) != 0
+                || "refunded".equals(grant.getStatus())) throw new DisputeReviewRequiredException();
+
+        String freezeKey = "addon-dispute-freeze:" + dispute;
+        String restoreKey = "addon-dispute-restore:" + dispute;
+        var binding = Map.of("grant_id", grant.getId(), "order_no", order.getOrderNo(),
+                "source_order_id", order.getId(), "payment_intent_id", payment, "session_id", grant.getStripeSessionId());
+        var evidence = GSON.toJsonTree(binding);
+        boolean frozen = false, restored = false;
+        for (var row : quotaLedgerMapper.selectList(new LambdaQueryWrapper<QuotaLedgerEntity>()
+                .in(QuotaLedgerEntity::getIdempotencyKey, freezeKey, restoreKey).last("LIMIT 3 FOR UPDATE"))) {
+            if (!grant.getClerkUserId().equals(row.getClerkUserId()) || !grant.getFeatureCode().equals(row.getFeatureCode())
+                    || !"dispute".equals(row.getSourceType()) || !dispute.equals(row.getSourceId())
+                    || !Long.valueOf(0L).equals(row.getAmount()) || row.getBizContext() == null) {
+                throw new DisputeReviewRequiredException();
+            }
+            try {
+                if (!evidence.equals(com.google.gson.JsonParser.parseString(row.getBizContext()))) {
+                    throw new DisputeReviewRequiredException();
+                }
+            } catch (com.google.gson.JsonParseException malformed) {
+                throw new DisputeReviewRequiredException();
+            }
+            if (!frozen && freezeKey.equals(row.getIdempotencyKey()) && LEDGER_TYPE_ADDON_DISPUTE_FREEZE.equals(row.getLedgerType())) {
+                frozen = true;
+            } else if (!restored && restoreKey.equals(row.getIdempotencyKey()) && LEDGER_TYPE_ADDON_DISPUTE_RESTORE.equals(row.getLedgerType())) {
+                restored = true;
+            } else throw new DisputeReviewRequiredException();
+        }
+        boolean sameDispute = "disputed".equals(order.getStatus()) && List.of(
+                "charge.dispute.created:" + dispute, "charge.dispute.funds_withdrawn:" + dispute,
+                "charge.dispute.closed:" + dispute).contains(java.util.Objects.toString(order.getFailureReason(), ""));
+        boolean completed = "completed".equals(order.getStatus());
+        boolean held = "disputed".equals(grant.getStatus());
+        if (restored) {
+            if (frozen && !held && (sameDispute || (completed && ("dispute_won:" + dispute).equals(order.getFailureReason())))) return;
+            throw new DisputeReviewRequiredException();
+        }
+        LocalDateTime now = DateTimeFormats.now();
+        if (restore) {
+            if (!sameDispute || !frozen || !held || !validPreDisputeStatus(grant.getPreDisputeStatus())) {
+                throw new DisputeReviewRequiredException();
+            }
+            String previous = grant.getPreDisputeStatus();
+            if ("expired".equals(previous) || (grant.getExpiresAt() != null && !grant.getExpiresAt().isAfter(now))) {
+                grant.setStatus("expired");
+            } else if (grant.getRemainingAmount() == 0) {
+                grant.setStatus("depleted");
+            } else {
+                boolean eligible = BillingEntitlementPolicy.allowsPaidEntitlementConsumption(
+                        member.getStatus(), member.getGraceEndAt(), now);
+                // A task failure may have returned units to a previously depleted grant during the hold.
+                grant.setStatus(eligible && !"paused".equals(previous) ? "active" : "paused");
+            }
+            grant.setPreDisputeStatus(null);
+            grant.setUpdatedAt(now);
+            // updateById ignores nulls. Clear the freeze marker in the same versioned write.
+            if (userAddonGrantMapper.update(grant, new UpdateWrapper<UserAddonGrantEntity>()
+                    .eq("id", grant.getId()).set("pre_dispute_status", null)) != 1) {
+                throw new IllegalStateException("Add-on dispute restoration lost the grant lock");
+            }
+        } else {
+            if (frozen && held && (sameDispute || completed)) return;
+            if (frozen || !completed || !validPreDisputeStatus(grant.getStatus())
+                    || ("dispute_won:" + dispute).equals(order.getFailureReason())) throw new DisputeReviewRequiredException();
+            grant.setPreDisputeStatus(grant.getStatus());
+            grant.setStatus("disputed");
+            grant.setUpdatedAt(now);
+            updateGrantOrThrow(grant, "freeze disputed add-on");
+        }
+        insertDisputeLedger(grant, dispute, restore ? restoreKey : freezeKey,
+                restore ? LEDGER_TYPE_ADDON_DISPUTE_RESTORE : LEDGER_TYPE_ADDON_DISPUTE_FREEZE, now, evidence.toString());
+    }
+
+    private static boolean validPreDisputeStatus(String status) {
+        return status != null && List.of("active", "paused", "expired", "depleted").contains(status);
+    }
+
+    private RechargeOrderEntity disputeOrder(String payment, boolean lock) {
+        var rows = rechargeOrderMapper.selectList(new LambdaQueryWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getStripePaymentIntentId, payment)
+                .last(lock ? "LIMIT 2 FOR UPDATE" : "LIMIT 2"));
+        if (rows.size() != 1) throw new DisputeReviewRequiredException();
+        var order = rows.get(0);
+        if (!"addon".equals(order.getOrderType()) || !payment.equals(order.getStripePaymentIntentId())
+                || order.getId() == null || order.getPaidAt() == null || defaultLong(order.getQuotaAmount()) <= 0
+                || order.getOrderNo() == null || order.getOrderNo().isBlank()
+                || order.getStripeSessionId() == null || order.getStripeSessionId().isBlank()
+                || order.getClerkUserId() == null || order.getClerkUserId().isBlank()
+                || order.getFeatureCode() == null || order.getFeatureCode().isBlank()
+                || order.getAddonCode() == null || order.getAddonCode().isBlank()
+                || !order.getAddonCode().equals(order.getPackageCode())) throw new DisputeReviewRequiredException();
+        return order;
     }
 
     private void insertDisputeLedger(
@@ -399,7 +538,7 @@ public class AddonGrantServiceImpl implements AddonGrantService {
             String disputeId,
             String idempotencyKey,
             String ledgerType,
-            LocalDateTime now) {
+            LocalDateTime now, String evidence) {
         QuotaLedgerEntity ledger = new QuotaLedgerEntity();
         ledger.setLedgerNo(generateLedgerNo());
         ledger.setClerkUserId(grant.getClerkUserId());
@@ -412,7 +551,8 @@ public class AddonGrantServiceImpl implements AddonGrantService {
         ledger.setAddonBalanceAfter(sumActiveAddonBalance(
                 grant.getClerkUserId(), grant.getFeatureCode(), now));
         ledger.setCreatedAt(now);
-        quotaLedgerMapper.insert(ledger);
+        ledger.setBizContext(evidence);
+        if (quotaLedgerMapper.insert(ledger) != 1) throw new IllegalStateException("Missing add-on dispute ledger");
     }
 
     private boolean hasLedger(String ledgerType, String idempotencyKey) {
@@ -428,8 +568,9 @@ public class AddonGrantServiceImpl implements AddonGrantService {
             String subscriptionId,
             String idempotencyKey,
             String ledgerType,
-            LocalDateTime now) {
+            LocalDateTime now, String evidence) {
         QuotaLedgerEntity ledger = new QuotaLedgerEntity();
+        ledger.setBizContext(evidence);
         ledger.setLedgerNo(generateLedgerNo());
         ledger.setClerkUserId(clerkUserId);
         ledger.setFeatureCode("addon");

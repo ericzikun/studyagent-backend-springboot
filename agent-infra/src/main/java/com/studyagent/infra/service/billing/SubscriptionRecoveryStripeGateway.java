@@ -302,11 +302,68 @@ public class SubscriptionRecoveryStripeGateway {
             proof.setLastPaymentError(receiptError);if(proof.getLatestCharge()==null&&e.getCharge()!=null)proof.setLatestCharge(e.getCharge());
             return new WriteResult("DECLINED",e.getRequestId(),e.getDeclineCode(),proof);
         }catch(InvalidRequestException e){
+            if ("CREATE_CHECKOUT".equals(action.getActionType())) return checkoutFailure(action, e);
             return new WriteResult("FAILED",e.getRequestId(),Objects.toString(e.getCode(),"invalid_request"),null);
         }catch(StripeException e){
             return new WriteResult("UNKNOWN",e.getRequestId(),e.getClass().getSimpleName(),null);
         }
     }
+    private static final Set<String> CHECKOUT_VALIDATION_CODES = Set.of(
+            "parameter_invalid_boolean", "parameter_invalid_empty", "parameter_invalid_integer",
+            "parameter_invalid_string_blank", "parameter_invalid_string_empty", "parameter_missing",
+            "parameter_unknown", "resource_missing", "url_invalid", "currency_not_supported",
+            "amount_too_large", "amount_too_small");
+    private static final Set<String> CHECKOUT_VALIDATION_PARAMS = Set.of(
+            "customer", "currency", "expires_at", "mode", "client_reference_id", "allow_promotion_codes",
+            "line_items", "line_items[0][price]", "line_items[0][quantity]", "success_url", "cancel_url",
+            "subscription_data", "metadata");
+
+    private static WriteResult checkoutFailure(SubscriptionRecoveryActionEntity action, InvalidRequestException e) {
+        String request = e.getRequestId();
+        if (request == null || !request.matches("req_[A-Za-z0-9_]{1,92}")) request = null;
+        var unverified = new WriteResult("FAILED", request, "checkout_unverified", null);
+        StripeError detail = e.getStripeError();
+        if (request == null || !Integer.valueOf(400).equals(e.getStatusCode()) || e.getCause() != null
+                || detail == null || !"invalid_request_error".equals(detail.getType())
+                || detail.getPaymentIntent() != null || detail.getCharge() != null || detail.getSetupIntent() != null
+                || detail.getPaymentMethod() != null || detail.getDeclineCode() != null
+                || !firstCheckoutDispatch(action)) return unverified;
+
+        var response = detail.getLastResponse();
+        if (response != null && (response.code() != 400 || !request.equals(response.requestId())
+                || (response.idempotencyKey() != null && !action.getProviderIdempotencyKey().equals(response.idempotencyKey()))
+                || !"false".equalsIgnoreCase(response.headers().firstValue("Stripe-Should-Retry").orElse("false"))
+                || !"false".equalsIgnoreCase(response.headers().firstValue("Idempotent-Replayed").orElse("false")))) {
+            return unverified;
+        }
+        // Never copy provider text, metadata paths or unknown codes into persisted evidence.
+        String code = detail.getCode();
+        String param = detail.getParam();
+        if (!Objects.equals(code, e.getCode()) || !Objects.equals(param, e.getParam())
+                || (code == null && param == null)
+                || (code != null && !CHECKOUT_VALIDATION_CODES.contains(code))
+                || (param != null && !CHECKOUT_VALIDATION_PARAMS.contains(param))) return unverified;
+        String reason = "checkout_rejected:" + Objects.toString(code, "none") + ":" + Objects.toString(param, "none");
+        return reason.length() <= 96 ? new WriteResult("FAILED", request, reason, null) : unverified;
+    }
+
+    private static boolean firstCheckoutDispatch(SubscriptionRecoveryActionEntity action) {
+        // markDispatched increments the DB count only. The claimed object still has the pre-dispatch count.
+        if (!Integer.valueOf(0).equals(action.getTransportAttempts()) || action.getFirstDispatchedAt() == null
+                || action.getProviderIdempotencyKey().isBlank() || action.getProviderRequestId() != null
+                || action.getChargeId() != null || action.getPaymentIntentId() != null || action.getLastError() != null) {
+            return false;
+        }
+        if (action.getResultJson() == null) return true;
+        try {
+            var evidence = thaw(action.getResultJson());
+            return evidence != null && Set.of("before_charge_id", "before_latest_invoice", "before_invoice_ids")
+                    .containsAll(evidence.keySet());
+        } catch (IllegalArgumentException invalidEvidence) {
+            return false;
+        }
+    }
+
     private static void outsideTransaction(){
         if(TransactionSynchronizationManager.isActualTransactionActive())throw new IllegalStateException("Recovery network I/O cannot run inside a database transaction");
     }

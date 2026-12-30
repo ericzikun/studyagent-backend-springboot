@@ -2664,7 +2664,7 @@ class SubscriptionPaymentRecoveryMysqlIT {
         insertAddon(1,"test_user","paused","addon",700,NOW.plusDays(40));insertAddon(2,"test_user","paused","addon",300,NOW.plusDays(27));
         var order=new com.studyagent.infra.entity.RechargeOrderEntity();order.setOrderNo(orderNo);order.setOrderType("subscription_replacement");order.setClerkUserId("test_user");order.setTargetPlanCode("pro_monthly");order.setCurrency("hkd");order.setPriceCents(18900);order.setQuotedAmountCents(18900);order.setStatus("pending");
         var expires=java.time.Instant.now().plusSeconds(1860);
-        var params=com.stripe.param.checkout.SessionCreateParams.builder().setCustomer("cus_test").setMode(com.stripe.param.checkout.SessionCreateParams.Mode.SUBSCRIPTION).setExpiresAt(expires.getEpochSecond())
+        var params=com.stripe.param.checkout.SessionCreateParams.builder().setCustomer("cus_test").setMode(com.stripe.param.checkout.SessionCreateParams.Mode.SUBSCRIPTION).setCurrency("hkd").setExpiresAt(expires.getEpochSecond())
                 .putAllMetadata(replacementMetadata(orderNo)).setSubscriptionData(com.stripe.param.checkout.SessionCreateParams.SubscriptionData.builder().putAllMetadata(replacementMetadata(orderNo)).build())
                 .addLineItem(com.stripe.param.checkout.SessionCreateParams.LineItem.builder().setPrice("price_admit").setQuantity(1L).build()).build();
         fixture.service().reserveReplacement("test_user",1L,order,params,expires);
@@ -2820,7 +2820,7 @@ class SubscriptionPaymentRecoveryMysqlIT {
     }
     private static boolean reserveOne(SubscriptionPaymentRecoveryService service,String orderNo){
         var order=new com.studyagent.infra.entity.RechargeOrderEntity();order.setOrderNo(orderNo);order.setOrderType("subscription_replacement");order.setClerkUserId("test_user");order.setTargetPlanCode("pro_monthly");order.setCurrency("hkd");order.setPriceCents(18900);order.setStatus("pending");
-        var params=com.stripe.param.checkout.SessionCreateParams.builder().setCustomer("cus_test").setMode(com.stripe.param.checkout.SessionCreateParams.Mode.SUBSCRIPTION).putMetadata("order_no",orderNo).build();
+        var params=com.stripe.param.checkout.SessionCreateParams.builder().setCustomer("cus_test").setMode(com.stripe.param.checkout.SessionCreateParams.Mode.SUBSCRIPTION).setCurrency("hkd").putMetadata("order_no",orderNo).build();
         try{service.reserveReplacement("test_user",1L,order,params,java.time.Instant.now().plusSeconds(1860));return true;}
         catch(com.studyagent.service.domain.billing.BillingDomainException pending){assertEquals("PAYMENT_PROCESSING",pending.getCode());return false;}
     }
@@ -3239,6 +3239,142 @@ class SubscriptionPaymentRecoveryMysqlIT {
         assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE id=5 AND status='SKIPPED' AND lease_token IS NULL AND lease_until IS NULL"));
         assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recoveries WHERE id=1 AND review_reason='OLD_PAYMENT_AFTER_REPLACEMENT'"));
         org.mockito.Mockito.verify(fixture.stripe(),org.mockito.Mockito.never()).expireReplacement(org.mockito.Mockito.any(),org.mockito.Mockito.any());
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"rejected","closing","unknown","generic","retry","priorPage","lookupFailed","receipt","otherUser","stale","priorRequest","paid"})
+    void rejectedReplacementOnlyReleasesVerifiedEmptyFirstAttempt(String variant) throws Exception {
+        var fixture = s05OpenReplacementFixture();
+        var db = new JdbcTemplate(ds);
+        db.update("UPDATE subscription_payment_recovery_replacements SET state='CREATING',checkout_session_id=NULL WHERE order_no='s05_order'");
+        db.update("""
+                INSERT INTO subscription_payment_recovery_actions
+                (id,recovery_id,action_type,action_key,target_id,status,transport_attempts,first_dispatched_at,lease_token,
+                 scheduled_at,next_run_at,payload_json,version)
+                VALUES(12,1,'CREATE_CHECKOUT','recovery-replacement:s05_order:create','cus_test','DISPATCHING',1,NOW(),'worker',
+                       NOW(),NOW(),JSON_OBJECT('customer','cus_test','mode','subscription','currency','sgd','metadata',
+                         JSON_OBJECT('order_no','s05_order','purchase_type','subscription_replacement','old_subscription_id','sub_test',
+                                     'recovery_id','1','clerk_user_id','test_user','plan_code','pro_monthly')),1)
+                """);
+        if ("closing".equals(variant)) db.update("UPDATE subscription_payment_recoveries SET status='CLOSING',close_reason='REMOTE_CANCELED' WHERE id=1");
+        if ("retry".equals(variant)) db.update("UPDATE subscription_payment_recovery_actions SET transport_attempts=2 WHERE id=12");
+        if ("receipt".equals(variant)) db.update("UPDATE recharge_orders SET stripe_payment_intent_id='pi_present' WHERE order_no='s05_order'");
+        if ("otherUser".equals(variant)) db.update("UPDATE recharge_orders SET clerk_user_id='another' WHERE order_no='s05_order'");
+        if ("paid".equals(variant)) db.update("UPDATE subscription_payment_recovery_replacements SET state='PAID',active_subscription_key=NULL WHERE order_no='s05_order'");
+        if ("priorPage".equals(variant)) org.mockito.Mockito.when(fixture.stripe().findCheckout("cus_test","s05_order")).thenReturn(s05ExpiredSession());
+        if ("lookupFailed".equals(variant)) org.mockito.Mockito.when(fixture.stripe().findCheckout("cus_test","s05_order")).thenThrow(new IllegalStateException("timeout"));
+        if ("paid".equals(variant)) db.update("UPDATE subscription_payment_recoveries SET review_state='IN_PROGRESS',review_reason='OLD_PAYMENT_AFTER_REPLACEMENT' WHERE id=1");
+        if ("priorRequest".equals(variant)) db.update("UPDATE subscription_payment_recovery_actions SET provider_request_id='req_prior' WHERE id=12");
+        var sessions = new SqlSessionTemplate(factory);
+        var action = sessions.getMapper(SubscriptionRecoveryActionMapper.class).selectById(12L);
+        var root = sessions.getMapper(SubscriptionPaymentRecoveryMapper.class).selectById(1L);
+        if ("stale".equals(variant)) action.setLeaseToken("old");
+        var result = new SubscriptionRecoveryStripeGateway.WriteResult("unknown".equals(variant) ? "UNKNOWN" : "FAILED",
+                "req_Test123", "generic".equals(variant) ? "invalid_request" : "checkout_rejected:none:currency", null);
+        ReflectionTestUtils.invokeMethod(fixture.service(), "completeAction",action,root,result);
+        ReflectionTestUtils.invokeMethod(fixture.service(), "completeAction",action,root,result);
+        var saved = sessions.getMapper(SubscriptionRecoveryReplacementMapper.class).selectByOrder("s05_order");
+        boolean released = "rejected".equals(variant) || "closing".equals(variant);
+        assertEquals(released ? "CANCELED" : "paid".equals(variant) ? "PAID" : "CREATING", saved.getState());
+        assertEquals(released || "paid".equals(variant), saved.getActiveSubscriptionKey()==null);
+        assertEquals(released, saved.getClosedAt()!=null);
+        assertEquals(released ? "failed" : "pending",db.queryForObject("SELECT status FROM recharge_orders WHERE order_no='s05_order'",String.class));
+        var after = sessions.getMapper(SubscriptionPaymentRecoveryMapper.class).selectById(1L);
+        assertEquals(root.getStatus(),after.getStatus());
+        if ("paid".equals(variant)) {
+            assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT",after.getReviewReason());
+            assertEquals("IN_PROGRESS",after.getReviewState());
+        }
+        if (released) {
+            assertEquals(root.getReviewState(),after.getReviewState());
+            assertEquals("FAILED",sessions.getMapper(SubscriptionRecoveryActionMapper.class).selectById(12L).getStatus());
+            assertEquals(0,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE action_type IN ('VOID_INVOICE','CANCEL_SUBSCRIPTION')"));
+        }
+    }
+
+    @Test void rejectedReplacementThroughGatewayAllowsFreshReservation() throws Exception {
+        var fixture = paymentFixture(false);
+        prepareReplacement(fixture, "order_denied");
+        var db = new JdbcTemplate(ds);
+        db.update("UPDATE subscription_payment_recovery_actions SET next_run_at='2026-11-01 00:00:00', scheduled_at='2026-11-01 00:00:00' WHERE action_type='CREATE_CHECKOUT'");
+        var gateway = new SubscriptionRecoveryStripeGateway();
+        org.mockito.Mockito.when(fixture.stripe().execute(org.mockito.ArgumentMatchers.any()))
+                .thenAnswer(call -> gateway.execute(call.getArgument(0)));
+        var detail = new com.stripe.model.StripeError();
+        detail.setType("invalid_request_error");
+        detail.setParam("currency");
+        var denied = new com.stripe.exception.InvalidRequestException("bad parameter","currency","req_Denied",null,400,null);
+        denied.setStripeError(detail);
+        try (var sessions = org.mockito.Mockito.mockStatic(com.stripe.model.checkout.Session.class)) {
+            sessions.when(() -> com.stripe.model.checkout.Session.create(org.mockito.ArgumentMatchers.anyMap(),
+                    org.mockito.ArgumentMatchers.any(com.stripe.net.RequestOptions.class))).thenThrow(denied);
+            long id = scalar("SELECT id FROM subscription_payment_recovery_actions WHERE action_type='CREATE_CHECKOUT'");
+            fixture.service().runDueAction(id);
+            fixture.service().runDueAction(id);
+            sessions.verify(() -> com.stripe.model.checkout.Session.create(org.mockito.ArgumentMatchers.anyMap(),
+                    org.mockito.ArgumentMatchers.any(com.stripe.net.RequestOptions.class)),org.mockito.Mockito.times(1));
+        }
+        org.mockito.Mockito.verify(fixture.stripe()).findCheckout("cus_test","order_denied");
+        assertEquals("checkout_rejected:none:currency",db.queryForObject("SELECT last_error FROM subscription_payment_recovery_actions WHERE action_type='CREATE_CHECKOUT'",String.class));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders WHERE order_no='order_denied' AND status='failed'"));
+        assertTrue(reserveOne(fixture.service(),"order_new"));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_replacements WHERE active_subscription_key='sub_test' AND order_no='order_new'"));
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"root","session","order","contract","invoice","remoteCurrency","remoteCustomer","remoteSubscription"})
+    void inconsistentCurrencyCannotReserveReplacement(String changed) throws Exception {
+        var fixture=paymentFixture(false);
+        var snapshot=unpaidSnapshot();
+        if ("invoice".equals(changed)) snapshot.invoice().setCurrency("usd");
+        if ("remoteCurrency".equals(changed)) snapshot.subscription().setCurrency("usd");
+        if ("remoteCustomer".equals(changed)) snapshot.subscription().setCustomer("cus_other");
+        if ("remoteSubscription".equals(changed)) snapshot.subscription().setId("sub_other");
+        paymentReads(fixture.stripe(),java.util.Map.of("in_test",snapshot),false);
+        try(Connection c=ds.getConnection();Statement statement=c.createStatement()){
+            openReplacementWindow(statement);
+            if ("contract".equals(changed)) statement.executeUpdate("UPDATE user_subscriptions SET currency='usd' WHERE id=1");
+            if ("root".equals(changed)) statement.executeUpdate("UPDATE subscription_payment_recoveries SET currency='usd' WHERE id=1");
+        }
+        var order=new com.studyagent.infra.entity.RechargeOrderEntity();
+        order.setOrderNo("inconsistent_currency"); order.setOrderType("subscription_replacement");order.setClerkUserId("test_user");
+        order.setTargetPlanCode("pro_monthly");order.setCurrency("order".equals(changed)?"usd":"hkd");order.setPriceCents(18900);order.setStatus("pending");
+        var params=com.stripe.param.checkout.SessionCreateParams.builder().setCustomer("cus_test")
+                .setMode(com.stripe.param.checkout.SessionCreateParams.Mode.SUBSCRIPTION)
+                .setCurrency("session".equals(changed)?"usd":"hkd").putMetadata("order_no",order.getOrderNo()).build();
+        var error=assertThrows(com.studyagent.service.domain.billing.BillingDomainException.class,
+                () -> fixture.service().reserveReplacement("test_user",1L,order,params,java.time.Instant.now().plusSeconds(1860)));
+        assertEquals("PRICING_CURRENCY_UNAVAILABLE",error.getCode());
+        assertEquals(0,scalar("SELECT COUNT(*) FROM recharge_orders"));
+        assertEquals(0,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_replacements"));
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"legacyUsd","contract","customer","order","remoteCurrency","otherPage","otherPlan","existingContract","closed"})
+    void replacementDispatchRequiresMatchingFrozenContract(String changed) throws Exception {
+        var fixture=paymentFixture(false);
+        prepareReplacement(fixture,"order_stale");
+        var db = new JdbcTemplate(ds);
+        db.update("UPDATE subscription_payment_recovery_actions SET next_run_at='2026-11-01 00:00:00',scheduled_at='2026-11-01 00:00:00' WHERE action_type='CREATE_CHECKOUT'");
+        if ("legacyUsd".equals(changed)) db.update("UPDATE subscription_payment_recovery_actions SET payload_json=JSON_SET(payload_json,'$.currency','usd') WHERE action_type='CREATE_CHECKOUT'");
+        if ("contract".equals(changed)) db.update("UPDATE user_subscriptions SET currency='usd' WHERE id=1");
+        if ("customer".equals(changed)) db.update("UPDATE user_subscriptions SET stripe_customer_id='cus_other' WHERE id=1");
+        if ("order".equals(changed)) db.update("UPDATE recharge_orders SET currency='usd' WHERE order_no='order_stale'");
+        if ("otherPage".equals(changed)) db.update("UPDATE subscription_payment_recovery_replacements SET checkout_session_id='cs_existing' WHERE order_no='order_stale'");
+        if ("otherPlan".equals(changed)) db.update("UPDATE recharge_orders SET target_plan_code='basic_monthly' WHERE order_no='order_stale'");
+        if ("existingContract".equals(changed)) db.update("UPDATE recharge_orders SET stripe_subscription_id='sub_existing' WHERE order_no='order_stale'");
+        if ("closed".equals(changed)) db.update("UPDATE subscription_payment_recovery_replacements SET closed_at=NOW() WHERE order_no='order_stale'");
+        if ("remoteCurrency".equals(changed)) {
+            var changedSnapshot=unpaidSnapshot();changedSnapshot.subscription().setCurrency("usd");
+            paymentReads(fixture.stripe(),java.util.Map.of("in_test",changedSnapshot),false);
+        }
+        org.mockito.Mockito.lenient().when(fixture.stripe().execute(org.mockito.ArgumentMatchers.any()))
+                .thenReturn(new SubscriptionRecoveryStripeGateway.WriteResult("UNKNOWN",null,"no_dispatch_expected",null));
+        var id=scalar("SELECT id FROM subscription_payment_recovery_actions WHERE action_type='CREATE_CHECKOUT'");
+        fixture.service().runDueAction(id);
+        org.mockito.Mockito.verify(fixture.stripe(),org.mockito.Mockito.never()).execute(org.mockito.Mockito.any());
+        assertEquals("REVIEW",db.queryForObject("SELECT status FROM subscription_payment_recovery_actions WHERE action_type='CREATE_CHECKOUT'",String.class));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_replacements WHERE active_subscription_key='sub_test'"));
     }
 
     private PaymentFixture s05OpenReplacementFixture() throws Exception {
@@ -4052,5 +4188,241 @@ class SubscriptionPaymentRecoveryMysqlIT {
         if (superseded) org.mockito.Mockito.verify(domain,org.mockito.Mockito.never()).cancelStudyStripe("sub_pass",false);
         if (!clean && !issued) assertEquals(0,scalar("SELECT COUNT(*) FROM recharge_orders WHERE status='completed'"));
         org.mockito.Mockito.verify(domain,org.mockito.Mockito.never()).refundConflictingStudyInvoice(org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.any());
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"unresolved","legacy_missing","new","legacy","same_pi",
+            "foreign_pi","history","history_pi","history_other_plan","old_period","unrelated","technical","header_change",
+            "payment_event","payment_mismatch","old_grant","mismatched_customer","wrong_currency","header_empty",
+            "legacy_currency","legacy_price","legacy_end","legacy_proration","legacy_discount","legacy_quantity",
+            "line_item","line_currency","negative_line","clover_discount","clover_price","clover_proration",
+            "clover_end","clover_start","clover_subscription","clover_zero_period","missing_latest","sub_quantity",
+            "incomplete_items","missing_lines","wrong_product","clover_quantity","clover_currency",
+            "clover_credit","legacy_credit","clover_foreign_credit","legacy_second_main","legacy_unknown_adjustment",
+            "legacy_unsettled","legacy_open_clean","legacy_open_changed","legacy_remaining","payment_no_subscription",
+            "payment_wrong_subscription","payment_no_subscription_refunded","payment_missing_pi",
+            "annual_credit","annual_last_credit","annual_same_start_credit","annual_invalid_credit","annual_stale_credit","annual_refunded_credit"})
+    @SuppressWarnings("unchecked")
+    void paidUpdateNeverUsesAnOlderCheckoutAsGrantEvidence(String scenario) throws Exception {
+        var db=new JdbcTemplate(ds);
+        var sessions=new SqlSessionTemplate(factory);
+        var users=sessions.getMapper(UserSubscriptionMapper.class);
+        db.update("""
+                UPDATE user_subscriptions SET tier='pro',plan_code='pro_monthly',status='active',
+                    stripe_customer_id='cus_due',stripe_subscription_id='sub_due',current_period_time_zone='UTC',
+                    current_period_start='2026-11-22 09:18:48',current_period_end='2026-12-22 09:18:48' WHERE id=1
+                """);
+        db.update("""
+                INSERT INTO recharge_orders(id,order_no,order_type,clerk_user_id,status,currency,price_cents,
+                    stripe_subscription_id,stripe_payment_intent_id,target_plan_code,paid_at,upgrade_effective_at)
+                VALUES(10,'prior','subscription_upgrade_manual','test_user','completed','hkd',18900,
+                    'sub_due','pi_prior','pro_monthly','2026-11-22 09:18:43','2026-11-22 09:18:48')
+                """);
+        db.update("""
+                INSERT INTO quota_ledger(clerk_user_id,feature_code,ledger_type,subscription_id,source_type,source_id)
+                VALUES('test_user','ai_detection','upgrade_grant','sub_due','checkout_upgrade','prior')
+                """);
+        boolean historical=scenario.startsWith("history");
+        if (historical) db.update("""
+                INSERT INTO recharge_orders(id,order_no,order_type,clerk_user_id,status,currency,price_cents,
+                    stripe_subscription_id,stripe_payment_intent_id,stripe_invoice_id,plan_code,paid_at)
+                VALUES(11,'booked','subscription_upgrade','test_user','completed','hkd',18900,
+                    'sub_due',?,'in_due',?,NOW())
+                ""","history".equals(scenario)?null:"pi_due","history_other_plan".equals(scenario)?"plus_monthly":"pro_monthly");
+        if ("foreign_pi".equals(scenario)) db.update("""
+                INSERT INTO recharge_orders(id,order_no,order_type,clerk_user_id,status,stripe_payment_intent_id)
+                VALUES(12,'other','legacy_recharge','someone_else','failed','pi_due')
+                """);
+        if ("unrelated".equals(scenario)) db.update("UPDATE recharge_orders SET stripe_subscription_id='sub_else' WHERE id=10");
+        boolean annual=scenario.startsWith("annual_");
+        var plan = new com.studyagent.infra.entity.SubscriptionPlanEntity();
+        plan.setPlanCode("pro_monthly"); plan.setTier("pro"); plan.setBillingInterval("month");
+        plan.setStripePriceId("price_b32"); plan.setDetectionQuota(100L);
+        var plans = org.mockito.Mockito.mock(SubscriptionPlanMapper.class);
+        org.mockito.Mockito.when(plans.selectOne(org.mockito.ArgumentMatchers.any())).thenReturn(plan);
+        if (annual) {
+            db.update("UPDATE user_subscriptions SET pending_plan_code='pro_yearly',pending_effective_at=? WHERE id=1",
+                    LocalDateTime.ofEpochSecond("annual_stale_credit".equals(scenario)?1797264700L:1797264740L,0,java.time.ZoneOffset.UTC));
+            plan.setPlanCode("pro_yearly"); plan.setBillingInterval("year");
+            var old=new com.studyagent.infra.entity.SubscriptionPlanEntity();
+            old.setPlanCode("pro_monthly"); old.setBillingInterval("month");
+            org.mockito.Mockito.when(plans.selectOne(org.mockito.ArgumentMatchers.any())).thenReturn(plan,old,plan);
+        }
+        var quotaService = new com.studyagent.infra.service.PlanQuotaServiceImpl(plans, org.mockito.Mockito.mock(AiFeatureDefsMapper.class),
+                sessions.getMapper(UserAiQuotaMapper.class), sessions.getMapper(QuotaLedgerMapper.class), users);
+        var quota = new BillingQuotaGatewayImpl(quotaService,
+                org.mockito.Mockito.mock(com.studyagent.service.domain.quota.AddonGrantService.class));
+        var quotas = org.mockito.Mockito.mock(ObjectProvider.class);
+        org.mockito.Mockito.when(quotas.getIfAvailable()).thenReturn(quota);
+        var webhook = org.mockito.Mockito.spy(new StripeBillingWebhookService(sessions.getMapper(StripeWebhookEventMapper.class),
+                users, plans, null, sessions.getMapper(RechargeOrderMapper.class), org.mockito.Mockito.mock(AnalyticsService.class),
+                quotas, org.mockito.Mockito.mock(ObjectProvider.class), org.mockito.Mockito.mock(ObjectProvider.class),
+                new DataSourceTransactionManager(ds), org.mockito.Mockito.mock(BillingPricingService.class),
+                org.mockito.Mockito.mock(ZonePricingSelectionService.class)));
+        var sub=com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"sub_due","customer":"cus_due","status":"active","currency":"hkd","latest_invoice":"in_due",
+                 "metadata":{"clerk_user_id":"test_user","manual_upgrade_order_no":"prior"},
+                 "current_period_start":1797264740,"current_period_end":1799943140,
+                 "items":{"data":[{"id":"si_due","quantity":1,"price":{"id":"price_b32","recurring":{"interval":"month"}}}]}}
+                """,com.stripe.model.Subscription.class);
+        org.mockito.Mockito.doReturn(sub).when(webhook).retrieveStripeSubscription("sub_due");
+        boolean legacy=scenario.startsWith("legacy");
+        boolean technical="technical".equals(scenario);
+        long total=technical?0L:18900L;
+        String raw="""
+                {"id":"in_due","object":"invoice","customer":"cus_due","currency":"hkd","status":"paid","paid":true,
+                 "billing_reason":"subscription_update","amount_paid":%d,"subtotal":%d,"total":%d,%s
+                 "lines":{"data":[{"id":"il_due","object":"line_item","quantity":1,
+                  "parent":{"subscription_item_details":{"subscription":"sub_due","subscription_item":"si_due","proration":false}},
+                  "pricing":{"price_details":{"price":"price_b32"}},"period":{"start":%d,"end":1799943140}}]}}
+                """.formatted(total,total,total,legacy?"\"subscription\":\"sub_due\",":"\"parent\":{\"subscription_details\":{\"subscription\":\"sub_due\"}},",
+                        "old_period".equals(scenario)?1795339128L:1797264740L);
+        if (legacy) {
+            raw = raw.substring(0,raw.indexOf("\"parent\":")) + """
+                    "type":"subscription","subscription":"sub_due","subscription_item":"si_due","proration":false,
+                    "price":{"id":"price_b32"},"period":{"start":1797264740,"end":1799943140}}]}}
+                    """;
+            if (!"legacy_missing".equals(scenario))
+                raw=raw.replace("\"lines\":","\"payment_intent\":\"pi_due\",\"lines\":");
+        }
+        raw=raw.replace("\"quantity\":1", "\"quantity\":1,\"amount\":18900,\"currency\":\"hkd\"");
+        switch (scenario) {
+            case "legacy_currency","clover_currency" -> raw=raw.replace("hkd","usd");
+            case "legacy_price","clover_price" -> raw=raw.replace("price_b32","price_prior");
+            case "legacy_end","clover_end" -> raw=raw.replace("1799943140","1799943139");
+            case "clover_start" -> raw=raw.replace("1797264740","1797264741");
+            case "legacy_proration","clover_proration" -> raw=raw.replace("\"proration\":false","\"proration\":true");
+            case "legacy_quantity","clover_quantity" -> raw=raw.replace("\"quantity\":1","\"quantity\":2");
+            case "line_item" -> raw=raw.replace("si_due","si_other");
+            case "line_currency" -> raw=raw.replace("\"amount\":18900,\"currency\":\"hkd\"","\"amount\":18900,\"currency\":\"usd\"");
+            case "negative_line" -> raw=raw.replace("\"amount\":18900","\"amount\":-18900");
+            case "clover_subscription" -> raw=raw.replace("\"subscription\":\"sub_due\",\"subscription_item\"", "\"subscription\":\"sub_other\",\"subscription_item\"");
+            case "clover_zero_period" -> {
+                raw=raw.replace("1799943140","1797264740");
+                sub.setCurrentPeriodEnd(1797264740L);
+            }
+            case "missing_latest" -> sub.setLatestInvoice((String)null);
+            case "sub_quantity" -> sub.getItems().getData().get(0).setQuantity(2L);
+            case "incomplete_items" -> sub.getItems().setHasMore(true);
+            case "missing_lines" -> raw=raw.substring(0,raw.indexOf("\"lines\":"))+"\"lines\":{\"data\":[]}}";
+            case "wrong_product" -> plan.setStripePriceId("price_unrelated");
+            case "legacy_discount","clover_discount" -> raw=raw.replace("\"amount_paid\":18900","\"amount_paid\":15900")
+                    .replace("\"total\":18900","\"total\":15900");
+        }
+        if (scenario.endsWith("_credit") || scenario.endsWith("_main") || scenario.endsWith("_adjustment")) {
+            var sale=com.google.gson.JsonParser.parseString(raw).getAsJsonObject();
+            var lines=sale.getAsJsonObject("lines").getAsJsonArray("data");
+            var principal=lines.get(0).deepCopy();
+            var adjustment=lines.get(0).getAsJsonObject();
+            adjustment.addProperty("amount",-1000L);
+            adjustment.addProperty("id","il_adjustment");
+            adjustment.getAsJsonObject("period").addProperty("start","annual_same_start_credit".equals(scenario)?1797264740L:1797264700L);
+            var fields=legacy?adjustment:adjustment.getAsJsonObject("parent").getAsJsonObject("subscription_item_details");
+            fields.addProperty("proration",!"legacy_second_main".equals(scenario));
+            if ("legacy_unknown_adjustment".equals(scenario)) fields.remove("proration");
+            if ("clover_foreign_credit".equals(scenario)) fields.addProperty("subscription","sub_else");
+            if (annual) {
+                sub.setCurrentPeriodEnd(1828800740L);
+                sub.getItems().getData().get(0).getPrice().getRecurring().setInterval("year");
+                principal.getAsJsonObject().getAsJsonObject("period").addProperty("end",1828800740L);
+                if ("annual_invalid_credit".equals(scenario))
+                    principal.getAsJsonObject().getAsJsonObject("pricing").getAsJsonObject("price_details").addProperty("price","price_else");
+            }
+            lines.add(principal);
+            if ("annual_last_credit".equals(scenario)) lines.add(lines.remove(0));
+            sale.addProperty("amount_paid",17900L); sale.addProperty("total",17900L);
+            raw=sale.toString();
+        }
+        var live=com.stripe.model.StripeObject.deserializeStripeObject(raw,com.stripe.model.Invoice.class,null);
+        live.setSubscription("sub_due");
+        // An invoice_payment event requires an SDK retrieve. Retain the HTTP
+        // response so Clover's line fields are available to getRawJsonObject().
+        live.setLastResponse(new com.stripe.net.StripeResponse(200,com.stripe.net.HttpHeaders.of(java.util.Map.of()),raw));
+        String pi=java.util.Set.of("unresolved","legacy_missing","technical").contains(scenario)?null:
+                "same_pi".equals(scenario)?"pi_prior":"pi_due";
+        live.setPaymentIntent(pi);
+        org.mockito.Mockito.doReturn(live).when(webhook).retrieveStripeInvoice("in_due");
+        var stripe=org.mockito.Mockito.mock(SubscriptionRecoveryStripeGateway.class);
+        ReflectionTestUtils.setField(webhook,"refundGateway",stripe);
+        var header=com.stripe.model.StripeObject.deserializeStripeObject(live.toJson(),com.stripe.model.Invoice.class,null);
+        if (scenario.startsWith("payment_no_subscription")) {
+            header.setSubscription((String)null); header.setLines(null);
+        }
+        if ("payment_wrong_subscription".equals(scenario)) header.setSubscription("sub_other");
+        if ("payment_missing_pi".equals(scenario)) header.setPaymentIntent((String)null);
+        if ("header_change".equals(scenario) || "legacy_open_changed".equals(scenario)) header.setPaymentIntent("pi_changed");
+        if ("header_empty".equals(scenario)) header.setPaymentIntent((String)null);
+        if ("mismatched_customer".equals(scenario)) live.setCustomer("cus_foreign");
+        if ("wrong_currency".equals(scenario)) live.setCurrency("usd");
+        if ("old_grant".equals(scenario)) sub.setLatestInvoice("in_next");
+        org.mockito.Mockito.when(stripe.readInvoiceHeader("in_due")).thenReturn(header);
+        org.mockito.Mockito.when(stripe.hasPaymentRefund("pi_due")).thenAnswer(call -> {
+            assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+            return java.util.Set.of("legacy_unsettled","legacy_remaining","payment_no_subscription_refunded","annual_refunded_credit").contains(scenario);
+        });
+        boolean late = scenario.startsWith("legacy_open") || "legacy_unsettled".equals(scenario) || "legacy_remaining".equals(scenario);
+        if (late) {
+            var stale = com.google.gson.JsonParser.parseString(raw).getAsJsonObject();
+            stale.remove("payment_intent");
+            if ("legacy_remaining".equals(scenario)) stale.addProperty("amount_remaining",18900);
+            else { stale.addProperty("paid",false); stale.addProperty("status","open"); }
+            raw = stale.toString();
+        }
+        String json="""
+                {"id":"evt_first","object":"event","type":"invoice.paid","created":1797268340,
+                "api_version":"2025-12-15.clover","data":{"object":%s}}
+                """.formatted(raw);
+        if (late) json=json.replace("invoice.paid","invoice.payment_succeeded").replace("2025-12-15.clover","2023-10-16");
+        if (scenario.startsWith("payment_")) json="""
+                {"id":"evt_first","object":"event","type":"invoice_payment.paid","created":1797268340,
+                "api_version":"2025-12-15.clover","data":{"object":{"id":"inpay_due","object":"invoice_payment",
+                "invoice":"in_due","payment":{"type":"payment_intent","payment_intent":"%s"}}}}
+                """.formatted("payment_mismatch".equals(scenario)?"pi_prior":"pi_due");
+        var event=com.stripe.net.ApiResource.GSON.fromJson(json,com.stripe.model.Event.class);
+        boolean independent=java.util.Set.of("new","legacy","unrelated","payment_event","legacy_discount","clover_discount","legacy_credit","clover_credit","legacy_open_clean","annual_credit","annual_last_credit","annual_same_start_credit").contains(scenario);
+        boolean accepted=independent||technical;
+        assertEquals(accepted,webhook.process(event));
+        if (late && !"legacy_open_changed".equals(scenario))
+            org.mockito.Mockito.verify(stripe).hasPaymentRefund("pi_due");
+        assertFalse(webhook.process(event));
+        assertEquals(accepted?"succeeded":"review_required",db.queryForObject("SELECT status FROM stripe_webhook_events WHERE event_id='evt_first'",String.class));
+        if (independent) {
+            String grant=annual?"plan_reset":"upgrade_grant";
+            assertEquals(PLAN_FEATURE_COUNT,scalar("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='"+grant+"' AND invoice_id='in_due'"));
+            if (annual) {
+                assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders WHERE order_type='subscription_renewal' AND stripe_invoice_id='in_due'"));
+                assertEquals(LocalDateTime.ofEpochSecond(1828800740L,0,java.time.ZoneOffset.UTC),
+                        db.queryForObject("SELECT current_period_end FROM user_subscriptions WHERE id=1",LocalDateTime.class));
+            }
+            assertEquals(LocalDateTime.ofEpochSecond(1797264740L,0,java.time.ZoneOffset.UTC),
+                    db.queryForObject("SELECT current_period_start FROM user_subscriptions WHERE id=1",LocalDateTime.class));
+            assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders WHERE stripe_invoice_id='in_due' AND stripe_payment_intent_id='pi_due' AND status='completed'"));
+            db.update("UPDATE user_ai_quotas SET plan_balance=7 WHERE feature_code='ai_detection'");
+            assertTrue(webhook.process(com.stripe.net.ApiResource.GSON.fromJson(
+                    json.replace("evt_first","evt_second").replace("invoice.paid","invoice.payment_succeeded"),com.stripe.model.Event.class)));
+            assertEquals(7,scalar("SELECT plan_balance FROM user_ai_quotas WHERE feature_code='ai_detection'"));
+            if ("annual_same_start_credit".equals(scenario)) {
+                // A different notification can contain only the first credit line of a paginated invoice.
+                var partial = com.google.gson.JsonParser.parseString(json).getAsJsonObject();
+                partial.addProperty("id","evt_paginated");
+                var lines = partial.getAsJsonObject("data").getAsJsonObject("object").getAsJsonObject("lines");
+                lines.getAsJsonArray("data").remove(1);
+                lines.addProperty("has_more",true);
+                assertTrue(webhook.process(com.stripe.net.ApiResource.GSON.fromJson(partial,com.stripe.model.Event.class)));
+                assertEquals(7,scalar("SELECT plan_balance FROM user_ai_quotas WHERE feature_code='ai_detection'"));
+            }
+            if (annual) {
+                assertEquals(LocalDateTime.ofEpochSecond(1797264740L,0,java.time.ZoneOffset.UTC),
+                        db.queryForObject("SELECT current_period_start FROM user_subscriptions WHERE id=1",LocalDateTime.class));
+                assertEquals(LocalDateTime.ofEpochSecond(1828800740L,0,java.time.ZoneOffset.UTC),
+                        db.queryForObject("SELECT current_period_end FROM user_subscriptions WHERE id=1",LocalDateTime.class));
+            }
+            assertEquals(PLAN_FEATURE_COUNT,scalar("SELECT COUNT(*) FROM quota_ledger WHERE invoice_id='in_due'"));
+        } else {
+            assertEquals(1,scalar("SELECT COUNT(*) FROM quota_ledger"));
+            assertEquals(historical?1:0,scalar("SELECT COUNT(*) FROM recharge_orders WHERE stripe_invoice_id='in_due'"));
+            assertEquals(1,scalar("SELECT COUNT(*) FROM user_subscriptions WHERE current_period_end='2026-12-22 09:18:48'"));
+        }
+        assertEquals(1,scalar("SELECT COUNT(*) FROM recharge_orders WHERE id=10 AND status='completed' AND stripe_payment_intent_id='pi_prior' AND stripe_invoice_id IS NULL"));
     }
 }

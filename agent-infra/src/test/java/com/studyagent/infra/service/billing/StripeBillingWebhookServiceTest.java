@@ -5558,13 +5558,34 @@ class StripeBillingWebhookServiceTest {
         org.mockito.Mockito.doReturn(sub).when(handler).retrieveStripeSubscription(sub.getId());
         Invoice invoice = new Invoice();
         invoice.setId("in_interval");
+        if (paid > 0) {
+            invoice.setPaymentIntent("pi_interval");
+            invoice.setCustomer("cus_interval");
+            item.setId("si_interval");
+            item.setQuantity(1L);
+            invoice.setLines(com.stripe.net.ApiResource.GSON.fromJson("""
+                    {"data":[{"type":"subscription","subscription":"sub_interval","subscription_item":"si_interval",
+                    "price":{"id":"price_year"},"proration":false,"quantity":1,"currency":"sgd","amount":10999,
+                    "period":{"start":1803643200,"end":1835179200}}]}
+                    """,com.stripe.model.InvoiceLineItemCollection.class));
+        }
         invoice.setSubscription(sub.getId());
         invoice.setBillingReason(reason);
         invoice.setCurrency("sgd");
         invoice.setAmountPaid(paid);
         invoice.setSubtotal(subtotal);
         invoice.setTotal(paid);
-        invokeHandleInvoicePaid(handler, invoice, sub.getId(), 1803646800L);
+        if (paid > 0) {
+            var refunds = org.mockito.Mockito.mock(SubscriptionRecoveryStripeGateway.class);
+            org.springframework.test.util.ReflectionTestUtils.setField(handler,"refundGateway",refunds);
+            var event = com.stripe.net.ApiResource.GSON.fromJson("""
+                    {"id":"evt_interval","object":"event","type":"invoice.paid","data":{"object":%s}}
+                    """.formatted(invoice.toJson()), Event.class);
+            Object checked = org.springframework.test.util.ReflectionTestUtils.invokeMethod(handler,"verifyUnissuedPayment",event);
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(handler,"handleInvoicePaid",
+                    invoice,sub.getId(),1803646800L,invoice.getRawJsonObject(),checked);
+            verify(refunds).hasPaymentRefund("pi_interval");
+        } else invokeHandleInvoicePaid(handler, invoice, sub.getId(), 1803646800L);
         Instant start = Instant.parse("2027-02-26T12:00:00Z");
         Instant end = Instant.parse("2027-03-26T12:00:00Z");
         var order = org.mockito.ArgumentCaptor.forClass(RechargeOrderEntity.class);
@@ -5686,7 +5707,7 @@ class StripeBillingWebhookServiceTest {
     }
 
     @Test
-    void priorUpgradeInvoiceKeepsOriginalLedgerKeyEvenIfReservationIsStillPresent() throws Exception {
+    void priorUpgradeInvoiceWithConfirmedGrantNeverReissuesEvenWithReservation() throws Exception {
         var f = downgradeFixture("month", "year", "subscription_update", 10999, false);
         var previous = new RechargeOrderEntity();
         previous.setOrderType("subscription_upgrade");
@@ -5695,10 +5716,9 @@ class StripeBillingWebhookServiceTest {
         previous.setStripeInvoiceId("in_due");
         previous.setStatus("completed");
         when(rechargeOrderMapper.selectOne(any())).thenReturn(null, previous, null);
-        when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
+        when(rechargeOrderMapper.selectCurrentGrantInvoiceId("user_1", "sub_due")).thenReturn("in_due");
         invokeHandle(f.handler(), f.event());
-        verify(billingQuotaGateway).addFullPlanForUpgrade("user_1", "sub_due", "basic_yearly",
-                Instant.ofEpochSecond(1803643200L), Instant.parse("2027-03-26T12:00:00Z"), "in_due");
+        verify(billingQuotaGateway, never()).addFullPlanForUpgrade(any(), any(), any(), any(), any(), any());
         verify(billingQuotaGateway, never()).resetFromPaidInvoice(any(), any(), any(), any(), any(), any(), any());
         verify(rechargeOrderMapper, never()).insert(any(RechargeOrderEntity.class));
     }

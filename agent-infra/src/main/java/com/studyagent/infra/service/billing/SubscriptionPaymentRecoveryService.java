@@ -1408,6 +1408,16 @@ public class SubscriptionPaymentRecoveryService {
                     if(replacement!=null&&replacement.getCheckoutSessionId()==null&&action.getFirstDispatchedAt()==null){replacement.setState("CANCELED");replacement.setActiveSubscriptionKey(null);replacement.setClosedAt(DateTimeFormats.now());replacements.updateById(replacement);}
                 }else if(!freshProtection(snapshot)){r.setProtectionState("PENDING");repairProtection(r,snapshot);recoveries.updateById(r);return null;}
                 else if(windowPayment||hasUncertainPayment(r,null))return null;
+                else if (!canDispatchReplacement(user,r,snapshot,action)) {
+                    action.setStatus("REVIEW");
+                    action.setLastError("REPLACEMENT_CONTRACT_UNVERIFIED");
+                    actions.updateById(action);
+                    if (!activeReview(r)) {
+                        review(r,"REPLACEMENT_CONTRACT_UNVERIFIED");
+                        recoveries.updateById(r);
+                    }
+                    return null;
+                }
             }else if(Set.of("SHIFT_RENEWAL","RELEASE_SCHEDULE").contains(action.getActionType())){
                 if(actions.selectByRecovery(r.getId()).stream().anyMatch(a->"SET_CANCEL_PREFERENCE".equals(a.getActionType()) && Set.of("READY","DISPATCHING","UNKNOWN","REVIEW").contains(a.getStatus())))return null;
                 if(!currentRecovery(user,r))skip="SKIPPED_SUPERSEDED";
@@ -1557,7 +1567,7 @@ public class SubscriptionPaymentRecoveryService {
     }
 
     private static boolean preserveActionReview(SubscriptionPaymentRecoveryEntity root, SubscriptionRecoveryActionEntity action) {
-        return activeReview(root) && (replacementExpiry(action) || invoiceClose(action)
+        return activeReview(root) && ("CREATE_CHECKOUT".equals(action.getActionType()) || replacementExpiry(action) || invoiceClose(action)
                 || ("OLD_PAYMENT_AFTER_REPLACEMENT".equals(root.getReviewReason())
                     && ("CANCEL_SUBSCRIPTION".equals(action.getActionType()) || "CANCEL_SCHEDULE".equals(action.getActionType()))));
     }
@@ -1758,16 +1768,74 @@ public class SubscriptionPaymentRecoveryService {
             return null;
         }
     }
+    // Only a first, explicit validation rejection plus a complete, empty customer lookup
+    // can release a reservation. Transport failures and historic generic errors stay held.
+    private String rejectedEmptyCheckout(SubscriptionRecoveryActionEntity claimed, SubscriptionPaymentRecoveryEntity root,
+                                         SubscriptionRecoveryStripeGateway.WriteResult result) {
+        if (!"CREATE_CHECKOUT".equals(claimed.getActionType()) || !"FAILED".equals(result.state())
+                || result.error()==null || !result.error().startsWith("checkout_rejected:")
+                || result.requestId()==null || result.object()!=null || claimed.getPayloadJson()==null) return null;
+        try {
+            var payload = JsonParser.parseString(claimed.getPayloadJson()).getAsJsonObject();
+            String number = metadata(payload, "order_no");
+            if (number == null || number.isBlank() || root.getStripeCustomerId()==null
+                    || !root.getStripeCustomerId().equals(string(payload,"customer"))
+                    || !"subscription".equals(string(payload,"mode"))
+                    || !"subscription_replacement".equals(metadata(payload,"purchase_type"))
+                    || !String.valueOf(root.getId()).equals(metadata(payload,"recovery_id"))
+                    || !root.getClerkUserId().equals(metadata(payload,"clerk_user_id"))
+                    || !root.getStripeSubscriptionId().equals(metadata(payload,"old_subscription_id"))) return null;
+            return stripe.findCheckout(root.getStripeCustomerId(), number)==null ? number : null;
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    private boolean closeRejectedReplacement(SubscriptionPaymentRecoveryEntity root, SubscriptionRecoveryActionEntity action,
+                                             String number) {
+        if (!"CREATE_CHECKOUT".equals(action.getActionType()) || !root.getId().equals(action.getRecoveryId())
+                || !Integer.valueOf(1).equals(action.getTransportAttempts()) || action.getFirstDispatchedAt()==null
+                || !root.getStripeCustomerId().equals(action.getTargetId())
+                || !("recovery-replacement:"+number+":create").equals(action.getActionKey())
+                || action.getPaymentIntentId()!=null || action.getChargeId()!=null)
+            return false;
+        var replacement = replacements.selectByOrder(number);
+        if (replacement == null || !root.getId().equals(replacement.getRecoveryId())
+                || !root.getClerkUserId().equals(replacement.getClerkUserId())
+                || !root.getStripeSubscriptionId().equals(replacement.getOldSubscriptionId())
+                || !root.getStripeSubscriptionId().equals(replacement.getActiveSubscriptionKey())
+                || !("CREATING".equals(replacement.getState()) || "UNKNOWN".equals(replacement.getState()))
+                || replacement.getCheckoutSessionId()!=null || replacement.getNewSubscriptionId()!=null
+                || replacement.getClosedAt()!=null || !number.equals(replacement.getOrderNo())) return false;
+        var order = orders.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getOrderNo, number).last("FOR UPDATE"));
+        if (order==null || !"pending".equals(order.getStatus()) || !"subscription_replacement".equals(order.getOrderType())
+                || !number.equals(order.getOrderNo()) || !root.getClerkUserId().equals(order.getClerkUserId())
+                || !Objects.equals(replacement.getTargetPlanCode(),order.getTargetPlanCode())
+                || order.getStripeSessionId()!=null || order.getStripeSubscriptionId()!=null || order.getPaidAt()!=null
+                || order.getStripeInvoiceId()!=null || order.getStripePaymentIntentId()!=null) return false;
+        order.setStatus("failed");
+        order.setFailureReason("replacement_checkout_rejected");
+        replacement.setState("CANCELED");
+        replacement.setActiveSubscriptionKey(null);
+        replacement.setClosedAt(DateTimeFormats.now());
+        if (orders.updateById(order)!=1 || replacements.updateById(replacement)!=1) throw incomplete(number);
+        // Existing recovery/review, original invoice and retry policy are owned by the normal reconciler.
+        return true;
+    }
+
     private void completeAction(SubscriptionRecoveryActionEntity claimed,SubscriptionPaymentRecoveryEntity before,SubscriptionRecoveryStripeGateway.WriteResult result){
         completeAction(claimed,before,result,null);
     }
     private void completeAction(SubscriptionRecoveryActionEntity claimed,SubscriptionPaymentRecoveryEntity before,SubscriptionRecoveryStripeGateway.WriteResult result,SubscriptionRecoveryStripeGateway.Snapshot beforeSnapshot){
         var closeReadback = readFailedClose(claimed, result);
+        String rejected = rejectedEmptyCheckout(claimed, before, result);
         locked(before.getId(),(user,root)->{
             var action=actions.selectForUpdate(claimed.getId());
             if(action==null||!"DISPATCHING".equals(action.getStatus())||!Objects.equals(action.getLeaseToken(),claimed.getLeaseToken())||!Objects.equals(action.getVersion(),claimed.getVersion()))return null;
             var details=action.getResultJson()==null?new LinkedHashMap<String,Object>():new LinkedHashMap<>(SubscriptionRecoveryStripeGateway.thaw(action.getResultJson()));
             boolean mail="SEND_EMAIL".equals(action.getActionType());
+            boolean firstReceipt = action.getProviderRequestId()==null;
             if(!mail)action.setProviderRequestId(result.requestId());
             if(mail)details.put("provider_message_id",result.requestId());
             // The token/version CAS below owns all result fields; no stale worker may persist them.
@@ -1815,6 +1883,8 @@ public class SubscriptionPaymentRecoveryService {
                 }
                 var recharge=orders.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>().eq(RechargeOrderEntity::getOrderNo,order));if(recharge!=null)bindReplacementPage(recharge,session);
             }
+            if (rejected!=null && firstReceipt && Objects.equals(action.getPayloadJson(),claimed.getPayloadJson())
+                    && closeRejectedReplacement(root,action,rejected)) return null;
             if("FAILED".equals(status) && !preserveActionReview(root, action)){
                 review(root,"REMOTE_ACTION_FAILED:"+action.getActionType());
                 if("SHIFT_RENEWAL".equals(action.getActionType()))root.setAnchorSyncState("REVIEW");
@@ -2597,12 +2667,57 @@ public class SubscriptionPaymentRecoveryService {
         Long due=adjustedAmount(expected,original);
         return due!=null && due.equals(preview.invoice().getAmountDue());
     }
+    private static boolean matchesReplacementContract(UserSubscriptionEntity user, SubscriptionPaymentRecoveryEntity root,
+                                                       SubscriptionRecoveryStripeGateway.Snapshot snapshot,
+                                                       String customer, String currency) {
+        var sub = snapshot.subscription();
+        var invoice = snapshot.invoice();
+        return sub != null && invoice != null && currentRecovery(user, root)
+                && customer != null && !customer.isBlank() && customer.equals(root.getStripeCustomerId())
+                && customer.equals(user.getStripeCustomerId()) && customer.equals(sub.getCustomer())
+                && customer.equals(invoice.getCustomer()) && root.getStripeInvoiceId().equals(invoice.getId())
+                && root.getStripeSubscriptionId().equals(sub.getId()) && sub.getId().equals(invoice.getSubscription())
+                && currency != null && currency.matches("[a-zA-Z]{3}") && currency.equalsIgnoreCase(root.getCurrency())
+                && currency.equalsIgnoreCase(invoice.getCurrency()) && currency.equalsIgnoreCase(sub.getCurrency())
+                && (user.getCurrency()==null || user.getCurrency().isBlank() || currency.equalsIgnoreCase(user.getCurrency()));
+    }
+
+    private boolean canDispatchReplacement(UserSubscriptionEntity user, SubscriptionPaymentRecoveryEntity root,
+                                           SubscriptionRecoveryStripeGateway.Snapshot snapshot, SubscriptionRecoveryActionEntity action) {
+        JsonObject params = JsonParser.parseString(action.getPayloadJson()).getAsJsonObject();
+        String number = metadata(params,"order_no");
+        if (number == null || number.isBlank() || !root.getId().equals(action.getRecoveryId())
+                || !("recovery-replacement:"+number+":create").equals(action.getActionKey())
+                || !root.getStripeCustomerId().equals(action.getTargetId())
+                || !matchesReplacementContract(user,root,snapshot,string(params,"customer"),string(params,"currency")))
+            return false;
+        var replacement = replacements.selectActive(root.getStripeSubscriptionId());
+        if (replacement == null || !number.equals(replacement.getOrderNo()) || !root.getId().equals(replacement.getRecoveryId())
+                || !root.getStripeSubscriptionId().equals(replacement.getOldSubscriptionId())
+                || !root.getClerkUserId().equals(replacement.getClerkUserId())
+                || replacement.getCheckoutSessionId()!=null || replacement.getNewSubscriptionId()!=null
+                || !("CREATING".equals(replacement.getState()) || "UNKNOWN".equals(replacement.getState()))
+                || replacement.getClosedAt()!=null || replacement.getQuoteSnapshot()==null
+                || !params.equals(JsonParser.parseString(replacement.getQuoteSnapshot()))) return false;
+        var order = orders.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getOrderNo, number).last("FOR UPDATE"));
+        return order!=null && number.equals(order.getOrderNo()) && "pending".equals(order.getStatus())
+                && "subscription_replacement".equals(order.getOrderType()) && root.getClerkUserId().equals(order.getClerkUserId())
+                && replacement.getTargetPlanCode()!=null && replacement.getTargetPlanCode().equals(order.getTargetPlanCode())
+                && order.getStripeSubscriptionId()==null
+                && root.getCurrency().equalsIgnoreCase(order.getCurrency()) && order.getStripeSessionId()==null
+                && order.getStripeInvoiceId()==null && order.getStripePaymentIntentId()==null && order.getPaidAt()==null;
+    }
+
     public ReplacementReservation reserveReplacement(String userId,long id,RechargeOrderEntity order,SessionCreateParams params,Instant expires){
         var root=owned(userId,id);
         var expired = verifiedExpiredPages(root);
         var snapshot=stripe.readInvoice(root.getStripeInvoiceId());
         return checkoutLocked(id,(user,r)->{
             requireReplacementEligible(user,r,snapshot,expired);
+            if (!matchesReplacementContract(user,r,snapshot,params.getCustomer(),params.getCurrency())
+                    || !r.getCurrency().equalsIgnoreCase(order.getCurrency()))
+                throw BillingPricingService.unavailable("Replacement currency changed before reservation");
             if(expires.isAfter(instant(r.getDeadlineAt()))||expires.isBefore(Instant.now().plusSeconds(1800)))throw new BillingDomainException("BILLING_INVOICE_NOT_AVAILABLE","Not enough time remains for checkout");
             var existing=replacements.selectActive(r.getStripeSubscriptionId());if(existing!=null)throw new BillingDomainException("PAYMENT_PROCESSING","Checkout is being verified");
             if(!Objects.equals(order.getClerkUserId(),userId)||!"subscription_replacement".equals(order.getOrderType()))throw new IllegalArgumentException("Invalid replacement order");

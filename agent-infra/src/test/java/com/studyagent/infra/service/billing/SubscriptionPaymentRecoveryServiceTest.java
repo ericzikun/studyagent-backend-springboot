@@ -2130,9 +2130,11 @@ class SubscriptionPaymentRecoveryServiceTest {
             when(replacements.insert(any(SubscriptionRecoveryReplacementEntity.class))).thenAnswer(call->{
                 SubscriptionRecoveryReplacementEntity row=call.getArgument(0);row.setId(71L);active.set(row);return 1;
             });
-            var order=new RechargeOrderEntity();order.setOrderNo("order_mail_hold");order.setClerkUserId("user");order.setOrderType("subscription_replacement");order.setTargetPlanCode("pro_monthly");
+            snap.subscription().setCurrency("usd");
+            users.selectByUserForUpdate("user").setStripeCustomerId("cus_old");
+            var order=new RechargeOrderEntity();order.setOrderNo("order_mail_hold");order.setCurrency("usd");order.setClerkUserId("user");order.setOrderType("subscription_replacement");order.setTargetPlanCode("pro_monthly");
             var params=com.stripe.param.checkout.SessionCreateParams.builder().setCustomer("cus_old")
-                    .setMode(com.stripe.param.checkout.SessionCreateParams.Mode.SUBSCRIPTION).putMetadata("order_no","order_mail_hold").build();
+                    .setMode(com.stripe.param.checkout.SessionCreateParams.Mode.SUBSCRIPTION).setCurrency("usd").putMetadata("order_no","order_mail_hold").build();
             var reservation=service.reserveReplacement("user",1L,order,params,Instant.now().plusSeconds(1860));
             assertEquals(71L,reservation.replacementId());assertEquals("CREATING",active.get().getState());assertEquals("sub_old",active.get().getActiveSubscriptionKey());
             assertEquals("READY",actions.selectById(reservation.actionId()).getStatus());

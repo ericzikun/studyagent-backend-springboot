@@ -250,7 +250,11 @@ class BillingDomainServiceImplTest {
         org.springframework.test.util.ReflectionTestUtils.setField(service, "paymentRecoveryService", coordinator);
         org.springframework.test.util.ReflectionTestUtils.setField(service, "paymentRecoveryAccessService", resolver);
         org.springframework.test.util.ReflectionTestUtils.setField(service, "transactionManager", transactionManager);
-        var result = org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> service.cancelAtPeriodEnd("user_badge"));
+        var stale = assertThrows(BillingDomainException.class, () -> service.cancelAtPeriodEnd("user_badge", "sub_previous"));
+        assertEquals("PAYMENT_PROCESSING", stale.getCode());
+        org.mockito.Mockito.verifyNoInteractions(coordinator);
+        var result = org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> service.cancelAtPeriodEnd("user_badge", "sub_badge"));
+        if (locked) assertEquals(List.of("resolve_payment","cancel_subscription"), result.getAvailableActions());
         org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> service.resumeSubscription("user_badge"));
         verify(coordinator).setCancellationPreference("user_badge", 91L, true);
         verify(coordinator).setCancellationPreference("user_badge", 91L, false);

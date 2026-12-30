@@ -46,6 +46,33 @@ class PaymentRecoveryAccessServiceImplTest {
         assertEquals(List.of(), access.summary().allowedActions());
         assertEquals("pro", access.summary().displayTier());
     }
+    @Test void unconfirmedCancellationSurvivesPaymentAndRequiresItsOwnContractReceipt() {
+        var r = fixture("OPEN_MANUAL");
+        var user = users.selectByUser("user");
+        user.setCancelAtPeriodEnd(true);
+        r.setProtectionState("PENDING");
+        assertTrue(service.resolve("user", "sub_old").summary().cancellationPending());
+        r.setContractSnapshot("""
+                {"cancellation_intent":{"action_key":"stop","requested":true}}
+                """);
+        r.setStatus("PAID");
+        var action = new SubscriptionRecoveryActionEntity();
+        action.setActionKey("stop");
+        action.setActionType("SET_CANCEL_PREFERENCE");
+        action.setRecoveryId(1L);
+        action.setTargetId("sub_old");
+        action.setPayloadJson("""
+                {"cancel_at_period_end":true}
+                """);
+        when(actions.selectByKey("stop")).thenReturn(action);
+        action.setStatus("UNKNOWN");
+        assertTrue(service.resolve("user", "sub_old").summary().cancellationPending());
+        action.setStatus("SUCCEEDED");
+        assertFalse(service.resolve("user", "sub_old").summary().cancellationPending());
+        action.setTargetId("sub_other");
+        assertTrue(service.resolve("user", "sub_old").summary().cancellationPending());
+    }
+
     @Test void paidPeriodSurvivesRemoteCanceledAndAnchorReview() {
         var r = fixture("PAID"); r.setGrantState("GRANTED"); r.setAnchorSyncState("REVIEW");
         r.setEntitlementStartAt(DateTimeFormats.fromInstant(now.minusSeconds(60)));

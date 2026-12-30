@@ -33,7 +33,11 @@ class SubscriptionControllerTest {
     void recoveryCancellationProcessingUses1018InsteadOfInternalError() {
         when(billingDomainService.cancelAtPeriodEnd("user_1"))
                 .thenThrow(new BillingDomainException("PAYMENT_PROCESSING", "Preference is being verified"));
-        assertThat(controller.cancel("user_1").getMeta().getStatusCode()).isEqualTo(1018);
+        assertThat(controller.cancel("user_1", null).getMeta().getStatusCode()).isEqualTo(1018);
+        when(billingDomainService.cancelAtPeriodEnd("user_1", "sub_old"))
+                .thenThrow(new BillingDomainException("PAYMENT_PROCESSING", "Subscription changed"));
+        assertThat(controller.cancel("user_1", new SubscriptionController.CancelRequest("sub_old"))
+                .getMeta().getStatusCode()).isEqualTo(1018);
     }
 
     @Test

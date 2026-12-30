@@ -88,6 +88,7 @@ public interface BillingDomainService {
     SubscriptionResult getCurrentSubscription(String clerkUserId);
 
     SubscriptionResult cancelAtPeriodEnd(String clerkUserId);
+    SubscriptionResult cancelAtPeriodEnd(String clerkUserId, String expectedSubscriptionId);
 
     SubscriptionResult resumeSubscription(String clerkUserId);
 

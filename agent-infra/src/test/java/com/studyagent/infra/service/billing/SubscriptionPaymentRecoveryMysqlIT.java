@@ -1353,6 +1353,15 @@ class SubscriptionPaymentRecoveryMysqlIT {
         assertTrue(fixture.service().tryProcessEvent(paidEvent("in_child")));assertGranted("in_child",1,1,false);
         main.invoice().setStatus("void");assertTrue(fixture.service().tryProcessEvent(paidEvent("in_test")));assertGranted("in_child",1,1,false);
         try(var session=factory.openSession(true)){assertEquals("void",session.getMapper(SubscriptionPaymentRecoveryMapper.class).selectById(1L).getStripeInvoiceStatus());}
+        new JdbcTemplate(ds).update("UPDATE user_subscriptions SET payment_recovery_id=NULL");
+        var access = (com.studyagent.service.domain.billing.PaymentRecoveryAccessService)
+                ReflectionTestUtils.getField(fixture.service(),"access");
+        org.mockito.Mockito.when(access.resolve("test_user","sub_test"))
+                .thenReturn(com.studyagent.service.domain.billing.PaymentRecoveryAccess.none());
+        var summary = fixture.service().summary("test_user",1L);
+        assertEquals("paid",summary.invoiceStatus());
+        assertEquals(18900L,summary.amountPaidMinor());
+        assertEquals(0L,summary.amountRemainingMinor());
     }
     @Test void annualCashGrantsOneYearButOnlyOneMonthlyQuotaWindow() throws Exception {
         var fixture=paymentFixture(true);paymentReads(fixture.stripe(),java.util.Map.of("in_test",paidSnapshot("in_test","usd",38388,true)),false);
@@ -3285,6 +3294,153 @@ class SubscriptionPaymentRecoveryMysqlIT {
     private static void insertReplacement(Statement s,int id,String order)throws SQLException {
         s.executeUpdate("INSERT INTO subscription_payment_recovery_replacements(id,recovery_id,clerk_user_id,old_subscription_id,order_no,target_plan_code,state,active_subscription_key,paused_at,quote_snapshot) VALUES("+id+",1,'test_user','sub_test','"+order+"','pro_monthly','CREATING','sub_test',NOW(3),'{}')");
     }
+    @Test void cancellationBeatsWorkerThatAlreadyReadTheInvoiceButDidNotClaimTheRetry() throws Exception {
+        var fixture = paymentFixture(false);
+        var snapshot = unpaidSnapshot();
+        paymentReads(fixture.stripe(),java.util.Map.of("in_test",snapshot),false);
+        ((PaymentRecoveryProperties)ReflectionTestUtils.getField(fixture.service(),"config")).setAutomaticPayEnabled(true);
+        try (var connection = ds.getConnection(); var statement = connection.createStatement()) {
+            openReplacementWindow(statement);
+            insertAction(statement,1,"retry-at-d28",4);
+            statement.executeUpdate("UPDATE subscription_payment_recovery_actions SET scheduled_at='2026-12-09 10:00:00',next_run_at='2026-12-09 10:00:00' WHERE id=1");
+        }
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var first = new java.util.concurrent.atomic.AtomicBoolean(true);
+        org.mockito.Mockito.doAnswer(call -> {
+            if (first.getAndSet(false)) {
+                started.countDown();
+                assertTrue(release.await(10,TimeUnit.SECONDS));
+                return unpaidSnapshot();
+            }
+            return snapshot;
+        }).when(fixture.stripe()).readInvoice("in_test");
+        org.mockito.Mockito.when(fixture.stripe().execute(org.mockito.ArgumentMatchers.any())).thenAnswer(call -> {
+            var action = (com.studyagent.infra.entity.SubscriptionRecoveryActionEntity)call.getArgument(0);
+            assertEquals("SET_CANCEL_PREFERENCE",action.getActionType());
+            snapshot.subscription().setCancelAtPeriodEnd(true);
+            return new SubscriptionRecoveryStripeGateway.WriteResult("SUCCEEDED","req_cancel",null,snapshot.subscription());
+        });
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var worker = pool.submit(() -> fixture.service().runDueAction(1L));
+            assertTrue(started.await(10,TimeUnit.SECONDS));
+            restart(fixture.service()).setCancellationPreference("test_user",1L,true);
+            release.countDown();
+            worker.get(10,TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+        assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE id=1 AND status='SKIPPED' AND skip_reason='USER_STOPPED_RENEWAL' AND first_dispatched_at IS NULL"));
+        org.mockito.Mockito.verify(fixture.stripe(),org.mockito.Mockito.times(1)).execute(org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test void cancelDuringReplacementStopsOnlyUndispatchedRetriesEvenWhenReadFails() throws Exception {
+        var fixture = s05OpenReplacementFixture();
+        var db = new JdbcTemplate(ds);
+        db.update("UPDATE subscription_payment_recovery_actions SET status='UNKNOWN',first_dispatched_at=NOW() WHERE id=1");
+        org.mockito.Mockito.doThrow(new com.studyagent.service.domain.billing.PaymentRecoveryReadException(
+                "in_test",503,"unavailable",null,null)).when(fixture.stripe()).readInvoice("in_test");
+        for (int repeat = 0; repeat < 2; repeat++) {
+            assertEquals("PAYMENT_PROCESSING",assertThrows(com.studyagent.service.domain.billing.BillingDomainException.class,
+                    () -> fixture.service().setCancellationPreference("test_user",1L,true)).getCode());
+        }
+        assertEquals(3,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE action_type='RETRY_PAY' AND status='SKIPPED'"));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE id=1 AND status='UNKNOWN'"));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE action_type='SET_CANCEL_PREFERENCE' AND status='READY'"));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recoveries WHERE id=1 AND status='OPEN_MANUAL' AND amount_remaining_minor=3499"));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_replacements WHERE active_subscription_key='sub_test'"));
+        org.mockito.Mockito.verify(fixture.stripe(),org.mockito.Mockito.never()).execute(org.mockito.ArgumentMatchers.any());
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"declined","wrong_target","unchanged","unprotected"})
+    void unconfirmedStopIsNeverReportedAsSuccess(String reason) throws Exception {
+        var fixture = s05OpenReplacementFixture();
+        var snapshot = unpaidSgdSnapshot();
+        snapshot.subscription().setCancelAtPeriodEnd(false);
+        snapshot.invoice().setAutoAdvance("unprotected".equals(reason));
+        org.mockito.Mockito.when(fixture.stripe().readInvoice("in_test")).thenReturn(snapshot);
+        var response = unpaidSgdSnapshot().subscription();
+        response.setCancelAtPeriodEnd(!"unchanged".equals(reason));
+        if ("wrong_target".equals(reason)) response.setId("sub_other");
+        if ("unprotected".equals(reason)) snapshot.subscription().setCancelAtPeriodEnd(true);
+        org.mockito.Mockito.when(fixture.stripe().execute(org.mockito.ArgumentMatchers.any())).thenReturn(
+                new SubscriptionRecoveryStripeGateway.WriteResult("declined".equals(reason) ? "DECLINED" : "SUCCEEDED","req_stop",null,response));
+        assertEquals("PAYMENT_PROCESSING",assertThrows(com.studyagent.service.domain.billing.BillingDomainException.class,
+                () -> fixture.service().setCancellationPreference("test_user",1L,true)).getCode());
+        assertEquals(4,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE action_type='RETRY_PAY' AND status='SKIPPED'"));
+        if (!"unprotected".equals(reason)) {
+            assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE action_type='SET_CANCEL_PREFERENCE' AND status='UNKNOWN'"));
+            assertEquals(0,scalar("SELECT COUNT(*) FROM user_subscriptions WHERE cancel_at_period_end=1"));
+        }
+    }
+
+    @Test void stoppingRenewalKeepsManualPaymentAfterReplacementExpires() throws Exception {
+        var fixture = s05OpenReplacementFixture();
+        var snapshot = unpaidSgdSnapshot();
+        snapshot.subscription().setCancelAtPeriodEnd(false);
+        org.mockito.Mockito.when(fixture.stripe().readInvoice("in_test")).thenReturn(snapshot);
+        org.mockito.Mockito.when(fixture.stripe().execute(org.mockito.ArgumentMatchers.any())).thenAnswer(call -> {
+            com.studyagent.infra.entity.SubscriptionRecoveryActionEntity action = call.getArgument(0);
+            assertEquals("SET_CANCEL_PREFERENCE",action.getActionType());
+            assertEquals(4, scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE action_type='RETRY_PAY' AND status='SKIPPED'"));
+            snapshot.subscription().setCancelAtPeriodEnd(true);
+            return new SubscriptionRecoveryStripeGateway.WriteResult("SUCCEEDED","req_stop",null,snapshot.subscription());
+        });
+        fixture.service().setCancellationPreference("test_user",1L,true);
+        fixture.service().setCancellationPreference("test_user",1L,true);
+        snapshot.subscription().setCancelAtPeriodEnd(false); // stale pre-cancellation provider read
+        fixture.service().reconcile(1L);
+        for (long retry=1;retry<=4;retry++) fixture.service().runDueAction(retry);
+        org.mockito.Mockito.verify(fixture.stripe(),org.mockito.Mockito.times(1)).execute(org.mockito.ArgumentMatchers.any());
+        assertEquals(1,scalar("SELECT COUNT(*) FROM user_subscriptions WHERE cancel_at_period_end=1 AND payment_recovery_id=1"));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recoveries WHERE status='OPEN_MANUAL' AND stripe_invoice_status='open' AND review_state='NONE'"));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_replacements WHERE state='EXPIRED'"));
+        assertEquals(0,scalar("SELECT COUNT(*) FROM quota_ledger"));
+        var session = new SqlSessionTemplate(factory);
+        var access = new PaymentRecoveryAccessServiceImpl(session.getMapper(UserSubscriptionMapper.class),
+                session.getMapper(SubscriptionPaymentRecoveryMapper.class),session.getMapper(SubscriptionRecoveryActionMapper.class),
+                session.getMapper(SubscriptionRecoveryReplacementMapper.class),java.time.Clock.fixed(snapshot.businessNow(),java.time.ZoneOffset.UTC));
+        var summary = access.resolve("test_user","sub_test").summary();
+        assertEquals("open", summary.invoiceStatus());
+        assertTrue(summary.cancellationPending());
+        snapshot.subscription().setCancelAtPeriodEnd(true);
+        fixture.service().reconcile(1L);
+        assertFalse(access.resolve("test_user","sub_test").summary().cancellationPending());
+        assertTrue(summary.allowedActions().contains("pay_open_invoice"));
+        assertNull(summary.nextRetryAt());
+    }
+
+    @Test void billClosesOnlyTheSameExpiredUnpaidReplacementPage() throws Exception {
+        var fixture = s05OpenReplacementFixture();
+        var db = new JdbcTemplate(ds);
+        var sessions = new SqlSessionTemplate(factory);
+        var domain = org.mockito.Mockito.mock(BillingDomainServiceImpl.class,org.mockito.Mockito.CALLS_REAL_METHODS);
+        ReflectionTestUtils.setField(domain,"rechargeOrderMapper",sessions.getMapper(RechargeOrderMapper.class));
+        java.util.function.Supplier<String> status = () -> domain.getBillingRecords("test_user",null,10).getItems().get(0).getStatus();
+        db.update("UPDATE recharge_orders SET stripe_session_id='cs_s05_expired'");
+        assertEquals("pending",status.get());
+        fixture.service().reconcile(1L);
+        assertEquals("replacement_expired",status.get());
+        assertEquals(1, scalar("SELECT COUNT(*) FROM recharge_orders WHERE status='pending'"));
+        db.update("UPDATE subscription_payment_recovery_replacements SET clerk_user_id='TEST_USER'");
+        assertEquals("pending",status.get());
+        db.update("UPDATE subscription_payment_recovery_replacements SET clerk_user_id='test_user'");
+        db.update("UPDATE recharge_orders SET stripe_session_id='cs_S05_expired'");
+        assertEquals("pending",status.get());
+        db.update("UPDATE recharge_orders SET stripe_session_id='cs_s05_expired',stripe_payment_intent_id='pi_late'");
+        assertEquals("pending",status.get());
+        db.update("UPDATE recharge_orders SET stripe_payment_intent_id=NULL");
+        db.update("INSERT INTO stripe_webhook_events(event_id,event_type,object_id) VALUES('evt_late','checkout.session.async_payment_succeeded','cs_other')");
+        assertEquals("replacement_expired",status.get());
+        db.update("UPDATE stripe_webhook_events SET object_id='cs_s05_expired' WHERE event_id='evt_late'");
+        assertEquals("pending",status.get());
+        db.update("UPDATE recharge_orders SET status='completed', paid_at=NOW()");
+        assertEquals("completed",status.get());
+    }
+
     @Test void unpaidOpenReplacementExpiresByReconciliationAndReleasesItsDatabaseSlot() throws Exception {
         var fixture=s05OpenReplacementFixture();
         try(var clock=org.mockito.Mockito.mockStatic(com.studyagent.common.datetime.DateTimeFormats.class,org.mockito.Mockito.CALLS_REAL_METHODS)){

@@ -995,7 +995,26 @@ public class SubscriptionPaymentRecoveryService {
         if("canceled".equals(user.getStatus()) && !"canceled".equals(remote.getStatus()))return false;
         boolean changed=false;
         if(remote.getStatus()!=null && !Objects.equals(user.getStatus(),remote.getStatus())){user.setStatus(remote.getStatus());changed=true;}
-        if(remote.getCancelAtPeriodEnd()!=null && !Objects.equals(user.getCancelAtPeriodEnd(),remote.getCancelAtPeriodEnd())){user.setCancelAtPeriodEnd(remote.getCancelAtPeriodEnd());changed=true;}
+        if (remote.getCancelAtPeriodEnd() != null) {
+            // A provider read can predate a committed preference. Preserve that preference,
+            // but expose a conflict until the next matching read instead of promising success.
+            boolean differs = !Objects.equals(user.getCancelAtPeriodEnd(), remote.getCancelAtPeriodEnd());
+            var saved = root.getContractSnapshot() == null ? null
+                    : JsonParser.parseString(root.getContractSnapshot()).getAsJsonObject();
+            var intent = saved == null ? null : saved.getAsJsonObject("cancellation_intent");
+            var preference = differs ? verifiedCancellationAction(actions, root, intent) : null;
+            if (preference != null && "SUCCEEDED".equals(preference.getStatus())
+                    && Objects.equals(user.getCancelAtPeriodEnd(), intent.get("requested").getAsBoolean())) {
+                intent.addProperty("read_conflict", true);
+                root.setContractSnapshot(saved.toString());
+            } else {
+                if (intent != null && intent.remove("read_conflict") != null) root.setContractSnapshot(saved.toString());
+                if (differs) {
+                    user.setCancelAtPeriodEnd(remote.getCancelAtPeriodEnd());
+                    changed = true;
+                }
+            }
+        }
         String schedule=remote.getSchedule();
         boolean released=schedule!=null && actions.selectByRecovery(root.getId()).stream().anyMatch(a->"RELEASE_SCHEDULE".equals(a.getActionType()) && "SUCCEEDED".equals(a.getStatus()) && Objects.equals(a.getTargetId(),schedule));
         // A recovery read can predate the transaction which committed a new reservation.
@@ -1456,9 +1475,16 @@ public class SubscriptionPaymentRecoveryService {
                 if(intent==null || !Objects.equals(action.getActionKey(),string(intent,"action_key")) || !Objects.equals(user.getPaymentRecoveryId(),r.getId())
                         || !Objects.equals(user.getStripeSubscriptionId(),r.getStripeSubscriptionId()))skip="SKIPPED_SUPERSEDED";
                 else if(actions.selectByRecovery(r.getId()).stream().anyMatch(a->!Objects.equals(a.getId(),action.getId()) && "SET_CANCEL_PREFERENCE".equals(a.getActionType()) && Set.of("DISPATCHING","UNKNOWN","REVIEW").contains(a.getStatus())))return null;
-                else if((snapshot.subscription().getSchedule()!=null && !checkScheduledRenewal) || "canceled".equals(snapshot.subscription().getStatus())
+                else if(!Objects.equals(r.getStripeSubscriptionId(),action.getTargetId())
+                        || snapshot.subscription()==null || !Objects.equals(r.getStripeSubscriptionId(),snapshot.subscription().getId())
+                        || (snapshot.subscription().getSchedule()!=null && !checkScheduledRenewal) || "canceled".equals(snapshot.subscription().getStatus())
                         || (Boolean.FALSE.equals(SubscriptionRecoveryStripeGateway.thaw(action.getPayloadJson()).get("cancel_at_period_end"))
                             && !BillingPricingService.canResumeWithoutSchedule(snapshot.subscription()))){review(r,"CANCELLATION_PREFERENCE_REQUIRES_MANUAL_SYNC");recoveries.updateById(r);skip="SKIPPED_REMOTE_CONTRACT";}
+                else if (openDebt(r) && cancellationAction(action) && !freshProtection(snapshot)) {
+                    repairProtection(r,snapshot);
+                    r.setProtectionState("PENDING");
+                    recoveries.updateById(r);
+                }
             }else if(replacementExpiry(action)){
                 // The original invoice can queue expiry just before the replacement wins.
                 var replacement = expiryTarget(r, action);
@@ -1587,6 +1613,12 @@ public class SubscriptionPaymentRecoveryService {
             } else if(Set.of("SEND_EMAIL","CAPTURE_FAILURE","NOTIFY_INTERNAL_FAILURE","NOTIFY_REVIEW","END_STUDY_PASS").contains(claimed.getActionType()))result=executeApplicationAction(claimed,root);
             else if (replacementExpiry(claimed)) result = expireReplacement(root, claimed, expiryPage);
             else result=stripe.execute(claimed);
+            if (!ended && "SET_CANCEL_PREFERENCE".equals(claimed.getActionType())
+                    && ("DECLINED".equals(result.state()) || "SUCCEEDED".equals(result.state())
+                        && (!(result.object() instanceof Subscription updated) || !preferenceMatches(claimed, updated)))) {
+                result = new SubscriptionRecoveryStripeGateway.WriteResult("UNKNOWN", result.requestId(),
+                        "CANCELLATION_UNCONFIRMED", null);
+            }
             if (!ended && cancellationAction(claimed) && "SUCCEEDED".equals(result.state()) && settledRecovery(root)) {
                 if (!(result.object() instanceof Subscription updated) || !Boolean.TRUE.equals(updated.getCancelAtPeriodEnd()))
                     throw pendingCancellation();
@@ -1820,7 +1852,7 @@ public class SubscriptionPaymentRecoveryService {
         if (!"RENEW".equals(string(admission, "cancelMode")) || !"NO_SCHEDULE".equals(string(admission, "scheduleClass"))
                 || !current.classification().matchesBeforePeriodEndCancellation(string(admission, "contractHash"))) return false;
         var intent = saved.getAsJsonObject("cancellation_intent");
-        var action = verifiedCancellationAction(root, intent);
+        var action = verifiedCancellationAction(actions, root, intent);
         return action != null && "SUCCEEDED".equals(action.getStatus()) && intent.get("requested").getAsBoolean();
     }
 
@@ -1945,7 +1977,7 @@ public class SubscriptionPaymentRecoveryService {
                 }
                 action.setResultJson(JSON.toJson(details));failureActions(root,receipt,event,action,failed);recoveries.updateById(root);
             }
-            if(result.object() instanceof Subscription sub && "SET_CANCEL_PREFERENCE".equals(action.getActionType()) && currentRecovery(user,root)){
+            if("SUCCEEDED".equals(status) && result.object() instanceof Subscription sub && "SET_CANCEL_PREFERENCE".equals(action.getActionType()) && currentRecovery(user,root)){
                 user.setCancelAtPeriodEnd(sub.getCancelAtPeriodEnd());saveRecoveryUser(user);
             }
 
@@ -2114,7 +2146,7 @@ public class SubscriptionPaymentRecoveryService {
                 case "RETRY_PAY" -> Objects.equals(action.getTargetId(),snapshot.invoice().getId()) && isPaid(snapshot) && verifiedCash(snapshot);
                 case "RELEASE_SCHEDULE" -> released!=null && "released".equals(released.getStatus()) && Objects.equals(released.getReleasedSubscription(),r.getStripeSubscriptionId()) && snapshot.subscription().getSchedule()==null;
                 case "PAUSE_COLLECTION" -> snapshot.subscription().getPauseCollection()!=null&&"keep_as_draft".equals(snapshot.subscription().getPauseCollection().getBehavior());
-                case "SET_CANCEL_PREFERENCE" -> endedRenewal || Objects.equals(SubscriptionRecoveryStripeGateway.thaw(action.getPayloadJson()).get("cancel_at_period_end"),snapshot.subscription().getCancelAtPeriodEnd());
+                case "SET_CANCEL_PREFERENCE" -> endedRenewal || preferenceMatches(action, snapshot.subscription());
                 case "CANCEL_SUBSCRIPTION" -> canceledSub!=null && Objects.equals(action.getTargetId(),canceledSub.getId()) && "canceled".equals(canceledSub.getStatus());
                 case "CANCEL_SCHEDULE" -> canceledSchedule!=null && Objects.equals(action.getTargetId(),canceledSchedule.getId()) && "canceled".equals(canceledSchedule.getStatus());
                 case "SHIFT_RENEWAL" -> r.getEntitlementEndAt()!=null && snapshot.subscription().getPauseCollection()==null
@@ -2338,6 +2370,12 @@ public class SubscriptionPaymentRecoveryService {
                 && root.getStripeSubscriptionId().equals(sub.getId()) && root.getStripeCustomerId().equals(sub.getCustomer());
     }
 
+    private static boolean preferenceMatches(SubscriptionRecoveryActionEntity action, Subscription subscription) {
+        return subscription != null && action.getTargetId() != null && action.getTargetId().equals(subscription.getId())
+                && subscription.getCancelAtPeriodEnd() != null && subscription.getCancelAtPeriodEnd().equals(
+                        SubscriptionRecoveryStripeGateway.thaw(action.getPayloadJson()).get("cancel_at_period_end"));
+    }
+
     private boolean cancellationAction(SubscriptionRecoveryActionEntity action) {
         return "SET_CANCEL_PREFERENCE".equals(action.getActionType())
                 && Boolean.TRUE.equals(SubscriptionRecoveryStripeGateway.thaw(action.getPayloadJson()).get("cancel_at_period_end"));
@@ -2394,8 +2432,40 @@ public class SubscriptionPaymentRecoveryService {
         recoveries.updateById(root);
     }
 
+    private static boolean openDebt(SubscriptionPaymentRecoveryEntity root) {
+        return "OPEN_AUTO".equals(root.getStatus()) || "OPEN_MANUAL".equals(root.getStatus())
+                || "REVIEW".equals(root.getStatus());
+    }
+
     public void setCancellationPreference(String userId,long id,boolean cancel) {
-        var root=owned(userId,id);var snapshot=stripe.readInvoice(root.getStripeInvoiceId());
+        var root = owned(userId, id);
+        // Commit the stop before any provider read. The retry worker uses the same
+        // user -> recovery locks through markDispatched. Never retire an in-flight payment.
+        if (cancel && openDebt(root)) {
+            Long action = locked(id, (user, recovery) -> {
+                if (!currentRecovery(user, recovery) || recovery.getAccountClosedAt() != null)
+                    throw pendingCancellation();
+                if (!openDebt(recovery)) return null;
+                skipRetries(recovery, "USER_STOPPED_RENEWAL");
+                if ("OPEN_AUTO".equals(recovery.getStatus())) {
+                    recovery.setStatus("OPEN_MANUAL");
+                    recoveries.updateById(recovery);
+                }
+                return registerPreference(user, recovery, true, null);
+            });
+            if (action != null) {
+                try {
+                    dispatchPreference(action);
+                    var latest = owned(userId, id);
+                    if (openDebt(latest) && !"ACTIVE".equals(latest.getProtectionState())) throw pendingCancellation();
+                } catch (PaymentRecoveryReadException pending) {
+                    throw pendingCancellation();
+                }
+                return;
+            }
+            root = owned(userId, id);
+        }
+        var snapshot=stripe.readInvoice(root.getStripeInvoiceId());
         if (cancel && cancelFollowingRenewal(root, snapshot.subscription(), null)) return;
         if(snapshot.subscription()==null || snapshot.subscription().getSchedule()!=null || "canceled".equals(snapshot.subscription().getStatus())
                 || (!cancel && !BillingPricingService.canResumeWithoutSchedule(snapshot.subscription()))){
@@ -2409,20 +2479,30 @@ public class SubscriptionPaymentRecoveryService {
                     && Objects.equals(u.getStripeSubscriptionId(), snapshot.subscription().getId())) {
                 renewalTasks.supersede(userId, u.getStripeSubscriptionId(), snapshot.subscription().getLatestInvoice());
             }
-            var saved=r.getContractSnapshot()==null?new JsonObject():JsonParser.parseString(r.getContractSnapshot()).getAsJsonObject();
-            var prior=saved.getAsJsonObject("cancellation_intent");
-            if(prior!=null && prior.has("requested") && prior.get("requested").getAsBoolean()==cancel){
-                var existing=actions.selectByKey(string(prior,"action_key"));
-                if(existing!=null && Set.of("READY","DISPATCHING","UNKNOWN").contains(existing.getStatus()))return existing.getId();
-            }
-            boolean olderPending=actions.selectByRecovery(r.getId()).stream().anyMatch(a->"SET_CANCEL_PREFERENCE".equals(a.getActionType()) && Set.of("READY","DISPATCHING","UNKNOWN","REVIEW").contains(a.getStatus()));
-            if(!olderPending && Boolean.valueOf(cancel).equals(snapshot.subscription().getCancelAtPeriodEnd())){u.setCancelAtPeriodEnd(cancel);saveRecoveryUser(u);return null;}
-            String key="recovery:"+r.getId()+":cancel-preference:"+UUID.randomUUID();
-            var intent=new JsonObject();intent.addProperty("action_key",key);intent.addProperty("requested",cancel);intent.addProperty("requested_at",Instant.now().toString());
-            saved.add("cancellation_intent",intent);r.setContractSnapshot(saved.toString());
-            var action=addAction(r,"SET_CANCEL_PREFERENCE",key,r.getStripeSubscriptionId(),Map.of("cancel_at_period_end",cancel),null,Instant.now());
-            r.setNextReconcileAt(DateTimeFormats.now());recoveries.updateById(r);return action.getId();
+            return registerPreference(u, r, cancel, snapshot.subscription());
         });
+        dispatchPreference(actionId);
+    }
+
+    private Long registerPreference(UserSubscriptionEntity u, SubscriptionPaymentRecoveryEntity r,
+                                    boolean cancel, Subscription remote) {
+        var saved=r.getContractSnapshot()==null?new JsonObject():JsonParser.parseString(r.getContractSnapshot()).getAsJsonObject();
+        var prior=saved.getAsJsonObject("cancellation_intent");
+        if(prior!=null && prior.has("requested") && prior.get("requested").getAsBoolean()==cancel){
+            var existing=verifiedCancellationAction(actions, r, prior);
+            if(existing!=null && (Set.of("READY","DISPATCHING","UNKNOWN","REVIEW").contains(existing.getStatus())
+                    || remote == null && "SUCCEEDED".equals(existing.getStatus()) && Boolean.TRUE.equals(u.getCancelAtPeriodEnd())))return existing.getId();
+        }
+        boolean olderPending=actions.selectByRecovery(r.getId()).stream().anyMatch(a->"SET_CANCEL_PREFERENCE".equals(a.getActionType()) && Set.of("READY","DISPATCHING","UNKNOWN","REVIEW").contains(a.getStatus()));
+        if(remote != null && !olderPending && Boolean.valueOf(cancel).equals(remote.getCancelAtPeriodEnd())){u.setCancelAtPeriodEnd(cancel);saveRecoveryUser(u);return null;}
+        String key="recovery:"+r.getId()+":cancel-preference:"+UUID.randomUUID();
+        var intent=new JsonObject();intent.addProperty("action_key",key);intent.addProperty("requested",cancel);intent.addProperty("requested_at",Instant.now().toString());
+        saved.add("cancellation_intent",intent);r.setContractSnapshot(saved.toString());
+        var action=addAction(r,"SET_CANCEL_PREFERENCE",key,r.getStripeSubscriptionId(),Map.of("cancel_at_period_end",cancel),null,Instant.now());
+        r.setNextReconcileAt(DateTimeFormats.now());recoveries.updateById(r);return action.getId();
+    }
+
+    private void dispatchPreference(Long actionId) {
         if(actionId!=null){
             try{runDueAction(actionId);}
             catch(PaymentRecoveryReadException readFailure){
@@ -2561,7 +2641,8 @@ public class SubscriptionPaymentRecoveryService {
         });
     }
     /** Admission is immutable. A later, settled preference action owns the current cancellation intent. */
-    private SubscriptionRecoveryActionEntity verifiedCancellationAction(SubscriptionPaymentRecoveryEntity root, JsonObject intent) {
+    static SubscriptionRecoveryActionEntity verifiedCancellationAction(SubscriptionRecoveryActionMapper actions,
+            SubscriptionPaymentRecoveryEntity root, JsonObject intent) {
         if (intent == null) return null;
         var requested = intent.get("requested");
         var key = string(intent, "action_key");
@@ -2582,7 +2663,7 @@ public class SubscriptionPaymentRecoveryService {
         boolean periodEnd="PERIOD_END".equals(string(saved.getAsJsonObject("recovery_admission"),"cancelMode"));
         var intent=saved.getAsJsonObject("cancellation_intent");
         if(intent!=null){
-            var action=verifiedCancellationAction(root,intent);
+            var action=verifiedCancellationAction(actions, root, intent);
             if(action==null){reviewCancellationMismatch(root);return null;}
             if(!"SUCCEEDED".equals(action.getStatus())){
                 if(!Set.of("READY","DISPATCHING","UNKNOWN","REVIEW").contains(Objects.toString(action.getStatus(),"")))reviewCancellationMismatch(root);
@@ -3099,7 +3180,11 @@ public class SubscriptionPaymentRecoveryService {
     public PaymentRecoverySummary summary(String userId,long id){
         var root=owned(userId,id);var user=users.selectByUser(userId);var current=access.resolve(userId,user==null?null:user.getStripeSubscriptionId());
         if(current.summary()!=null&&String.valueOf(id).equals(current.summary().recoveryId()))return current.summary();
-        return new PaymentRecoverySummary(String.valueOf(id),root.getStatus(),false,root.getDisplayTier(),root.getPlanCode(),root.getAmountDueMinor(),root.getAmountPaidMinor(),root.getAmountRemainingMinor(),root.getCurrency(),root.getFirstFailedAt(),root.getDeadlineAt(),null,List.of(),root.getAnchorSyncState(),root.getReviewState(),null);
+        var invoice = PaymentRecoveryAccessServiceImpl.selectedInvoice(recoveries, root, false);
+        return new PaymentRecoverySummary(String.valueOf(id), root.getStatus(), false, root.getDisplayTier(),
+                root.getPlanCode(), invoice.getAmountDueMinor(), invoice.getAmountPaidMinor(),
+                invoice.getAmountRemainingMinor(), invoice.getCurrency(), root.getFirstFailedAt(), root.getDeadlineAt(),
+                null, List.of(), root.getAnchorSyncState(), root.getReviewState(), null, invoice.getStripeInvoiceStatus(), false);
     }
     public void requestReplacementExit(String userId,long id,String orderNo){
         var root=owned(userId,id);locked(id,(u,r)->{var replacement=replacements.selectByOrder(orderNo);

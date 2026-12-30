@@ -146,7 +146,11 @@ public class SubscriptionPaymentRecoveryService {
             if("subscription_replacement".equals(metadata(object,"purchase_type"))){
                 var replacement=orderNo==null?null:replacements.selectByOrder(orderNo);
                 if(replacement==null)throw incomplete(string(object,"id"));
-                if(!"PAID".equals(replacement.getState()))return true;
+                if (!"PAID".equals(replacement.getState())) {
+                    deferPaidReplacementUpdate(replacement, object, type);
+                    return true;
+                }
+                if (!Objects.equals(replacement.getNewSubscriptionId(), string(object, "id"))) throw incomplete(orderNo);
                 return false;
             }
             var root=latestRoot(string(object,"id"));
@@ -210,6 +214,29 @@ public class SubscriptionPaymentRecoveryService {
         }
         return false;
     }
+    private void deferPaidReplacementUpdate(SubscriptionRecoveryReplacementEntity replacement,
+                                            JsonObject object, String type) {
+        // The authoritative payment read may predate a change to the new contract.
+        // Preserve that event for normal locked subscription sync after the switch.
+        // A cancellation/deletion can also race the original paid snapshot.
+        if (!("customer.subscription.updated".equals(type) || "customer.subscription.deleted".equals(type))
+                || !Set.of("CREATING", "OPEN", "UNKNOWN", "PROCESSING").contains(replacement.getState())) return;
+        var root = recoveries.selectById(replacement.getRecoveryId());
+        if (root == null) throw incomplete(replacement.getOrderNo());
+        var page = replacement.getCheckoutSessionId() == null
+                ? stripe.findCheckout(root.getStripeCustomerId(), replacement.getOrderNo())
+                : stripe.readCheckout(replacement.getCheckoutSessionId());
+        if (page == null) throw incomplete(replacement.getOrderNo());
+        verifySessionBinding(replacement, page);
+        if ("unpaid".equals(page.getPaymentStatus())) return;
+        if (!"paid".equals(page.getPaymentStatus()) || !Objects.equals(page.getSubscription(), string(object, "id"))
+                || !Objects.equals(page.getCustomer(), root.getStripeCustomerId())
+                || page.getMetadata() == null || !replacement.getOrderNo().equals(page.getMetadata().get("order_no"))) {
+            throw incomplete(replacement.getOrderNo());
+        }
+        throw new IllegalStateException("REPLACEMENT_SUBSCRIPTION_SYNC_PENDING:" + page.getSubscription());
+    }
+
     private boolean routeSupersededStudyPass(String targetId,String paidInvoiceId) {
         var targets=actions.selectStudyPassTargets(targetId);if(targets.isEmpty())return false;
         if(targets.stream().map(SubscriptionRecoveryActionEntity::getRecoveryId).distinct().count()!=1)throw incomplete(targetId);
@@ -803,12 +830,20 @@ public class SubscriptionPaymentRecoveryService {
         saveRecoveryUser(user,endedPaidCycle,false);
     }
     private void saveRecoveryUser(UserSubscriptionEntity user,boolean endedPaidCycle,boolean clearReservation){
+        saveRecoveryUser(user,endedPaidCycle,clearReservation,false);
+    }
+    private void saveRecoveryUser(UserSubscriptionEntity user,boolean endedPaidCycle,boolean clearReservation,boolean replacement){
         var update=new LambdaUpdateWrapper<UserSubscriptionEntity>().eq(UserSubscriptionEntity::getId,user.getId())
                 .set(user.getPaymentRecoveryId()==null,UserSubscriptionEntity::getPaymentRecoveryId,null)
                 .set(user.getGraceEndAt()==null,UserSubscriptionEntity::getGraceEndAt,null)
                 .set(user.getStripeSubscriptionId()==null,UserSubscriptionEntity::getStripeSubscriptionId,null)
                 .set(user.getStripeScheduleId()==null,UserSubscriptionEntity::getStripeScheduleId,null);
         if(clearReservation)update.set(UserSubscriptionEntity::getPendingPlanCode,null).set(UserSubscriptionEntity::getPendingEffectiveAt,null);
+        if (replacement) update
+                .set(UserSubscriptionEntity::getPendingUpgradeOrderNo, null)
+                .set(UserSubscriptionEntity::getPendingUpgradeExpiresAt, null)
+                .set(UserSubscriptionEntity::getLastStripeEventId, null)
+                .set(UserSubscriptionEntity::getLastStripeEventCreatedAt, null);
         if(endedPaidCycle)update
                 .set(UserSubscriptionEntity::getPlanCode,null)
                 .set(UserSubscriptionEntity::getCurrentPeriodStart,null).set(UserSubscriptionEntity::getCurrentPeriodEnd,null)
@@ -2934,6 +2969,17 @@ public class SubscriptionPaymentRecoveryService {
                     replacement.setState("PROCESSING");replacement.setNewSubscriptionId(snapshot.invoice().getSubscription());replacements.updateById(replacement);
                     review(r,"REPLACEMENT_RECEIPT_AFTER_OWNERSHIP_CHANGED");recoveries.updateById(r);return null;
                 }
+                Boolean cancel = snapshot.subscription().getCancelAtPeriodEnd();
+                if (cancel == null) {
+                    // Webhook attempts are bounded by the inbox. A scheduler-only observation
+                    // has no delivery to retry, so surface the unresolved preference for review.
+                    if (event != null) throw incomplete(session.getId());
+                    if (!activeReview(r)) {
+                        review(r, "REPLACEMENT_RENEWAL_PREFERENCE_UNKNOWN");
+                        recoveries.updateById(r);
+                    }
+                    return null;
+                }
                 var plan=plans.selectOne(new LambdaQueryWrapper<SubscriptionPlanEntity>().eq(SubscriptionPlanEntity::getPlanCode,replacement.getTargetPlanCode()));if(plan==null)throw incomplete(order.getOrderNo());
                 Instant paid=epoch(snapshot.invoice().getStatusTransitions().getPaidAt());Instant end=epoch(snapshot.subscription().getCurrentPeriodEnd());
                 Instant quotaEnd="year".equals(plan.getBillingInterval())?SubscriptionRecoveryPolicy.quotaPeriodEnd(paid,"year",1):end;
@@ -2941,7 +2987,17 @@ public class SubscriptionPaymentRecoveryService {
                 order.setStatus("completed");order.setPriceCents(Math.toIntExact(snapshot.invoice().getAmountPaid()));order.setPaidAt(local(paid));order.setStripeInvoiceId(snapshot.invoice().getId());order.setStripeSubscriptionId(snapshot.subscription().getId());order.setStripePaymentIntentId(snapshot.invoice().getPaymentIntent());orders.updateById(order);
                 user.setStripeSubscriptionId(snapshot.subscription().getId());user.setStripeCustomerId(snapshot.invoice().getCustomer());user.setStripeScheduleId(null);user.setPlanCode(plan.getPlanCode());user.setTier(plan.getTier());user.setStatus(snapshot.subscription().getStatus());user.setPaymentRecoveryId(null);user.setGraceEndAt(null);
                 user.setCurrentPeriodStart(local(paid));user.setCurrentPeriodEnd(local(end));user.setQuotaPeriodStart(local(paid));user.setQuotaPeriodEnd(local(quotaEnd));user.setSubscriptionPhase(IntroTrialPlans.PHASE_STANDARD);
-                user.setCurrentPeriodTimeZone(DateTimeFormats.APP_ZONE.getId());user.setQuotaPeriodTimeZone(DateTimeFormats.APP_ZONE.getId());saveRecoveryUser(user);
+                user.setCurrentPeriodTimeZone(DateTimeFormats.APP_ZONE.getId());
+                user.setQuotaPeriodTimeZone(DateTimeFormats.APP_ZONE.getId());
+                user.setCancelAtPeriodEnd(cancel);
+                user.setPendingPlanCode(null);
+                user.setPendingEffectiveAt(null);
+                user.setPendingUpgradeOrderNo(null);
+                user.setPendingUpgradeExpiresAt(null);
+                // The old contract's event watermark cannot suppress a new contract update.
+                user.setLastStripeEventId(null);
+                user.setLastStripeEventCreatedAt(null);
+                saveRecoveryUser(user, false, true, true);
                 var quota=quotaProvider==null?null:quotaProvider.getIfAvailable();if(quota==null)throw new IllegalStateException("BillingQuotaGateway unavailable");
                 quota.resetFromPaidInvoiceAt(user.getClerkUserId(),user.getStripeSubscriptionId(),plan.getPlanCode(),paid,quotaEnd,snapshot.invoice().getId(),requiredBusinessTime(snapshot));quota.resumeEligibleAddonsAt(user.getClerkUserId(),user.getStripeSubscriptionId(),"replacement:"+order.getOrderNo()+":addons",requiredBusinessTime(snapshot));endStudyPasses(r);
                 if(r.getEntitlementInvoiceId()!=null){

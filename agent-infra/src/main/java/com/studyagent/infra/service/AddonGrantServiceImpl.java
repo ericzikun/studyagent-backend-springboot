@@ -193,7 +193,9 @@ public class AddonGrantServiceImpl implements AddonGrantService {
                         .eq(UserAddonGrantEntity::getClerkUserId, clerkUserId)
                         .eq(UserAddonGrantEntity::getFeatureCode, featureCode)
                         .eq(UserAddonGrantEntity::getGrantType, "addon")
-                        .in(UserAddonGrantEntity::getStatus, List.of("active", "paused"))
+                        // A paused grant is unusable even after its date passes.
+                        // Only its owning resume operation may clear that hold.
+                        .eq(UserAddonGrantEntity::getStatus, "active")
                         .le(UserAddonGrantEntity::getExpiresAt, now)
                         .gt(UserAddonGrantEntity::getRemainingAmount, 0)
                         .orderByAsc(UserAddonGrantEntity::getExpiresAt)
@@ -275,7 +277,8 @@ public class AddonGrantServiceImpl implements AddonGrantService {
                         .eq(UserAddonGrantEntity::getClerkUserId, clerkUserId)
                         .eq(UserAddonGrantEntity::getGrantType, "addon")
                         .eq(UserAddonGrantEntity::getStatus, "paused")
-                        .gt(UserAddonGrantEntity::getRemainingAmount, 0));
+                        .and(q -> q.gt(UserAddonGrantEntity::getRemainingAmount, 0)
+                                .or().le(UserAddonGrantEntity::getExpiresAt, now)));
         for (UserAddonGrantEntity grant : grants) {
             if (paused != null) {
                 String id = grant.getId().toString();
@@ -344,7 +347,7 @@ public class AddonGrantServiceImpl implements AddonGrantService {
         UserAddonGrantEntity grant = userAddonGrantMapper.selectOne(
                 new LambdaQueryWrapper<UserAddonGrantEntity>()
                         .eq(UserAddonGrantEntity::getStripePaymentIntentId, paymentIntentId)
-                        .last("LIMIT 1"));
+                        .last("LIMIT 1 FOR UPDATE"));
         if (grant == null) {
             throw new IllegalStateException("Add-on grant not found for refund: " + paymentIntentId);
         }
@@ -361,10 +364,32 @@ public class AddonGrantServiceImpl implements AddonGrantService {
         }
         long remaining = defaultLong(grant.getRemainingAmount());
         long withdrawn = Math.min(remaining, delta);
-        long debt = delta - withdrawn;
+        long debt = defaultLong(grant.getQuotaDebtAmount()) + delta - withdrawn;
         grant.setRemainingAmount(remaining - withdrawn);
+        // Returned units still belong to this purchase. Never collect a reversal
+        // from a later pack, the membership, or another order for the same SKU.
+        if (DeferredAddonReturns.traceable(grant)) {
+            for (var child : linkedReturns(grant)) {
+                long available = defaultLong(child.getRemainingAmount());
+                boolean pending = DeferredAddonReturns.HELD.equals(child.getStatus());
+                long offset = Math.min(debt, pending ? defaultLong(child.getInitialAmount()) : available);
+                if (cappedRefund == originalPaymentCents) {
+                    child.setStatus("refunded");
+                    child.setRemainingAmount(0L);
+                } else if (pending || offset == 0) {
+                    // The eventual release consumes the remaining source debt.
+                    continue;
+                } else {
+                    child.setRemainingAmount(available - offset);
+                    if (available == offset) child.setStatus("revoked");
+                }
+                child.setUpdatedAt(DateTimeFormats.now());
+                updateGrantOrThrow(child, "reverse original task compensation");
+                debt -= offset;
+            }
+        }
         grant.setReversedAmount(alreadyReversed + delta);
-        grant.setQuotaDebtAmount(defaultLong(grant.getQuotaDebtAmount()) + debt);
+        grant.setQuotaDebtAmount(debt);
         if (cappedRefund == originalPaymentCents) {
             grant.setStatus("refunded");
         }
@@ -392,6 +417,24 @@ public class AddonGrantServiceImpl implements AddonGrantService {
                 "quota_debt_amount", debt)));
         ledger.setCreatedAt(now);
         quotaLedgerMapper.insert(ledger);
+    }
+
+    private List<UserAddonGrantEntity> linkedReturns(UserAddonGrantEntity source) {
+        return userAddonGrantMapper.selectList(new LambdaQueryWrapper<UserAddonGrantEntity>()
+                .eq(UserAddonGrantEntity::getClerkUserId, source.getClerkUserId())
+                .eq(UserAddonGrantEntity::getFeatureCode, source.getFeatureCode())
+                .isNull(source.getSourceOrderId() == null, UserAddonGrantEntity::getSourceOrderId)
+                .eq(source.getSourceOrderId() != null, UserAddonGrantEntity::getSourceOrderId, source.getSourceOrderId())
+                .eq(UserAddonGrantEntity::getGrantType, "compensation")
+                .likeRight(UserAddonGrantEntity::getMigrationKey, DeferredAddonReturns.PREFIX + source.getId() + ":")
+                .orderByAsc(UserAddonGrantEntity::getId).last("FOR UPDATE")).stream()
+                // SQL collation can ignore case. Require exact identifiers before touching a child.
+                .filter(child -> DeferredAddonReturns.linked(child)
+                        && child.getMigrationKey().startsWith(DeferredAddonReturns.PREFIX + source.getId() + ":")
+                        && source.getClerkUserId().equals(child.getClerkUserId())
+                        && source.getFeatureCode().equals(child.getFeatureCode())
+                        && java.util.Objects.equals(source.getSourceOrderId(), child.getSourceOrderId()))
+                .toList();
     }
 
     public static final class DisputeReviewRequiredException extends RuntimeException {
@@ -483,7 +526,7 @@ public class AddonGrantServiceImpl implements AddonGrantService {
             }
             String previous = grant.getPreDisputeStatus();
             if ("expired".equals(previous) || (grant.getExpiresAt() != null && !grant.getExpiresAt().isAfter(now))) {
-                grant.setStatus("expired");
+                grant.setStatus("paused".equals(previous) ? "paused" : "expired");
             } else if (grant.getRemainingAmount() == 0) {
                 grant.setStatus("depleted");
             } else {
@@ -507,6 +550,18 @@ public class AddonGrantServiceImpl implements AddonGrantService {
             grant.setStatus("disputed");
             grant.setUpdatedAt(now);
             updateGrantOrThrow(grant, "freeze disputed add-on");
+        }
+        for (var child : linkedReturns(grant)) {
+            // A later dispute must hold the unspent compensation too. A win
+            // never starts a second thirty-day term.
+            if (!restore && "active".equals(child.getStatus())) {
+                child.setStatus("disputed");
+            } else if (restore && "disputed".equals(child.getStatus())) {
+                child.setStatus(child.getExpiresAt() != null && child.getExpiresAt().isAfter(now)
+                        ? "active" : "expired");
+            } else continue;
+            child.setUpdatedAt(now);
+            updateGrantOrThrow(child, "apply dispute to task compensation");
         }
         insertDisputeLedger(grant, dispute, restore ? restoreKey : freezeKey,
                 restore ? LEDGER_TYPE_ADDON_DISPUTE_RESTORE : LEDGER_TYPE_ADDON_DISPUTE_FREEZE, now, evidence.toString());

@@ -2634,6 +2634,162 @@ class SubscriptionPaymentRecoveryServiceTest {
         verify(stripe,never()).execute(any());
     }
 
+    @Test
+    void replacementRequiresExplicitRenewalBeforeSwitchAndLeavesOldEvidenceIntact() {
+        var order = replacementPaymentFixture(2900L, "cus_old");
+        var user = users.selectByUserForUpdate("user");
+        user.setCancelAtPeriodEnd(true);
+        user.setStripeScheduleId("sched_old");
+        user.setPendingPlanCode("basic_yearly");
+        user.setPendingEffectiveAt(java.time.LocalDateTime.now());
+        user.setPendingUpgradeOrderNo("upgrade_old");
+        user.setPendingUpgradeExpiresAt(java.time.LocalDateTime.now());
+        user.setLastStripeEventId("evt_old");
+        user.setLastStripeEventCreatedAt(1900000000L);
+        var root = recoveries.selectById(1L);
+        root.setContractSnapshot("{\"cancel_at_period_end\":true}");
+        var quota = injectQuota();
+        var remote = stripe.readInvoice("in_new").subscription();
+        remote.setCancelAtPeriodEnd(null);
+        assertThrows(IllegalStateException.class, () -> service.tryProcessEvent(replacementPaidEvent()));
+        assertEquals("sub_old", user.getStripeSubscriptionId());
+        assertEquals("sched_old", user.getStripeScheduleId());
+        assertEquals("OPEN", replacements.selectByOrder("order_new").getState());
+        assertNotEquals("completed", order.getStatus());
+        verifyNoInteractions(quota);
+        remote.setCancelAtPeriodEnd(false);
+        assertTrue(service.tryProcessEvent(replacementPaidEvent()));
+        assertEquals("sub_new", user.getStripeSubscriptionId());
+        assertFalse(user.getCancelAtPeriodEnd());
+        assertNull(user.getStripeScheduleId());
+        assertNull(user.getPendingPlanCode());
+        assertNull(user.getPendingEffectiveAt());
+        assertNull(user.getPendingUpgradeOrderNo());
+        assertNull(user.getPendingUpgradeExpiresAt());
+        assertNull(user.getLastStripeEventId());
+        assertNull(user.getLastStripeEventCreatedAt());
+        var sql = org.mockito.ArgumentCaptor.forClass(com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper.class);
+        verify(users).update(same(user), sql.capture());
+        for (String column : List.of("stripe_schedule_id", "pending_plan_code", "pending_effective_at",
+                "pending_upgrade_order_no", "pending_upgrade_expires_at", "last_stripe_event_id", "last_stripe_event_created_at"))
+            assertTrue(sql.getValue().getSqlSet().contains(column), column);
+        assertEquals("{\"cancel_at_period_end\":true}", root.getContractSnapshot());
+        user.setCancelAtPeriodEnd(true);
+        assertTrue(service.tryProcessEvent(replacementPaidEvent()));
+        assertTrue(user.getCancelAtPeriodEnd());
+        verify(quota).resetFromPaidInvoiceAt(eq("user"), eq("sub_new"), any(), any(), any(), eq("in_new"), any());
+        verify(stripe, never()).execute(any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void missingReplacementRenewalDuringScheduledReadRequiresReviewWithoutOverwritingOtherHolds(boolean existing) {
+        replacementPaymentFixture(2900L, "cus_old");
+        var root = recoveries.selectById(1L);
+        if (existing) {
+            root.setReviewState("IN_PROGRESS");
+            root.setReviewReason("EXISTING_REVIEW");
+        }
+        stripe.readInvoice("in_new").subscription().setCancelAtPeriodEnd(null);
+        var quota = injectQuota();
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "reconcileReplacement",
+                replacements.selectByOrder("order_new"), null);
+        assertEquals(existing ? "IN_PROGRESS" : "OPEN", root.getReviewState());
+        assertEquals(existing ? "EXISTING_REVIEW" : "REPLACEMENT_RENEWAL_PREFERENCE_UNKNOWN", root.getReviewReason());
+        assertEquals("sub_old", users.selectByUserForUpdate("user").getStripeSubscriptionId());
+        verifyNoInteractions(quota);
+        verify(stripe, never()).execute(any());
+    }
+
+    private Event newContractEvent(String kind, String status, boolean cancel) {
+        return ApiResource.GSON.fromJson("""
+                {"id":"evt_new_contract","type":"customer.subscription.%s","created":1794362450,
+                 "data":{"object":{"id":"sub_new","object":"subscription","customer":"cus_old",
+                 "status":"%s","cancel_at_period_end":%s,"metadata":{"clerk_user_id":"user","order_no":"order_new",
+                 "purchase_type":"subscription_replacement","old_subscription_id":"sub_old","recovery_id":"1"}}}}
+                """.formatted(kind, status, cancel), Event.class);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"incomplete", "incomplete_expired", "active"})
+    void unpaidReplacementSubscriptionEventsDoNotCreateARetryLoop(String status) {
+        replacementPaymentFixture(2900L, "cus_old");
+        var quota = injectQuota();
+        stripe.readCheckout("cs_new").setPaymentStatus("unpaid");
+        for (var kind : List.of("created", "updated")) {
+            assertTrue(service.tryProcessEvent(newContractEvent(kind, status, false)));
+        }
+        assertEquals("sub_old", users.selectByUserForUpdate("user").getStripeSubscriptionId());
+        verifyNoInteractions(quota);
+        verify(stripe, never()).execute(any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"deleted,canceled", "updated,paused", "updated,past_due"})
+    void paidReplacementCannotLoseTerminationBeforeSwitch(String event, String state) {
+        replacementPaymentFixture(2900L, "cus_old");
+        assertThrows(IllegalStateException.class,
+                () -> service.tryProcessEvent(newContractEvent(event, state, true)));
+        assertEquals("sub_old", users.selectByUserForUpdate("user").getStripeSubscriptionId());
+        verify(stripe, never()).execute(any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void subscriptionUpdateBetweenReadingReplacementAndCommitIsRecheckedFromTheInbox(boolean finalCancellation) {
+        replacementPaymentFixture(2900L, "cus_old");
+        var quota = injectQuota();
+        var current = users.selectByUserForUpdate("user");
+        current.setLastStripeEventCreatedAt(1900000000L);
+        current.setLastStripeEventId("evt_old_contract");
+        current.setCancelAtPeriodEnd(!finalCancellation);
+        var stale = stripe.readInvoice("in_new");
+        stale.subscription().setCancelAtPeriodEnd(!finalCancellation);
+        var latest = ApiResource.GSON.fromJson(stale.subscription().toJson(), Subscription.class);
+        latest.setCancelAtPeriodEnd(finalCancellation);
+        var notification = newContractEvent("updated", "active", finalCancellation);
+        var row = new StripeWebhookEventEntity();
+        row.setEventId(notification.getId()); row.setEventType(notification.getType());
+        row.setObjectId("sub_new"); row.setStatus("received"); row.setAttemptCount(0);
+        row.setPayloadJson(ApiResource.GSON.toJson(notification));
+        var inbox = mock(StripeWebhookEventMapper.class);
+        when(inbox.selectById(row.getEventId())).thenReturn(row);
+        var states = new ArrayList<Object>();
+        when(inbox.update(isNull(),any())).thenAnswer(call -> {
+            com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<?> changes = call.getArgument(1);
+            states.addAll(changes.getParamNameValuePairs().values());
+            return 1;
+        });
+        var handler = new StripeBillingWebhookService(inbox, users, plans, null, orders, null, null, null, null,
+                tx, null, mock(ZonePricingSelectionService.class)) {
+            @Override Subscription retrieveStripeSubscription(String id) {
+                assertEquals("sub_new", id);
+                return latest;
+            }
+        };
+        org.springframework.test.util.ReflectionTestUtils.setField(handler, "paymentRecoveryService", service);
+        com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper.initTableInfo(StripeWebhookEventEntity.class);
+        when(stripe.readInvoice("in_new")).thenAnswer(call -> {
+            // The earlier read is complete. A user changed the new contract before the member lock.
+            assertThrows(IllegalStateException.class, () -> handler.process(notification));
+            assertTrue(states.contains("failed"));
+            return stale;
+        });
+        assertTrue(service.tryProcessEvent(replacementPaidEvent()));
+        assertEquals(!finalCancellation, current.getCancelAtPeriodEnd());
+        when(users.selectByStripeSubscriptionId("sub_new")).thenReturn(current);
+        when(users.update(isNull(),any())).thenReturn(1);
+        row.setStatus("failed"); row.setAttemptCount(1); row.setNextRetryAt(java.time.LocalDateTime.now().minusSeconds(1));
+        when(inbox.selectList(any())).thenReturn(List.of(row));
+        assertEquals(1, handler.retryDueEvents(1));
+        assertTrue(states.contains("succeeded"));
+        assertEquals(finalCancellation, current.getCancelAtPeriodEnd());
+        assertTrue(service.tryProcessEvent(replacementPaidEvent()));
+        assertEquals(finalCancellation, current.getCancelAtPeriodEnd());
+        verify(quota).resetFromPaidInvoiceAt(eq("user"), eq("sub_new"), any(), any(), any(), eq("in_new"), any());
+        verify(stripe, never()).execute(any());
+    }
+
     private Event replacementPaidEvent(){return ApiResource.GSON.fromJson("{\"id\":\"evt_replace_paid\",\"type\":\"checkout.session.completed\",\"data\":{\"object\":{\"id\":\"cs_new\",\"object\":\"checkout.session\"}}}",Event.class);}
     private RechargeOrderEntity replacementPaymentFixture(long actual,String paymentCustomer){
         var root=existingRoot();ownedFixture(root,snapshot());injectQuota();
@@ -4051,5 +4207,17 @@ class SubscriptionPaymentRecoveryServiceTest {
         verify(sender,never()).send(any(),any());
         verify(actions,never()).claim(anyLong(),anyInt(),anyString(),any(),any());
         verify(stripe,never()).execute(any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"true,false","false,true","false,false"})
+    void independentReplacementShouldReflectNewContract(boolean oldCancel,boolean newCancel) {
+        replacementPaymentFixture(2900L,"cus_old");
+        var u=users.selectByUserForUpdate("user");
+        u.setCancelAtPeriodEnd(oldCancel);
+        stripe.readInvoice("in_new").subscription().setCancelAtPeriodEnd(newCancel);
+        assertTrue(service.tryProcessEvent(replacementPaidEvent()));
+        assertEquals("sub_new",u.getStripeSubscriptionId());
+        assertEquals(newCancel,u.getCancelAtPeriodEnd(),"Replacement retained cancellation from old subscription");
     }
 }

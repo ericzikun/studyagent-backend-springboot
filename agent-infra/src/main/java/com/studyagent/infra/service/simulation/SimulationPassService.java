@@ -206,6 +206,12 @@ public class SimulationPassService {
                 .last("LIMIT 1"));
     }
 
+    /** Old Checkout payloads predate the price snapshot. Only accept the known product. */
+    public String configuredPriceId() {
+        var product = activeProduct();
+        return product == null ? null : product.getStripePriceId();
+    }
+
     private SimulationPassProductEntity activeProduct() {
         return productMapper.selectOne(new LambdaQueryWrapper<SimulationPassProductEntity>()
                 .eq(SimulationPassProductEntity::getPassCode, PASS_CODE)

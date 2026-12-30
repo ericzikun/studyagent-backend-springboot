@@ -148,6 +148,48 @@ public class SubscriptionRecoveryStripeGateway {
         catch (StripeException e) { throw readFailure(id, e); }
     }
     public Charge readCharge(String id){outsideTransaction();try{return Charge.retrieve(id);}catch(StripeException e){throw readFailure(id,e);}}
+    // A Simulation pass has no recharge_order. Bind the paid Checkout to its
+    // original line, payment and captured charge before any local entitlement.
+    public boolean hasSimulationPaymentConflict(Session event, String expectedPrice) {
+        outsideTransaction();
+        Session page = readCheckout(event.getId());
+        String user = event.getClientReferenceId();
+        if (page == null || !event.getId().equals(page.getId())
+                || !"payment".equals(page.getMode()) || !"complete".equals(page.getStatus())
+                || !"paid".equals(page.getPaymentStatus()) || !user.equals(page.getClientReferenceId())
+                || !event.getPaymentIntent().equals(page.getPaymentIntent())
+                || !event.getAmountTotal().equals(page.getAmountTotal())
+                || !event.getCurrency().equalsIgnoreCase(page.getCurrency())
+                || page.getMetadata() == null || page.getLineItems() == null
+                || Boolean.TRUE.equals(page.getLineItems().getHasMore())
+                || page.getLineItems().getData() == null || page.getLineItems().getData().size() != 1)
+            return true;
+        var line = page.getLineItems().getData().get(0);
+        if (line == null || line.getPrice() == null || !expectedPrice.equals(line.getPrice().getId())
+                || !Long.valueOf(1L).equals(line.getQuantity())) return true;
+        for (String key : List.of("clerk_user_id", "purchase_type", "pass_code", "checkout_attempt_id", "stripe_price_id"))
+            if (!Objects.equals(page.getMetadata().get(key), event.getMetadata().get(key))) return true;
+
+        var intent = readUpgradePayment(page.getPaymentIntent());
+        if (intent == null || !page.getPaymentIntent().equals(intent.getId())
+                || !"succeeded".equals(intent.getStatus()) || intent.getMetadata() == null
+                || !page.getAmountTotal().equals(intent.getAmountReceived())
+                || !page.getCurrency().equalsIgnoreCase(intent.getCurrency())
+                || intent.getLatestCharge() == null || intent.getLatestCharge().isBlank()) return true;
+        for (String key : List.of("clerk_user_id", "purchase_type", "pass_code"))
+            if (!Objects.equals(page.getMetadata().get(key), intent.getMetadata().get(key))) return true;
+
+        var charge = readCharge(intent.getLatestCharge());
+        return charge == null || !intent.getLatestCharge().equals(charge.getId())
+                || !"succeeded".equals(charge.getStatus()) || !page.getAmountTotal().equals(charge.getAmount())
+                || !intent.getId().equals(charge.getPaymentIntent())
+                || !page.getCurrency().equalsIgnoreCase(charge.getCurrency())
+                || !page.getAmountTotal().equals(charge.getAmountCaptured())
+                || !Boolean.TRUE.equals(charge.getPaid()) || !Boolean.TRUE.equals(charge.getCaptured())
+                || !Boolean.FALSE.equals(charge.getRefunded()) || !Long.valueOf(0).equals(charge.getAmountRefunded())
+                || !Boolean.FALSE.equals(charge.getDisputed());
+    }
+
     public boolean hasPaymentRefund(String paymentId) {
         outsideTransaction();
         // Even a failed transfer can leave charge.amount_refunded at zero.

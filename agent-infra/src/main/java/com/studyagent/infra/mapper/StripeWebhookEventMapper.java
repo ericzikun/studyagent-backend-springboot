@@ -19,4 +19,54 @@ public interface StripeWebhookEventMapper extends BaseMapper<StripeWebhookEventE
             """)
     boolean hasInvoiceRefund(@org.apache.ibatis.annotations.Param("invoice") String invoice,
                              @org.apache.ibatis.annotations.Param("payment") String payment);
+
+    @org.apache.ibatis.annotations.Select("""
+            SELECT EXISTS (
+                SELECT 1 FROM stripe_webhook_events
+                WHERE event_type LIKE 'charge.dispute.%'
+                  AND BINARY JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(payload_json),payload_json,NULL),
+                                '$.data.object.payment_intent')) = BINARY #{payment}
+            )
+            """)
+    boolean hasPaymentDispute(@org.apache.ibatis.annotations.Param("payment") String payment);
+
+    // An acknowledged refund.created can still describe an unresolved refund.
+    // Return the actual object ID even for older deliveries without an index.
+    @org.apache.ibatis.annotations.Select("""
+                SELECT event_id, event_type, status, COALESCE(NULLIF(object_id,''),
+                    JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(payload_json),payload_json,NULL),
+                                '$.data.object.id'))) AS object_id
+                FROM stripe_webhook_events
+                WHERE (event_type LIKE 'charge.dispute.%' OR event_type IN
+                       ('charge.refunded','refund.created','refund.failed','refund.updated','charge.refund.updated'))
+                  AND (BINARY JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(payload_json),payload_json,NULL),
+                                '$.data.object.payment_intent')) = BINARY #{payment}
+                    OR BINARY JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(payload_json),payload_json,NULL),
+                                '$.data.object.invoice')) = BINARY #{invoice})
+            """)
+    java.util.List<StripeWebhookEventEntity> paymentReversals(
+            @org.apache.ibatis.annotations.Param("invoice") String invoice,
+            @org.apache.ibatis.annotations.Param("payment") String payment);
+
+    // Include deliveries still awaiting processing. Match the actual object, not the customer.
+    @org.apache.ibatis.annotations.Select("""
+            SELECT EXISTS (
+              SELECT 1 FROM stripe_webhook_events
+              WHERE event_type IN ('invoice.paid','invoice.payment_succeeded','invoice_payment.paid',
+                    'checkout.session.async_payment_succeeded','checkout.session.completed','payment_intent.succeeded',
+                    'charge.succeeded','charge.refunded','refund.created','refund.failed','refund.updated',
+                    'charge.refund.updated','charge.dispute.created','charge.dispute.updated','charge.dispute.closed',
+                    'charge.dispute.funds_withdrawn','charge.dispute.funds_reinstated')
+                AND (event_type != 'checkout.session.completed'
+                     OR JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(payload_json),payload_json,NULL),'$.data.object.payment_status')) = 'paid')
+                AND (object_id IN (#{session},#{invoice},#{payment})
+                  OR JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(payload_json),payload_json,NULL),'$.data.object.id')) IN (#{session},#{invoice},#{payment})
+                  OR JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(payload_json),payload_json,NULL),'$.data.object.invoice')) = #{invoice}
+                  OR JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(payload_json),payload_json,NULL),'$.data.object.payment_intent')) = #{payment}
+                  OR JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(payload_json),payload_json,NULL),'$.data.object.payment.payment_intent')) = #{payment})
+            )
+            """)
+    boolean hasInitialPaymentEvidence(@org.apache.ibatis.annotations.Param("session") String session,
+            @org.apache.ibatis.annotations.Param("invoice") String invoice,
+            @org.apache.ibatis.annotations.Param("payment") String payment);
 }

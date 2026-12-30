@@ -418,6 +418,35 @@ class BillingDomainServiceImplTest {
         verify(fixture.coordinator(),times(1)).reserveReplacement(eq("user_recovery"),eq(91L),any(),any(),any());verify(fixture.coordinator(),times(1)).runDueAction(93L);verify(rechargeOrderMapper,never()).insert(any(RechargeOrderEntity.class));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"amount", "currency", "price", "order", "session", "missing"})
+    void conflictingOpenReplacementRequiresRefreshWithoutCreatingOrClosingAPage(String conflict) throws Exception {
+        var fixture = recoveryCheckoutFixture();
+        var first = fixture.service().createRecoveryReplacementCheckout("user_recovery", null, fixture.command("resume"));
+        var active = fixture.coordinator().replacement("user_recovery", first.getOrderNo());
+        when(fixture.coordinator().activeReplacement("user_recovery", 91L)).thenReturn(active);
+        var gateway = (SubscriptionRecoveryStripeGateway) org.springframework.test.util.ReflectionTestUtils
+                .getField(fixture.service(), "recoveryStripeGateway");
+        var page = gateway.readCheckout("cs_recovery");
+        var order = fixture.order().get();
+        switch (conflict) {
+            case "amount" -> page.setAmountSubtotal(6999L);
+            case "currency" -> page.setCurrency("eur");
+            case "price" -> page.getLineItems().getData().get(0).getPrice().setId("price_old");
+            case "order" -> order.setOrderNo("different_order");
+            case "session" -> page.setId("cs_other");
+            case "missing" -> order = null;
+        }
+        when(gateway.readCheckout("cs_recovery")).thenReturn(page);
+        when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(order);
+        var failure = assertThrows(BillingDomainException.class, () ->
+                fixture.service().createRecoveryReplacementCheckout("user_recovery", null, fixture.command("resume")));
+        assertEquals("PAYMENT_PROCESSING", failure.getCode());
+        verify(fixture.coordinator()).reserveReplacement(eq("user_recovery"), eq(91L), any(), any(), any());
+        verify(fixture.coordinator()).runDueAction(93L);
+        verify(fixture.coordinator(), never()).requestReplacementExit(anyString(), eq(91L), anyString());
+    }
+
     @Test
     void originalInvoicePaidDuringReplacementCreationNeverExposesNewCheckoutUrl() throws Exception {
         var fixture = recoveryCheckoutFixture();
@@ -7446,4 +7475,246 @@ class BillingDomainServiceImplTest {
             assertEquals("pro", f.current.getTier(), scenario);
         }
     }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void independentStaleReplacementMustNotReturnSameQuote(boolean stale) throws Exception {
+        var fixture=recoveryCheckoutFixture();
+        var first=fixture.service().createRecoveryReplacementCheckout("user_recovery",null,fixture.command("resume"));
+        var active=fixture.coordinator().replacement("user_recovery",first.getOrderNo());
+        when(fixture.coordinator().activeReplacement("user_recovery",91L)).thenReturn(active);
+        // Model a checkout from another tab at the prior price. The remote page mirrors this saved order.
+        if (stale) fixture.order().get().setPriceCents(fixture.quote().getAmountCents()-100);
+        when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(fixture.order().get());
+        if (stale) {
+            var ex=assertThrows(BillingDomainException.class,()->
+                fixture.service().createRecoveryReplacementCheckout("user_recovery",null,fixture.command("resume")));
+            if (ex instanceof com.studyagent.service.domain.billing.BillingPricingException changed)
+                assertFalse("PRICING_QUOTE_CHANGED".equals(ex.getCode())
+                    && fixture.quote().getQuoteVersion().equals(changed.getQuote().getQuoteVersion()),
+                    "Existing checkout mismatch was reported as an identical new quote");
+        } else {
+            var again=fixture.service().createRecoveryReplacementCheckout("user_recovery",null,fixture.command("resume"));
+            assertEquals(first.getSessionId(),again.getSessionId());
+        }
+        verify(fixture.coordinator(),times(1)).reserveReplacement(eq("user_recovery"),eq(91L),any(),any(),any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={
+            "expired", "incomplete_expired", "processing", "missing_proof", "in_flight", "renewal", "trial",
+            "lost_race", "paid", "wrong_user", "wrong_customer", "other_sub", "other_invoice", "conflict",
+            "history_missing", "history_paid", "history_more", "payment_missing", "capturable", "received",
+            "charge_pending", "charge_success", "charge_missing", "charge_more", "event", "late_order",
+            "unbound", "old_pending", "not_void", "active", "canceled", "no_customer", "no_sub", "timeout",
+            "session_timeout", "session_missing", "malformed", "balance", "no_attempt", "multiple", "wrong_plan", "upgrade", "replacement", "one_time", "legacy_trial"})
+    void independentRepurchaseAfterUnpaidCheckout(String state) throws Exception {
+        var member = new UserSubscriptionEntity();
+        member.setId(30L);
+        member.setClerkUserId("user_expired");
+        member.setTier("basic");
+        member.setPlanCode("basic_monthly");
+        member.setStripeCustomerId("cus_123");
+        member.setStatus("incomplete_expired");
+        member.setStripeSubscriptionId("sub_old");
+        var target = plan("plus_monthly", "plus", "month", 3999);
+        target.setStripePriceId("price_plus_monthly");
+        target.setIsActive(true);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(target);
+        when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(member);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_expired")).thenReturn(member);
+        var old = new RechargeOrderEntity();
+        old.setId(1L);
+        old.setClerkUserId("user_expired");
+        old.setStripeSessionId("cs_old");
+        old.setStripeSubscriptionId("sub_old");
+        old.setOrderType("subscription_initial");
+        old.setPlanCode("basic_monthly");
+        old.setStatus("failed");
+        when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of(old));
+        var page = new Session();
+        page.setId("cs_old");
+        page.setMode("subscription");
+        page.setPaymentStatus("unpaid");
+        page.setStatus("complete");
+        page.setClientReferenceId("user_expired");
+        page.setSubscription("sub_old");
+        page.setCustomer("cus_123");
+        page.setInvoice("in_old");
+        var metadata = Map.of("clerk_user_id", "user_expired", "plan_code", "basic_monthly", "purchase_type", "subscription");
+        page.setMetadata(metadata);
+        var remote = new Subscription();
+        remote.setId("sub_old");
+        remote.setCustomer("cus_123");
+        remote.setStatus("incomplete_expired");
+        remote.setLatestInvoice("in_old");
+        remote.setMetadata(metadata);
+        var bill = new Invoice();
+        bill.setId("in_old");
+        bill.setSubscription("sub_old");
+        bill.setCustomer("cus_123");
+        bill.setStatus("void");
+        bill.setAmountPaid(0L);
+        bill.setPaid(false);
+        bill.setBillingReason("subscription_create");
+        bill.setPaymentIntent("pi_old");
+        var pi = new com.stripe.model.PaymentIntent();
+        pi.setCustomer("cus_123");
+        pi.setId("pi_old");
+        pi.setInvoice("in_old");
+        pi.setStatus("canceled");
+        pi.setAmountReceived(0L);
+        pi.setAmountCapturable(0L);
+        pi.setLatestCharge("ch_old");
+        var failed = new com.stripe.model.Charge();
+        failed.setId("ch_old");
+        failed.setCustomer("cus_123");
+        failed.setInvoice("in_old");
+        failed.setPaymentIntent("pi_old");
+        failed.setStatus("failed");
+        failed.setPaid(false);
+        failed.setCaptured(false);
+        failed.setAmountCaptured(0L);
+        var charges = new com.stripe.model.ChargeCollection();
+        charges.setData(List.of(failed));
+        charges.setHasMore(false);
+        var history = InitialPaymentHistory.JSON.fromJson("""
+                {"object":"list","has_more":false,"data":[{"invoice":"in_old","status":"canceled","amount_paid":null,
+                  "payment":{"type":"payment_intent","payment_intent":"pi_old"}}]}
+                """, InitialPaymentHistory.class);
+        var shop = new TestBillingDomainService() {
+            @Override Session retrieveStripeCheckoutSession(String id) throws StripeException {
+                if ("session_timeout".equals(state)) throw new com.stripe.exception.ApiConnectionException("offline");
+                if ("session_missing".equals(state)) return null;
+                return super.retrieveStripeCheckoutSession(id);
+            }
+            @Override InitialPaymentHistory initialPaymentHistory(String invoice) throws StripeException {
+                assertEquals("in_old", invoice);
+                if ("malformed".equals(state)) throw new com.google.gson.JsonSyntaxException("malformed allocation");
+                if ("timeout".equals(state)) throw new com.stripe.exception.ApiConnectionException("offline");
+                return history;
+            }
+            @Override com.stripe.model.ChargeCollection initialPaymentCharges(String payment) {
+                assertEquals("pi_old", payment);
+                return charges;
+            }
+        };
+        TestBillingDomainService checkout = shop;
+        setStripeSecretKey(shop, "sk_test_123");
+        checkout.checkoutAttempts = 1;
+        checkout.sessionsById.put("cs_old", page);
+        checkout.subscriptionToRetrieve = remote;
+        checkout.invoicesById.put("in_old", bill);
+        checkout.paymentIntentsById.put("pi_old", pi);
+        var inbox = org.mockito.Mockito.mock(com.studyagent.infra.mapper.StripeWebhookEventMapper.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(shop, "studyPaymentEvents", inbox);
+        switch (state) {
+            case "expired" -> page.setStatus("expired");
+            case "processing" -> { old.setStatus("pending"); remote.setStatus("incomplete"); bill.setStatus("open"); }
+            case "missing_proof" -> { bill.setPaymentIntent(null); bill.setBillingReason(null); page.setMetadata(null); }
+            case "in_flight" -> pi.setStatus("processing");
+            case "renewal" -> bill.setBillingReason("subscription_cycle");
+            case "trial" -> old.setOrderType(IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL);
+            case "legacy_trial" -> old.setPlanCode(IntroTrialPlans.PRO_TRIAL_PLAN_CODE_MONTHLY);
+            case "one_time" -> old.setOrderType(IntroTrialPlans.ORDER_TYPE_PRO_TRIAL_ONCE);
+            case "upgrade" -> old.setOrderType("subscription_upgrade_manual");
+            case "replacement" -> old.setOrderType("subscription_replacement");
+            case "wrong_plan" -> old.setPlanCode("basic_yearly");
+            case "paid" -> bill.setAmountPaid(1L);
+            case "wrong_user" -> page.setClientReferenceId("other");
+            case "wrong_customer" -> bill.setCustomer("cus_other");
+            case "other_sub" -> old.setStripeSubscriptionId("sub_other");
+            case "other_invoice" -> remote.setLatestInvoice("in_other");
+            case "conflict" -> old.setStripePaymentIntentId("pi_other");
+            case "history_missing" -> history.data = List.of();
+            case "history_paid" -> history.data.get(0).status = "paid";
+            case "history_more" -> history.hasMore = true;
+            case "multiple" -> history.data = List.of(history.data.get(0), history.data.get(0));
+            case "payment_missing" -> checkout.paymentIntentsById.clear();
+            case "capturable" -> pi.setAmountCapturable(1L);
+            case "received" -> pi.setAmountReceived(1L);
+            case "charge_pending" -> failed.setStatus("pending");
+            case "charge_success" -> failed.setPaid(true);
+            case "balance" -> failed.setBalanceTransaction("txn_other");
+            case "charge_missing" -> charges.setData(List.of());
+            case "charge_more" -> charges.setHasMore(true);
+            case "event" -> when(inbox.hasInitialPaymentEvidence("cs_old", "in_old", "pi_old")).thenReturn(true);
+            case "late_order" -> when(rechargeOrderMapper.selectCount(any())).thenReturn(1L);
+            case "unbound" -> { old.setStripeSubscriptionId(null); bill.setPaymentIntent(null); }
+            case "old_pending" -> old.setStatus("pending");
+            case "not_void" -> bill.setStatus("open");
+            case "active", "canceled" -> remote.setStatus(state);
+            case "no_customer" -> member.setStripeCustomerId(null);
+            case "no_sub" -> page.setSubscription(null);
+            case "no_attempt" -> { pi.setLatestCharge(null); charges.setData(List.of()); }
+        }
+        org.mockito.Mockito.lenient().when(rechargeOrderMapper.update(isNull(), any()))
+                .thenReturn("lost_race".equals(state) ? 0 : 1);
+        org.junit.jupiter.api.function.Executable buy = () -> shop.createSubscriptionCheckout("user_expired",
+                "user@example.com", "plus_monthly", "http://localhost:3001/payment-success",
+                "http://localhost:3001/payment-canceled", null);
+        if (List.of("expired", "incomplete_expired", "unbound", "old_pending", "no_attempt").contains(state)) {
+            org.junit.jupiter.api.Assertions.assertDoesNotThrow(buy);
+            assertEquals(2, checkout.checkoutAttempts);
+            verify(rechargeOrderMapper).update(isNull(), any());
+        } else {
+            assertEquals("SUBSCRIPTION_CHANGE_PENDING", assertThrows(BillingDomainException.class, buy).getCode());
+            assertEquals(1, checkout.checkoutAttempts);
+            if (!"lost_race".equals(state)) verify(rechargeOrderMapper, never()).update(isNull(), any());
+        }
+        assertNull(checkout.expiredCheckoutSessionId);
+    }
+
+    @Test void initialPaymentHistoryUsesVersionedReadAndRealSdkDecoder() throws Exception {
+        var client = new com.stripe.net.HttpClient() {
+            @Override public com.stripe.net.StripeResponse request(com.stripe.net.StripeRequest req) {
+                assertEquals("GET", req.method().name());
+                assertEquals("/v1/invoice_payments", req.url().getPath());
+                assertTrue(req.url().getQuery().contains("invoice=in_old"));
+                assertEquals("2025-12-15.clover", req.headers().firstValue("Stripe-Version").orElseThrow());
+                return new com.stripe.net.StripeResponse(200, com.stripe.net.HttpHeaders.of(Map.of()), """
+                        {"object":"list","has_more":false,"data":[{"invoice":"in_old","status":"canceled",
+                          "payment":{"type":"payment_intent","payment_intent":"pi_test"}}]}
+                        """);
+            }
+        };
+        var history = InitialPaymentHistory.read("in_old", new com.stripe.net.LiveStripeResponseGetter(client),
+                RequestOptions.builder().setApiKey("sk_test_offline"));
+        assertEquals("pi_test", history.soleCanceledIntent("in_old"));
+        assertNull(history.soleCanceledIntent("in_other"));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"cs_missing","absent","blank"})
+    void reviewAgainMissingLocalSessionMustBeDiscoverable(String evidence) throws Exception {
+        var m=new UserSubscriptionEntity();
+        m.setId(30L);m.setClerkUserId("user_expired");m.setTier("basic");m.setPlanCode("basic_monthly");
+        m.setStripeCustomerId("cus_123");m.setStatus("incomplete_expired");m.setStripeSubscriptionId("sub_old");
+        var plan=plan("plus_monthly","plus","month",3999);plan.setStripePriceId("price_plus_monthly");plan.setIsActive(true);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(plan);
+        when(userSubscriptionMapper.selectOne(any(Wrapper.class))).thenReturn(m);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_expired")).thenReturn(m);
+        var order=new RechargeOrderEntity();order.setId(1L);order.setClerkUserId("user_expired");
+        order.setOrderType("subscription_initial");order.setStatus("failed");order.setPlanCode("basic_monthly");
+        order.setStripeSubscriptionId("sub_old");
+        order.setStripeSessionId("absent".equals(evidence)?null:"blank".equals(evidence)?"":evidence);
+        when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of(order));
+        var shop=new TestBillingDomainService(){
+            @Override Session retrieveStripeCheckoutSession(String id){return null;}
+        };
+        setStripeSecretKey(shop,"sk_test_unit");
+        var tx=org.mockito.Mockito.mock(org.springframework.transaction.PlatformTransactionManager.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(shop,"transactionManager",tx);
+        org.springframework.transaction.support.TransactionSynchronizationManager.initSynchronization();
+        try {
+            assertEquals("SUBSCRIPTION_CHANGE_PENDING",assertThrows(BillingDomainException.class,()->
+                shop.createSubscriptionCheckout("user_expired","user@example.com","plus_monthly",
+                  "http://localhost:3001/payment-success","http://localhost:3001/payment-canceled",null)).getCode());
+            var syncs=org.springframework.transaction.support.TransactionSynchronizationManager.getSynchronizations();
+            for(var sync:syncs)sync.afterCompletion(org.springframework.transaction.support.TransactionSynchronization.STATUS_ROLLED_BACK);
+            verify(rechargeOrderMapper).flagInitialCheckoutReview(eq(1L),eq("user_expired"),
+                eq(order.getStripeSessionId()),eq("failed"),eq("cs_missing".equals(evidence) ? "LOOKUP_FAILED" : "MISSING_SESSION"));
+        } finally {org.springframework.transaction.support.TransactionSynchronizationManager.clearSynchronization();}
+    }
+
 }

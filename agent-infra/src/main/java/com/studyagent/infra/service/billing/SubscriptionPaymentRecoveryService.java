@@ -1963,6 +1963,8 @@ public class SubscriptionPaymentRecoveryService {
                 if (replacementExpiry(action) && expirySuperseded(expiryTarget(root, action))) status = "SKIPPED";
                 if (invoiceClose(action) && closeTarget(root, action, closeReadback) == CloseTarget.PAID) status = "SKIPPED";
             }
+            if ("SUCCEEDED".equals(status) && cancellationAction(action) && result.object() instanceof Subscription sub)
+                recordPaymentCutoff(details, root, sub);
             if(actions.complete(action.getId(),action.getVersion(),action.getLeaseToken(),status,JSON.toJson(details),DateTimeFormats.now())!=1)return null;
             if("RETRY_PAY".equals(action.getActionType()) && "DECLINED".equals(result.state()) && beforeSnapshot!=null){
                 var intent=result.object() instanceof PaymentIntent pi?pi:new PaymentIntent();
@@ -2167,6 +2169,12 @@ public class SubscriptionPaymentRecoveryService {
                     var order=orders.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>().eq(RechargeOrderEntity::getOrderNo,replacement.getOrderNo()));
                     if(order==null)throw incomplete(replacement.getOrderNo());bindReplacementPage(order,createdCheckout);
                 }
+                if (cancellationAction(action)) {
+                    var evidence = action.getResultJson() == null ? new LinkedHashMap<String,Object>()
+                            : new LinkedHashMap<>(SubscriptionRecoveryStripeGateway.thaw(action.getResultJson()));
+                    recordPaymentCutoff(evidence, r, snapshot.subscription());
+                    action.setResultJson(JSON.toJson(evidence));
+                }
                 action.setStatus("SUCCEEDED");actions.updateById(action);
                 if("SET_CANCEL_PREFERENCE".equals(action.getActionType()) && currentRecovery(u,r)){u.setCancelAtPeriodEnd(snapshot.subscription().getCancelAtPeriodEnd());saveRecoveryUser(u);}
             }
@@ -2370,6 +2378,18 @@ public class SubscriptionPaymentRecoveryService {
                 && root.getStripeSubscriptionId().equals(sub.getId()) && root.getStripeCustomerId().equals(sub.getCustomer());
     }
 
+    // Include only display evidence in the existing action receipt. Never change the
+    // recovery window, the membership period, or the admission contract.
+    private static void recordPaymentCutoff(Map<String,Object> details, SubscriptionPaymentRecoveryEntity root,
+                                            Subscription sub) {
+        boolean confirmed = sub != null && Boolean.TRUE.equals(sub.getCancelAtPeriodEnd())
+                && root.getStripeSubscriptionId() != null && root.getStripeSubscriptionId().equals(sub.getId())
+                && root.getStripeCustomerId() != null && root.getStripeCustomerId().equals(sub.getCustomer())
+                && root.getStripeInvoiceId() != null && root.getStripeInvoiceId().equals(sub.getLatestInvoice()) && sub.getSchedule() == null
+                && sub.getCancelAt() != null && sub.getCancelAt().equals(sub.getCurrentPeriodEnd());
+        details.put("payment_cancel_at", confirmed ? sub.getCancelAt().toString() : "unconfirmed");
+    }
+
     private static boolean preferenceMatches(SubscriptionRecoveryActionEntity action, Subscription subscription) {
         return subscription != null && action.getTargetId() != null && action.getTargetId().equals(subscription.getId())
                 && subscription.getCancelAtPeriodEnd() != null && subscription.getCancelAtPeriodEnd().equals(
@@ -2437,8 +2457,19 @@ public class SubscriptionPaymentRecoveryService {
                 || "REVIEW".equals(root.getStatus());
     }
 
+    void resumeRenewal(String userId, long id, String expected) {
+        if (expected == null || expected.isBlank()) throw pendingCancellation();
+        setCancellationPreference(userId, id, false, expected);
+    }
+
     public void setCancellationPreference(String userId,long id,boolean cancel) {
+        if (!cancel) throw pendingCancellation();
+        setCancellationPreference(userId, id, true, null);
+    }
+
+    private void setCancellationPreference(String userId, long id, boolean cancel, String expected) {
         var root = owned(userId, id);
+        if (expected != null && !expected.equals(root.getStripeSubscriptionId())) throw pendingCancellation();
         // Commit the stop before any provider read. The retry worker uses the same
         // user -> recovery locks through markDispatched. Never retire an in-flight payment.
         if (cancel && openDebt(root)) {
@@ -2466,6 +2497,8 @@ public class SubscriptionPaymentRecoveryService {
             root = owned(userId, id);
         }
         var snapshot=stripe.readInvoice(root.getStripeInvoiceId());
+        if (expected != null && (snapshot.subscription() == null || !expected.equals(snapshot.subscription().getId())))
+            throw pendingCancellation();
         if (cancel && cancelFollowingRenewal(root, snapshot.subscription(), null)) return;
         if(snapshot.subscription()==null || snapshot.subscription().getSchedule()!=null || "canceled".equals(snapshot.subscription().getStatus())
                 || (!cancel && !BillingPricingService.canResumeWithoutSchedule(snapshot.subscription()))){
@@ -2473,6 +2506,7 @@ public class SubscriptionPaymentRecoveryService {
             throw new BillingDomainException("PAYMENT_PROCESSING","Cancellation preference requires verification");
         }
         Long actionId=locked(id,(u,r)->{
+            if (expected != null && !expected.equals(u.getStripeSubscriptionId())) throw pendingCancellation();
             if(!Objects.equals(u.getPaymentRecoveryId(),r.getId()) || !Objects.equals(u.getStripeSubscriptionId(),r.getStripeSubscriptionId()) || r.getAccountClosedAt()!=null)
                 throw new BillingDomainException("PAYMENT_PROCESSING","Subscription changed; refresh before continuing");
             if (!cancel && renewalTasks != null && snapshot.subscription().getLatestInvoice() != null

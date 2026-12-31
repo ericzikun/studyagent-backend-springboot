@@ -30,6 +30,40 @@ public interface StripeWebhookEventMapper extends BaseMapper<StripeWebhookEventE
             """)
     boolean hasPaymentDispute(@org.apache.ibatis.annotations.Param("payment") String payment);
 
+    // Read both pending and processed deliveries. A second SELECT in a grant transaction
+    // must see independently committed events even when no MyBatis write intervened.
+    @org.apache.ibatis.annotations.Options(useCache=false,
+            flushCache=org.apache.ibatis.annotations.Options.FlushCachePolicy.TRUE)
+    @org.apache.ibatis.annotations.Select("""
+            SELECT event_id, object_id, event_type, payload_json
+            FROM stripe_webhook_events
+            WHERE event_type LIKE 'charge.dispute.%'
+              AND BINARY JSON_UNQUOTE(COALESCE(
+                    JSON_EXTRACT(IF(JSON_VALID(payload_json),payload_json,NULL),'$.data.object.payment_intent.id'),
+                    JSON_EXTRACT(IF(JSON_VALID(payload_json),payload_json,NULL),'$.data.object.payment_intent')
+                  )) = BINARY #{payment}
+            """)
+    java.util.List<StripeWebhookEventEntity> invoiceDisputes(@org.apache.ibatis.annotations.Param("payment") String payment);
+
+    @org.apache.ibatis.annotations.Select("""
+            SELECT EXISTS (SELECT 1 FROM stripe_webhook_events
+                WHERE status='review_required'
+                  AND event_type IN ('invoice.paid','invoice.payment_succeeded','invoice_payment.paid')
+                  AND BINARY last_error=BINARY #{reason})
+            """)
+    boolean hasHeldInvoice(@org.apache.ibatis.annotations.Param("reason") String reason);
+
+    @org.apache.ibatis.annotations.Select("""
+            SELECT EXISTS (SELECT 1 FROM stripe_webhook_events WHERE status='processing'
+                AND ((event_type IN ('invoice.paid','invoice.payment_succeeded') AND BINARY COALESCE(NULLIF(object_id,''),
+                        JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(payload_json),payload_json,NULL),'$.data.object.id')))=BINARY #{invoice})
+                  OR (event_type='invoice_payment.paid'
+                      AND BINARY JSON_UNQUOTE(COALESCE(
+                          JSON_EXTRACT(IF(JSON_VALID(payload_json),payload_json,NULL),'$.data.object.invoice.id'),
+                          JSON_EXTRACT(IF(JSON_VALID(payload_json),payload_json,NULL),'$.data.object.invoice')))=BINARY #{invoice})))
+            """)
+    boolean processingInvoice(@org.apache.ibatis.annotations.Param("invoice") String invoice);
+
     // An acknowledged refund.created can still describe an unresolved refund.
     // Return the actual object ID even for older deliveries without an index.
     @org.apache.ibatis.annotations.Select("""

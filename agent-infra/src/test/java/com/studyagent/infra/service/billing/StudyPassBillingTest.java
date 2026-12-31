@@ -1,5 +1,18 @@
 package com.studyagent.infra.service.billing;
 
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.studyagent.infra.entity.StripeWebhookEventEntity;
+import com.studyagent.infra.entity.SubscriptionPlanEntity;
+import com.studyagent.infra.mapper.StripeWebhookEventMapper;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionStatus;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.springframework.test.util.ReflectionTestUtils.setField;
 import com.baomidou.mybatisplus.core.conditions.Wrapper;
 import com.studyagent.infra.entity.RechargeOrderEntity;
 import com.studyagent.infra.entity.StudyPassEntity;
@@ -947,4 +960,175 @@ class StudyPassBillingTest {
         assertThrows(IllegalStateException.class, () -> service.cancelStudyPassAtPeriodEnd(USER));
         verify(service, never()).cancelStudyStripe(anyString(), org.mockito.ArgumentMatchers.anyBoolean());
     }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "study_pass,checkout.session.completed,local",
+            "study_pass,checkout.session.async_payment_succeeded,local",
+            "pro_trial_once,checkout.session.completed,local",
+            "pro_trial_once,checkout.session.async_payment_succeeded,local",
+            "study_pass,checkout.session.completed,clean",
+            "pro_trial_once,checkout.session.completed,clean",
+            "study_pass,checkout.session.completed,won",
+            "study_pass,checkout.session.completed,lost",
+            "pro_trial_once,checkout.session.completed,won",
+            "pro_trial_once,checkout.session.completed,lost",
+            "pro_trial_once,checkout.session.completed,existing_pass",
+            "pro_trial_once,checkout.session.completed,existing_member",
+            "study_pass,checkout.session.completed,during",
+            "pro_trial_once,checkout.session.completed,during",
+            "study_pass,invoice.paid,local",
+            "study_pass,invoice.payment_succeeded,local",
+            "study_pass,invoice_payment.paid,local"
+    })
+    void b63DisputeBeforeCheckout(String product, String type, String scenario) throws Exception {
+        boolean disputed = !"clean".equals(scenario);
+        boolean during = "during".equals(scenario);
+        MybatisPlusTableInfoTestHelper.initTableInfo(StripeWebhookEventEntity.class);
+        MybatisPlusTableInfoTestHelper.initTableInfo(SubscriptionPlanEntity.class);
+        MybatisPlusTableInfoTestHelper.initTableInfo(UserSubscriptionEntity.class);
+        var inbox = mock(StripeWebhookEventMapper.class);
+        var gateway = mock(SubscriptionRecoveryStripeGateway.class);
+        var tx = mock(PlatformTransactionManager.class);
+        var status = mock(TransactionStatus.class);
+        var provider = mock(ObjectProvider.class);
+        var handler = new StripeBillingWebhookService(inbox, userSubscriptionMapper, subscriptionPlanMapper,
+                addonPackageDefMapper, rechargeOrderMapper, mock(com.studyagent.common.analytics.AnalyticsService.class),
+                mock(ObjectProvider.class), mock(ObjectProvider.class), provider, tx,
+                mock(BillingPricingService.class), zonePricing);
+        setField(handler, "refundGateway", gateway);
+        setField(handler, "paymentRecoveryService", mock(SubscriptionPaymentRecoveryService.class));
+
+        boolean study = "study_pass".equals(product);
+        boolean checkout = type.startsWith("checkout.");
+        long amount = study ? 99 : 299;
+        var invoice = paidInvoice("in_b63", 30);
+        invoice.setCustomer("cus_pass"); invoice.setStatus("paid"); invoice.setAmountRemaining(0L);
+        var pass = recurringPass();
+        pass.setStatus("pending"); pass.setExpiresAt(LocalDateTime.now().minusDays(1)); pass.setOrderId(63L);
+        var order = new RechargeOrderEntity();
+        order.setId(63L); order.setStatus("pending"); order.setClerkUserId(USER);
+        order.setOrderType(product); order.setStripeSessionId("cs_b63"); order.setPriceCents((int)amount);
+        order.setCurrency("usd"); order.setPackageCode(study ? PASS_CODE : product);
+        if (checkout) {
+            var domain = study ? recurringService(pass) : spy(service());
+            lenient().when(provider.getIfAvailable()).thenReturn(domain);
+            lenient().when(tx.getTransaction(any())).thenReturn(status);
+            setField(domain, "studyPaymentEvents", inbox);
+            if (study) {
+                doReturn(invoice).when(domain).retrieveStudyInvoice("in_b63");
+                lenient().when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(null, order, null, order);
+            } else {
+                setField(domain, "introTrialEnabled", true);
+                var owner = new UserSubscriptionEntity(); owner.setId(63L); owner.setTier("free");
+                owner.setClerkUserId(USER); owner.setStripeCustomerId("cus_pass");
+                if ("existing_member".equals(scenario)) {
+                    owner.setPlanCode("basic_monthly"); owner.setTier("basic"); owner.setStatus("active");
+                    owner.setStripeSubscriptionId("sub_active");
+                }
+                lenient().when(userSubscriptionMapper.selectByUserForUpdate(USER)).thenReturn(owner);
+                var plan = new SubscriptionPlanEntity(); plan.setTier("pro"); plan.setPlanCode(product); plan.setTrialDays(7);
+                lenient().when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(plan);
+                lenient().when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(order);
+                lenient().when(rechargeOrderMapper.update(isNull(), any())).thenReturn(1);
+                if ("existing_pass".equals(scenario)) when(studyPassMapper.selectList(any())).thenReturn(List.of(pass));
+                if (!disputed || during) doReturn(new com.stripe.model.Customer()).when(domain).updateStripeCustomer(any(),any());
+            }
+        }
+        if (disputed && !scenario.startsWith("existing_")) {
+            var row = new StripeWebhookEventEntity(); row.setEventId("evt_dispute_b63");
+            row.setEventType("charge.dispute.created"); row.setStatus("received"); row.setObjectId("dp_b63");
+            row.setPayloadJson("""
+                    {"id":"evt_dispute_b63","type":"charge.dispute.created","data":{"object":{"id":"dp_b63",
+                    "object":"dispute","status":"needs_response","charge":"ch_b63","payment_intent":"pi_in_b63",
+                    "currency":"usd","amount":%d}}}
+                    """.formatted(amount));
+            var dispute = com.stripe.net.ApiResource.GSON.fromJson(com.google.gson.JsonParser.parseString(row.getPayloadJson())
+                    .getAsJsonObject().getAsJsonObject("data").get("object"), com.stripe.model.Dispute.class);
+            var charge = new com.stripe.model.Charge(); charge.setId("ch_b63"); charge.setStatus("succeeded");
+            charge.setCustomer("cus_pass"); charge.setCurrency("usd"); charge.setAmount(amount); charge.setAmountCaptured(amount);
+            charge.setPaid(true); charge.setCaptured(true); charge.setRefunded(false); charge.setAmountRefunded(0L);
+            charge.setPaymentIntent("pi_in_b63"); charge.setDisputed(true); if (study) charge.setInvoice("in_b63");
+            if (during) {
+                var calls = new java.util.concurrent.atomic.AtomicInteger();
+                when(inbox.invoiceDisputes("pi_in_b63")).thenAnswer(invocation ->
+                        calls.incrementAndGet() >= (study ? 4 : 3) ? List.of(row) : List.of());
+            } else if ("local".equals(scenario)) {
+                when(inbox.invoiceDisputes("pi_in_b63")).thenReturn(List.of(row));
+            } else {
+                dispute.setStatus(scenario);
+                when(gateway.paymentDisputes("pi_in_b63")).thenReturn(List.of(dispute));
+            }
+            lenient().when(gateway.readDispute("dp_b63")).thenReturn(dispute);
+            lenient().when(gateway.readCharge("ch_b63")).thenReturn(charge);
+            if (study) lenient().when(gateway.readInvoiceHeader("in_b63")).thenReturn(invoice);
+        }
+        String obj = checkout ? """
+            {"object":"checkout.session","id":"cs_b63","customer":"cus_pass","status":"complete",
+             "client_reference_id":"%s","payment_status":"paid","amount_total":%d,"currency":"usd",%s
+             "metadata":{"purchase_type":"%s","clerk_user_id":"%s","pass_code":"%s","plan_code":"%s"}}
+            """.formatted(USER,amount,study ? """
+                "mode":"subscription","subscription":"sub_pass","invoice":"in_b63",
+                """ : """
+                "mode":"payment","payment_intent":"pi_in_b63",
+                """,product,USER,PASS_CODE,product) : "invoice_payment.paid".equals(type) ? """
+            {"object":"invoice_payment","id":"ip_b63","invoice":"in_b63","status":"paid","amount_paid":99,
+             "currency":"usd","payment":{"type":"payment_intent","payment_intent":"pi_in_b63"}}
+            """ : """
+            {"object":"invoice","id":"in_b63","customer":"cus_pass","subscription":"sub_pass","status":"paid",
+             "amount_paid":99,"currency":"usd","payment_intent":"pi_in_b63","paid":true}
+            """;
+        String json = """
+            {"id":"evt_paid_b63","object":"event","api_version":"2023-10-16","type":"%s","data":{"object":%s}}
+            """.formatted(type,obj);
+        var event = com.stripe.net.ApiResource.GSON.fromJson(json, com.stripe.model.Event.class);
+        var received = new StripeWebhookEventEntity(); received.setEventId(event.getId()); received.setEventType(type);
+        received.setAttemptCount(0); received.setStatus("received"); received.setPayloadJson(json);
+        var processing = new StripeWebhookEventEntity(); processing.setEventId(event.getId()); processing.setEventType(type);
+        processing.setAttemptCount(1); processing.setStatus("processing"); processing.setPayloadJson(json);
+        lenient().when(inbox.selectById(event.getId())).thenReturn(null,received,processing);
+        var states = new java.util.ArrayList<Object>();
+        lenient().when(inbox.update(isNull(), any())).thenAnswer(call -> {
+            LambdaUpdateWrapper<?> w=call.getArgument(1); states.addAll(w.getParamNameValuePairs().values()); return 1;
+        });
+        assertTrue(handler.supports(event));
+        assertEquals(!disputed, handler.process(event), states.toString());
+        if (!checkout) {
+            assertTrue(states.contains("review_required"));
+            assertTrue(states.toString().contains("Invoice held for dispute: in_b63/pi_in_b63/dp_b63"), states.toString());
+            verifyNoInteractions(studyPassMapper, planQuotaService);
+            return;
+        }
+        if (disputed) {
+            assertTrue(states.contains("review_required"), states.toString());
+            verify(tx, never()).commit(any());
+            if (during) {
+                verify(tx, org.mockito.Mockito.atLeastOnce()).rollback(status);
+                if (study) verify(studyPassMapper).updateById(pass);
+                else verify(planQuotaService).resetFromPaidInvoice(eq(USER),eq("pi_in_b63"),eq(product),any(),any(),
+                        eq("cs_b63"),eq(product));
+            } else {
+                verifyNoInteractions(planQuotaService);
+                assertEquals("pending", pass.getStatus());
+            }
+            return;
+        }
+        assertTrue(states.contains("succeeded"));
+        verify(tx).commit(status);
+        verify(gateway).paymentDisputes("pi_in_b63");
+        if (study) {
+            verify(tx).rollback(status);
+            verify(gateway).hasPaymentRefund("pi_in_b63");
+            assertEquals("completed",order.getStatus()); assertEquals("pi_in_b63",order.getStripePaymentIntentId());
+            verify(studyPassMapper).updateById(pass);
+            assertEquals("active",pass.getStatus()); assertEquals("in_b63",pass.getLastPaidInvoiceId());
+            assertTrue(pass.getExpiresAt().isAfter(LocalDateTime.now().plusDays(28)));
+        } else {
+            verify(planQuotaService).resetFromPaidInvoice(eq(USER),eq("pi_in_b63"),eq(product),any(),any(),
+                    eq("cs_b63"),eq(product));
+            var update = ArgumentCaptor.forClass(LambdaUpdateWrapper.class);
+            verify(rechargeOrderMapper).update(isNull(),update.capture());
+            assertTrue(update.getValue().getParamNameValuePairs().containsValue("completed"));
+        }
+    }
+
 }

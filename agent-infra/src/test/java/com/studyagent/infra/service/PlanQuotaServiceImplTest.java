@@ -900,6 +900,40 @@ class PlanQuotaServiceImplTest {
         verify(userAiQuotaMapper, times(1)).selectOne(any(Wrapper.class));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"month", "year"})
+    void expiredContractCannotRefreshOrCarryTheFinalBalance(String interval) {
+        var end = LocalDateTime.parse("2026-07-15T00:00:00");
+        var code = "year".equals(interval) ? "basic_yearly" : "basic_monthly";
+        var plan = plan(code, 3L, 3L, 2L);
+        plan.setBillingInterval(interval);
+        var subscription = subscription("user_1", code, "active", end.minusMonths(1), end);
+        subscription.setCurrentPeriodEnd(end);
+        subscription.setCurrentPeriodTimeZone("UTC");
+        subscription.setStripeSubscriptionId("sub_old");
+        var quota = quota(11L, "task_create", 1L, 30L, 7L);
+        quota.setPlanPeriodStart(end.minusMonths(1));
+        quota.setPlanPeriodEnd(end.plusHours(8));
+        when(userSubscriptionMapper.selectByUser("user_1")).thenReturn(subscription);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(subscription);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(plan);
+        when(userAiQuotaMapper.selectOne(any(Wrapper.class))).thenReturn(quota);
+        when(userAiQuotaMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
+        var service = new PlanQuotaServiceImpl(subscriptionPlanMapper, aiFeatureDefsMapper,
+                userAiQuotaMapper, quotaLedgerMapper, userSubscriptionMapper);
+        service.refreshPlanQuotaIfNeeded("user_1", "task_create", end.plusHours(7));
+        assertEquals(30L, quota.getPlanBalance());
+        service.refreshPlanQuotaIfNeeded("user_1", "task_create", end.plusHours(9));
+        service.refreshPlanQuotaIfNeeded("user_1", "task_create", end.plusHours(10));
+        assertEquals(0L, quota.getPlanBalance());
+        assertEquals(7L, quota.getPaidBalance());
+        var ledger = ArgumentCaptor.forClass(QuotaLedgerEntity.class);
+        verify(quotaLedgerMapper).insert(ledger.capture());
+        assertEquals("plan_expired", ledger.getValue().getLedgerType());
+        assertEquals(-30L, ledger.getValue().getAmount());
+        verify(userAiQuotaMapper, never()).updateById(any(UserAiQuotaEntity.class));
+    }
+
     @Test
     void refreshPlanQuotaIfNeeded_expiresMonthlyPlanWithoutRefill() {
         SubscriptionPlanEntity plan = plan("basic_monthly", 3L, 3L, 2L);

@@ -1997,6 +1997,12 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         }
     }
 
+    static final class TrialConflictReviewRequired extends RuntimeException {
+        TrialConflictReviewRequired(String sessionId) {
+            super("Pro Trial conflicts with current benefits: " + sessionId);
+        }
+    }
+
     static final class StudyPaymentReviewRequired extends RuntimeException {
         StudyPaymentReviewRequired(String invoiceId) {
             super("Unverified or refunded Study Pass payment for " + invoiceId);
@@ -2013,6 +2019,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         }
         if (checkedPayment == null) throw new StudyPaymentCheckRequired(invoice);
         if (!checkedPayment.equals(invoice.getPaymentIntent())
+                || !studyPaymentEvents.invoiceDisputes(checkedPayment).isEmpty()
                 || studyPaymentEvents.hasInvoiceRefund(invoice.getId(), checkedPayment))
             throw new StudyPaymentReviewRequired(invoice.getId());
     }
@@ -2796,7 +2803,9 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 .id(hasText(order.getOrderNo())
                         ? order.getOrderNo()
                         : String.valueOf(order.getId()))
-                .paidAt(firstNonNull(order.getPaidAt(), order.getCreatedAt(), order.getUpdatedAt()))
+                // Ingestion can be months after a missing renewal. Never display it as paid today.
+                .paidAt(StripeBillingWebhookService.HISTORICAL_RENEWAL_REVIEW.equals(order.getFailureReason())
+                        ? order.getPaidAt() : firstNonNull(order.getPaidAt(), order.getCreatedAt(), order.getUpdatedAt()))
                 .amountCents(order.getPriceCents() == null ? 0 : order.getPriceCents())
                 .currency(normalizeCurrency(order.getCurrency()))
                 .status(expired ? "replacement_expired" : order.getStatus())
@@ -3309,8 +3318,19 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     }
 
     @Override
-    public SubscriptionResult resumeSubscription(String clerkUserId) {
-        return setCancellationPreference(clerkUserId, false, null);
+    public SubscriptionResult resumeSubscription(String clerkUserId, String expectedSubscriptionId) {
+        // The contract shown when the user opted in cannot be inferred from today's binding.
+        if (!hasText(expectedSubscriptionId)) throw changedSubscription();
+        var result = setCancellationPreference(clerkUserId, false, expectedSubscriptionId);
+        if (result == null || !expectedSubscriptionId.equals(result.getStripeSubscriptionId())
+                || !Boolean.FALSE.equals(result.getCancelAtPeriodEnd())
+                || (result.getPaymentRecovery() != null && result.getPaymentRecovery().cancellationPending()))
+            throw changedSubscription();
+        return result;
+    }
+
+    private static void verifyResumeTarget(boolean cancel, String expected, Subscription remote) {
+        if (!cancel && (remote == null || !expected.equals(remote.getId()))) throw changedSubscription();
     }
 
     private SubscriptionResult setCancellationPreference(String user, boolean cancel, String expected) {
@@ -3323,11 +3343,13 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             Long recoveryId = current.getPaymentRecoveryId();
             var next = paymentRecoveryService.followingRenewal(user, recoveryId);
             if (next != null) {
+                verifyResumeTarget(cancel, expected, next.subscription());
                 SubscriptionResult ended = cancelAfterPaidRecovery(user, recoveryId, next, cancel, null);
                 if (ended != null) return ended;
             }
             // A failed or unsettled bill remains under Recovery's durable cancellation preference.
-            paymentRecoveryService.setCancellationPreference(user, recoveryId, cancel);
+            if (cancel) paymentRecoveryService.setCancellationPreference(user, recoveryId, true);
+            else paymentRecoveryService.resumeRenewal(user, recoveryId, expected);
             var result = getCurrentSubscription(user);
             if (expected != null && result.getStripeSubscriptionId() != null
                     && !expected.equals(result.getStripeSubscriptionId())) throw changedSubscription();
@@ -3344,11 +3366,14 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             SubscriptionRecoveryStripeGateway.Snapshot next, boolean cancel, String actionKey) {
         return new org.springframework.transaction.support.TransactionTemplate(transactionManager).execute(tx -> {
             UserSubscriptionEntity current = requireCurrentSubscription(user);
+            if (!cancel && !current.getStripeSubscriptionId().equals(next.subscription().getId()))
+                throw changedSubscription();
             if (!recoveryId.equals(current.getPaymentRecoveryId()))
                 throw new BillingDomainException("PAYMENT_PROCESSING", "Refresh the current recovery");
             assertRecoveryMutationAllowed(current, true);
             try {
                 Subscription live = retrieveStripeSubscription(current.getStripeSubscriptionId());
+                if (!cancel) verifyResumeTarget(false, current.getStripeSubscriptionId(), live);
                 if (!next.invoice().getId().equals(live.getLatestInvoice()))
                     throw new BillingDomainException("PAYMENT_PROCESSING", "Renewal invoice changed");
                 if (actionKey != null) paymentRecoveryService.requireCurrentCancellation(recoveryId, actionKey);
@@ -3570,6 +3595,14 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             markIntroTrialUsed(current, stripeCustomerId);
             return;
         }
+        // This retired product can only be delivered late. Never cancel a newer
+        // Pass remotely in a transaction that may still roll back for a dispute.
+        if (hasBlockingStripeSubscription(current) || current.getPaymentRecoveryId() != null
+                || (BillingEntitlementPolicy.allowsPlanRefresh(current.getStatus()) && !"free".equals(current.getTier()))
+                || !studyPassMapper.selectList(new LambdaQueryWrapper<StudyPassEntity>()
+                .eq(StudyPassEntity::getClerkUserId, clerkUserId)
+                .in(StudyPassEntity::getStatus, List.of("active", "pending")).last("FOR UPDATE")).isEmpty())
+            throw new TrialConflictReviewRequired(stripeSessionId);
         var grantedAt = java.time.ZonedDateTime.now();
         LocalDateTime now = grantedAt.toLocalDateTime();
         String periodTimeZone = grantedAt.getOffset().getId();
@@ -3608,7 +3641,6 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 periodEnd.toInstant(ZoneOffset.UTC),
                 firstNonBlank(stripeSessionId, quotaSourceId),
                 IntroTrialPlans.ORDER_TYPE_PRO_TRIAL_ONCE);
-        supersedeStudyPasses(clerkUserId);
     }
 
     private void assertLapsedCheckoutAllowed(
@@ -3963,6 +3995,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         assertRecoveryMutationAllowed(current, true);
         try {
             Subscription subscription = retrieveStripeSubscription(current.getStripeSubscriptionId());
+            verifyResumeTarget(cancel, expected, subscription);
             String checkedInvoice = subscription.getLatestInvoice();
             if (UnattemptedRenewal.cancelIfDue(this, current, subscription, cancel)) return toResult(current);
             if (!cancel && IntroTrialPlans.isIntroTrialPlanCode(current.getPlanCode())
@@ -3983,9 +4016,11 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                     secureTrialEndBeforeRelease(current, subscription);
                 } else {
                     if (cancel && hasText(subscription.getSchedule())) requireStandardRenewalPrice(subscription);
-                    releasePendingScheduleIfPresent(current, subscription);
+                    if (cancel) releaseScheduleIfReusable(scheduleId);
+                    else releaseResumeSchedule(scheduleId, subscription);
                 }
                 subscription = retrieveStripeSubscription(current.getStripeSubscriptionId());
+                verifyResumeTarget(cancel, expected, subscription);
                 if (!Objects.equals(checkedInvoice, subscription.getLatestInvoice())
                         && UnattemptedRenewal.cancelIfDue(this, current, subscription, cancel)) return toResult(current);
                 checkedInvoice = subscription.getLatestInvoice();
@@ -4005,6 +4040,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             Subscription updated = updateStripeSubscription(subscription, SubscriptionUpdateParams.builder()
                     .setCancelAtPeriodEnd(cancel)
                     .build());
+            verifyResumeTarget(cancel, expected, updated);
             if (updated == null || !Boolean.valueOf(cancel).equals(updated.getCancelAtPeriodEnd())) {
                 throw new BillingDomainException("STRIPE_ERROR", "Stripe did not confirm the cancellation preference");
             }
@@ -4930,14 +4966,16 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 .build());
     }
 
-    private void releasePendingScheduleIfPresent(
-            UserSubscriptionEntity current,
-            Subscription stripeSubscription) throws StripeException {
-        String scheduleId = firstNonBlank(current.getStripeScheduleId(), stripeSubscription.getSchedule());
-        if (scheduleId == null) {
-            return;
-        }
-        releaseScheduleIfReusable(scheduleId);
+    private void releaseResumeSchedule(String id, Subscription subscription) throws StripeException {
+        // Releasing a schedule can remove its cancellation date. Check both sides first.
+        if (!id.equals(subscription.getSchedule())) throw changedSubscription();
+        var schedule = retrieveStripeSubscriptionSchedule(id);
+        if (schedule == null || !id.equals(schedule.getId())
+                || !subscription.getId().equals(schedule.getSubscription())
+                || !("active".equals(schedule.getStatus()) || "not_started".equals(schedule.getStatus())))
+            throw changedSubscription();
+        releaseStripeSubscriptionSchedule(schedule, SubscriptionScheduleReleaseParams.builder()
+                .setPreserveCancelDate(false).build());
     }
 
     private SubscriptionItem requireSingleSubscriptionItem(Subscription stripeSubscription) {

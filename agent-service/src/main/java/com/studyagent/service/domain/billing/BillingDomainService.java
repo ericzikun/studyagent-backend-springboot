@@ -90,7 +90,7 @@ public interface BillingDomainService {
     SubscriptionResult cancelAtPeriodEnd(String clerkUserId);
     SubscriptionResult cancelAtPeriodEnd(String clerkUserId, String expectedSubscriptionId);
 
-    SubscriptionResult resumeSubscription(String clerkUserId);
+    SubscriptionResult resumeSubscription(String clerkUserId, String expectedSubscriptionId);
 
     SubscriptionResult changeSubscription(String clerkUserId, String targetPlanCode);
 

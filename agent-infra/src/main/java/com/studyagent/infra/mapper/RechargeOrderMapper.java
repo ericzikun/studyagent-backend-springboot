@@ -90,6 +90,47 @@ public interface RechargeOrderMapper extends BaseMapper<RechargeOrderEntity> {
             """)
     String selectCurrentGrantInvoiceId(@Param("userId") String userId, @Param("subscriptionId") String subscriptionId);
 
+    // Called under the member lock. Consumption does not supersede grant evidence.
+    @Select("""
+            SELECT id, clerk_user_id, subscription_id, feature_code, ledger_type, source_type, source_id,
+                   invoice_id, biz_context
+              FROM quota_ledger
+             WHERE clerk_user_id = #{user} AND subscription_id = #{subscription}
+               AND ledger_type IN ('plan_refresh','plan_reset','plan_clear','upgrade_grant')
+               AND feature_code <> 'simulation'
+               AND (id <= #{through} OR ledger_type <> 'plan_refresh')
+             ORDER BY id DESC LIMIT 5
+            """)
+    java.util.List<com.studyagent.infra.entity.QuotaLedgerEntity> latestPlanSources(
+            @Param("user") String user, @Param("subscription") String subscription, @Param("through") long through);
+
+    @Select("""
+            SELECT EXISTS (
+                SELECT 1 FROM recharge_orders
+                 WHERE clerk_user_id = #{user} AND stripe_subscription_id = #{subscription}
+                   AND BINARY stripe_invoice_id <> BINARY #{invoice}
+                   AND JSON_EXTRACT(biz_context,'$.refresh_grant.start') < #{end}
+                   AND JSON_EXTRACT(biz_context,'$.refresh_grant.serviceEnd') > #{start}
+            )
+            """)
+    boolean hasOverlappingGrant(@Param("user") String user, @Param("subscription") String subscription,
+            @Param("invoice") String invoice, @Param("start") long start, @Param("end") long end);
+
+    @org.apache.ibatis.annotations.Update("""
+            UPDATE recharge_orders
+               SET biz_context = JSON_SET(COALESCE(biz_context,JSON_OBJECT()),
+                    '$.refresh_grant', CAST(#{proof} AS JSON))
+             WHERE BINARY clerk_user_id = BINARY #{user}
+               AND BINARY stripe_subscription_id = BINARY #{subscription}
+               AND BINARY stripe_invoice_id = BINARY #{invoice}
+               AND BINARY stripe_payment_intent_id = BINARY #{payment}
+               AND status = 'completed' AND order_type IN ('subscription_initial','subscription_renewal')
+               AND (biz_context IS NULL OR JSON_TYPE(biz_context)='OBJECT')
+               AND JSON_EXTRACT(biz_context,'$.refresh_grant') IS NULL
+            """)
+    int bindRefreshGrant(@Param("user") String user, @Param("subscription") String subscription,
+            @Param("invoice") String invoice, @Param("payment") String payment, @Param("proof") String proof);
+
     // Keep the failure reason and status usable by late payments and subsequent rechecks.
     @org.apache.ibatis.annotations.Update("""
             UPDATE recharge_orders

@@ -51,10 +51,18 @@ public class SubscriptionController {
                 : billingDomainService.cancelAtPeriodEnd(clerkUserId, request.expectedSubscriptionId()));
     }
 
+    public record ResumeRequest(String expectedSubscriptionId) {}
+
     @PostMapping("/resume")
     public Result<SubscriptionResult> resume(
-            @RequestAttribute(value = "clerkUserId", required = false) String clerkUserId) {
-        return execute(clerkUserId, () -> billingDomainService.resumeSubscription(clerkUserId));
+            @RequestAttribute(value = "clerkUserId", required = false) String clerkUserId,
+            @RequestBody(required = false) ResumeRequest request) {
+        var result = execute(clerkUserId, () -> billingDomainService.resumeSubscription(
+                clerkUserId, request == null ? null : request.expectedSubscriptionId()));
+        if (result.getMeta().getStatusCode().equals(ApiCode.PAYMENT_PROCESSING.getCode()))
+            return Result.error(ApiCode.PAYMENT_PROCESSING.getCode(),
+                    "Renewal not confirmed. Refresh this page to check your subscription.");
+        return result;
     }
 
     @PostMapping("/change")

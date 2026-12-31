@@ -190,6 +190,20 @@ public class SubscriptionRecoveryStripeGateway {
                 || !Boolean.FALSE.equals(charge.getDisputed());
     }
 
+    // Payment-scoped lookup also covers a missing or delayed dispute webhook.
+    public List<Dispute> paymentDisputes(String paymentId) {
+        outsideTransaction();
+        try {
+            var page = Dispute.list(com.stripe.param.DisputeListParams.builder()
+                    .setPaymentIntent(paymentId).setLimit(2L).build());
+            if (page == null || page.getData() == null || !Boolean.FALSE.equals(page.getHasMore()))
+                throw new IllegalStateException("Incomplete dispute history");
+            return page.getData();
+        } catch (StripeException e) {
+            throw readFailure(paymentId, e);
+        }
+    }
+
     public boolean hasPaymentRefund(String paymentId) {
         outsideTransaction();
         // Even a failed transfer can leave charge.amount_refunded at zero.

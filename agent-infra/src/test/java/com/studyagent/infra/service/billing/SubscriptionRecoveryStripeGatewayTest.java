@@ -217,4 +217,31 @@ class SubscriptionRecoveryStripeGatewayTest {
         try{assertThrows(IllegalStateException.class,()->gateway.execute(action));}
         finally{TransactionSynchronizationManager.setActualTransactionActive(false);}
     }
+
+    @Test void paymentDisputesScopesByIntentAndRejectsIncompleteHistory() throws Exception {
+        var gateway = new SubscriptionRecoveryStripeGateway();
+        var page = new com.stripe.model.DisputeCollection();
+        var dispute = new com.stripe.model.Dispute();
+        page.setData(java.util.List.of(dispute));
+        page.setHasMore(false);
+        try (var sdk = org.mockito.Mockito.mockStatic(com.stripe.model.Dispute.class)) {
+            sdk.when(() -> com.stripe.model.Dispute.list(org.mockito.ArgumentMatchers.any(com.stripe.param.DisputeListParams.class)))
+                    .thenAnswer(invocation -> {
+                        com.stripe.param.DisputeListParams query = invocation.getArgument(0);
+                        assertEquals("pi_due", query.getPaymentIntent());
+                        assertEquals(2L, query.getLimit());
+                        return page;
+                    });
+            assertEquals(java.util.List.of(dispute), gateway.paymentDisputes("pi_due"));
+            page.setHasMore(true);
+            assertThrows(IllegalStateException.class, () -> gateway.paymentDisputes("pi_due"));
+            page.setHasMore(false);
+            TransactionSynchronizationManager.setActualTransactionActive(true);
+            try {
+                assertThrows(IllegalStateException.class, () -> gateway.paymentDisputes("pi_due"));
+            } finally {
+                TransactionSynchronizationManager.setActualTransactionActive(false);
+            }
+        }
+    }
 }

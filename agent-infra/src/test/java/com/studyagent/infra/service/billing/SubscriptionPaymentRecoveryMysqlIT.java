@@ -246,7 +246,8 @@ class SubscriptionPaymentRecoveryMysqlIT {
             "balance_conflict_open_sibling", "balance_open_to_settled",
             "balance_credit", "balance_verified", "balance_only", "balance_failed", "balance_pending", "balance_projection", "balance_backfill", "balance_blank", "balance_refund", "balance_during", "known_conflict", "page_local_conflict", "open_paid", "open_succeeded", "trial",
             "refund_initial", "refund_renewal", "refund_sibling", "refund_payment", "refund_pending", "refund_failed", "refund_remote", "refund_sync", "refund_checkout", "refund_win",
-            "refund_other_sync", "refund_other_checkout", "refund_window"})
+            "refund_other_sync", "refund_other_checkout", "refund_window",
+            "refund_other_unsettled_checkout", "refund_other_unknown_sync"})
     @SuppressWarnings("unchecked")
     void firstInvoiceAttribution(String scenario) throws Exception {
         assertNull(com.stripe.Stripe.apiKey);
@@ -548,9 +549,27 @@ class SubscriptionPaymentRecoveryMysqlIT {
                          "mode":"subscription","payment_status":"paid","metadata":{"clerk_user_id":"test_user","purchase_type":"subscription","plan_code":"pro_monthly"}}}}
                         """), com.stripe.model.Event.class);
                 if (unrelated) {
+                    if ("refund_other_unknown_sync".equals(scenario)) {
+                        assertFalse(webhook.process(event));
+                        assertEquals(1,scalar("SELECT COUNT(*) FROM user_subscriptions WHERE id=1 AND status='incomplete'"));
+                        assertEquals(1,scalar("SELECT COUNT(*) FROM stripe_webhook_events WHERE event_id='evt_b32' AND status='review_required'"));
+                        return;
+                    }
+                    if ("refund_other_unsettled_checkout".equals(scenario)) {
+                        header.setStatus("open"); header.setPaid(false); header.setAmountPaid(700L); header.setAmountRemaining(2299L);
+                        var unsettled = event;
+                        assertThrows(RuntimeException.class, () -> webhook.process(unsettled));
+                        assertEquals(1,scalar("SELECT COUNT(*) FROM user_subscriptions WHERE id=1 AND status='incomplete'"));
+                        assertEquals(1,scalar("SELECT COUNT(*) FROM stripe_webhook_events WHERE event_id='evt_b32' AND status='failed'"));
+                        assertEquals(0,scalar("SELECT COUNT(*) FROM quota_ledger"));
+                        event.setId("evt_checkout_settled");
+                    }
+                    // The unrelated refund cannot block a verified, fully paid receipt.
+                    header.setStatus("paid"); header.setPaid(true); header.setAmountPaid(2999L); header.setAmountRemaining(0L);
                     assertTrue(webhook.process(event));
                     assertEquals(1,scalar("SELECT COUNT(*) FROM user_subscriptions WHERE id=1 AND status='active'"));
-                    assertEquals(1,scalar("SELECT COUNT(*) FROM stripe_webhook_events WHERE event_id='evt_b32' AND status='succeeded' AND attempt_count=1"));
+                    assertEquals("succeeded",db.queryForObject("SELECT status FROM stripe_webhook_events WHERE event_id=?",
+                            String.class,event.getId()));
                     return;
                 }
                 assertFalse(webhook.process(event));
@@ -3377,19 +3396,33 @@ class SubscriptionPaymentRecoveryMysqlIT {
         }
     }
 
-    @Test void stoppingRenewalKeepsManualPaymentAfterReplacementExpires() throws Exception {
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void stoppingRenewalKeepsManualPaymentAfterReplacementExpires(boolean lostReply) throws Exception {
         var fixture = s05OpenReplacementFixture();
         var snapshot = unpaidSgdSnapshot();
         snapshot.subscription().setCancelAtPeriodEnd(false);
+        snapshot.subscription().setLatestInvoice("in_test");
+        var end = snapshot.subscription().getCurrentPeriodEnd();
+        var db = new JdbcTemplate(ds);
+        db.update("UPDATE subscription_payment_recoveries SET contract_snapshot=JSON_SET(contract_snapshot,'$.period_end',?) WHERE id=1", end);
+        db.update("UPDATE user_subscriptions SET current_period_end='2026-11-04 02:00:00',current_period_time_zone='UTC' WHERE payment_recovery_id=1");
         org.mockito.Mockito.when(fixture.stripe().readInvoice("in_test")).thenReturn(snapshot);
         org.mockito.Mockito.when(fixture.stripe().execute(org.mockito.ArgumentMatchers.any())).thenAnswer(call -> {
             com.studyagent.infra.entity.SubscriptionRecoveryActionEntity action = call.getArgument(0);
             assertEquals("SET_CANCEL_PREFERENCE",action.getActionType());
             assertEquals(4, scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE action_type='RETRY_PAY' AND status='SKIPPED'"));
             snapshot.subscription().setCancelAtPeriodEnd(true);
+            snapshot.subscription().setCancelAt(end);
+            if (lostReply) return new SubscriptionRecoveryStripeGateway.WriteResult("UNKNOWN",null,"timeout",null);
             return new SubscriptionRecoveryStripeGateway.WriteResult("SUCCEEDED","req_stop",null,snapshot.subscription());
         });
-        fixture.service().setCancellationPreference("test_user",1L,true);
+        if (lostReply) {
+            assertEquals("PAYMENT_PROCESSING",assertThrows(com.studyagent.service.domain.billing.BillingDomainException.class,
+                    () -> fixture.service().setCancellationPreference("test_user",1L,true)).getCode());
+            long pending=scalar("SELECT id FROM subscription_payment_recovery_actions WHERE action_type='SET_CANCEL_PREFERENCE' AND status='UNKNOWN'");
+            fixture.service().runDueAction(pending);
+        } else fixture.service().setCancellationPreference("test_user",1L,true);
         fixture.service().setCancellationPreference("test_user",1L,true);
         snapshot.subscription().setCancelAtPeriodEnd(false); // stale pre-cancellation provider read
         fixture.service().reconcile(1L);
@@ -3406,9 +3439,14 @@ class SubscriptionPaymentRecoveryMysqlIT {
         var summary = access.resolve("test_user","sub_test").summary();
         assertEquals("open", summary.invoiceStatus());
         assertTrue(summary.cancellationPending());
+        assertNull(summary.paymentDeadlineAt());
         snapshot.subscription().setCancelAtPeriodEnd(true);
         fixture.service().reconcile(1L);
-        assertFalse(access.resolve("test_user","sub_test").summary().cancellationPending());
+        var confirmed=access.resolve("test_user","sub_test").summary();
+        assertFalse(confirmed.cancellationPending());
+        assertEquals(LocalDateTime.of(2026,12,4,10,0),confirmed.paymentDeadlineAt());
+        assertEquals(1,scalar("SELECT COUNT(*) FROM user_subscriptions WHERE current_period_end='2026-11-04 02:00:00'"));
+        assertEquals(1,scalar("SELECT COUNT(*) FROM subscription_payment_recovery_actions WHERE action_type='SET_CANCEL_PREFERENCE' AND result_json->>'$.payment_cancel_at'='"+end+"'"));
         assertTrue(summary.allowedActions().contains("pay_open_invoice"));
         assertNull(summary.nextRetryAt());
     }
@@ -5488,5 +5526,97 @@ class SubscriptionPaymentRecoveryMysqlIT {
         assertEquals(0,orders.flagInitialCheckoutReview(1L,"test_user",session,"failed","LOOKUP_FAILED"));
         assertEquals("MISSING_SESSION",db.queryForObject("SELECT biz_context->>'$.initial_payment_review' FROM recharge_orders",String.class));
         assertEquals("original_failure",orders.selectById(1L).getFailureReason());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "missing_old,invoice.paid","prior_dispute,invoice.paid","control,invoice.paid",
+        "missing_old,invoice.payment_succeeded","prior_dispute,invoice.payment_succeeded","control,invoice.payment_succeeded",
+        "missing_old,invoice_payment.paid","prior_dispute,invoice_payment.paid","control,invoice_payment.paid",
+        "failed_old,invoice_payment.paid","overlap_old,invoice_payment.paid","stale_old,invoice_payment.paid",
+        "other,invoice.paid","expanded,invoice.paid","during,invoice.paid","warning,invoice.paid",
+        "partial,invoice.paid","lost,invoice.paid","won,invoice.paid","win_after,invoice_payment.paid",
+        "foreign,invoice.paid","refund_win,invoice.paid","remote_only,invoice.paid","lost_conflict,invoice.paid",
+        "win_after_failed,invoice_payment.paid","inactive_old,invoice_payment.paid","reason_old,invoice_payment.paid",
+        "cash_old,invoice_payment.paid","booked_old,invoice_payment.paid","same_old,invoice_payment.paid",
+        "legacy_old,invoice_payment.paid","waiting_old,invoice_payment.paid",
+        "price_old,invoice_payment.paid","zero_old,invoice_payment.paid",
+        "win_after_initial,invoice_payment.paid","wrong_pi,invoice_payment.paid","pass_win,invoice.paid","expanded_payment,invoice_payment.paid",
+        "preconsumed,invoice.paid","preconsumed,invoice.payment_succeeded","preconsumed,invoice_payment.paid",
+        "projection_old,invoice.paid","projection_old,invoice.payment_succeeded","projection_old,invoice_payment.paid","pastdue_old,invoice.paid",
+        "annual_projection,invoice_payment.paid","annual_booked,invoice_payment.paid","annual_late,invoice_payment.paid",
+        "projection_initial,customer.subscription.created","projection_open,customer.subscription.updated",
+        "projection_partial,customer.subscription.updated","projection_draft,customer.subscription.updated",
+        "projection_zero,customer.subscription.updated","projection_credit,customer.subscription.updated",
+        "projection_missing,customer.subscription.updated"
+    })
+    void renewalOrdering(String scenario,String type) throws Exception {
+        var fixture = new StripeBillingWebhookServiceTest();
+        try (var scope = org.mockito.MockitoAnnotations.openMocks(fixture)) {
+            fixture.verifyRenewalOrdering(scenario,type,ds,new SqlSessionTemplate(factory));
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"all_refund","all_dispute","some_refund","some_dispute",
+            "prior_refund","prior_dispute","normal_refund","normal_dispute","all_duplicate_payment","all_cleared_before",
+            "all_invalid_receipt","all_extended_contract","all_later_clear"})
+    void b57RefreshReversal(String scenario) throws Exception {
+        var fixture = new StripeBillingWebhookServiceTest();
+        try (var scope = org.mockito.MockitoAnnotations.openMocks(fixture)) {
+            fixture.verifyRenewalOrdering("b57_"+scenario,"invoice.paid",ds,new SqlSessionTemplate(factory));
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"refund","dispute","new_order","new_contract"})
+    void b56UpgradeFailure(String scenario) throws Exception {
+        var fixture = new StripeBillingWebhookServiceTest();
+        try (var scope = org.mockito.MockitoAnnotations.openMocks(fixture)) {
+            fixture.verifyRenewalOrdering("b56_"+scenario,"invoice.paid",ds,new SqlSessionTemplate(factory));
+        }
+    }
+
+    @Test
+    void yearlyRefreshProofSurvivesTheNextAllowanceMonthButNotAnUpgrade() throws Exception {
+        var db = new JdbcTemplate(ds);
+        var sql = new SqlSessionTemplate(factory);
+        var orders = sql.getMapper(RechargeOrderMapper.class);
+        var start = LocalDateTime.parse("2027-01-12T12:00");
+        var end = start.plusYears(1);
+        var quotaEnd = start.plusMonths(1);
+        var utc = java.time.ZoneOffset.UTC;
+        db.update("""
+                UPDATE user_subscriptions SET stripe_subscription_id='sub_year', plan_code='basic_yearly',
+                current_period_start=?,current_period_end=?,current_period_time_zone='UTC' WHERE id=1
+                """,start,end);
+        db.update("""
+                INSERT INTO recharge_orders (clerk_user_id,order_type,status,stripe_subscription_id,
+                    stripe_invoice_id,stripe_payment_intent_id,plan_code,biz_context)
+                VALUES ('test_user','subscription_renewal','completed','sub_year','in_year','pi_year',
+                    'basic_yearly',JSON_OBJECT('existing',1))
+                """);
+        String grant = """
+                INSERT INTO quota_ledger(clerk_user_id,feature_code,ledger_type,amount,subscription_id,
+                    source_type,source_id,biz_context)
+                VALUES ('test_user',?,'plan_refresh',10,'sub_year','subscription','sub_year',
+                    JSON_OBJECT('plan_code','basic_yearly','quota_period_start',?,'quota_period_end',?))
+                """;
+        for (String feature : java.util.List.of("task_create","ai_detection","humanizer",
+                "note_infographic","exam_prep_infographic"))
+            db.update(grant,feature,start.toString(),quotaEnd.toString());
+        var member = sql.getMapper(UserSubscriptionMapper.class).selectByUser("test_user");
+        new TransactionTemplate(new DataSourceTransactionManager(ds)).executeWithoutResult(tx ->
+            assertTrue(RefreshGrantReceipt.bind(orders,"test_user","sub_year","in_year","pi_year",
+                    "basic_yearly",start.toInstant(utc),quotaEnd.toInstant(utc),end.toInstant(utc))));
+        var order = orders.selectList(null).get(0);
+        assertEquals(1,scalar("SELECT biz_context->>'$.existing' FROM recharge_orders"));
+        db.update(grant,"ai_detection",quotaEnd.toString(),quotaEnd.plusMonths(1).toString());
+        assertTrue(RefreshGrantReceipt.owns(orders,order,member));
+        db.update("""
+                INSERT INTO quota_ledger(clerk_user_id,feature_code,ledger_type,amount,subscription_id)
+                VALUES ('test_user','ai_detection','upgrade_grant',10,'sub_year')
+                """);
+        assertFalse(RefreshGrantReceipt.owns(orders,order,member));
     }
 }

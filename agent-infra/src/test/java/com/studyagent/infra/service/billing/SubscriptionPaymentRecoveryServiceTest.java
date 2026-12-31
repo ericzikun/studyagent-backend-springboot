@@ -2916,7 +2916,19 @@ class SubscriptionPaymentRecoveryServiceTest {
         snap.subscription().setCancelAtPeriodEnd(true);
         ownedFixture(root, snap);
         assertEquals("PAYMENT_PROCESSING", assertThrows(BillingDomainException.class,
-                () -> service.setCancellationPreference("user", 1L, false)).getCode());
+                () -> service.resumeRenewal("user", 1L, "sub_old")).getCode());
+        verify(actions, never()).insert(any(SubscriptionRecoveryActionEntity.class));
+        verify(stripe, never()).execute(any());
+    }
+
+    @Test void recoveryCannotResumeWithoutTheDisplayedContract() {
+        var snap = snapshot();
+        var root = existingRoot();
+        ownedFixture(root, snap);
+        assertThrows(BillingDomainException.class, () -> service.setCancellationPreference("user", 1L, false));
+        assertThrows(BillingDomainException.class, () -> service.resumeRenewal("user", 1L, "sub_other"));
+        snap.subscription().setId("sub_other");
+        assertThrows(BillingDomainException.class, () -> service.resumeRenewal("user", 1L, "sub_old"));
         verify(actions, never()).insert(any(SubscriptionRecoveryActionEntity.class));
         verify(stripe, never()).execute(any());
     }
@@ -2931,7 +2943,7 @@ class SubscriptionPaymentRecoveryServiceTest {
         snap.subscription().setCancelAtPeriodEnd(true);
         ownedFixture(root, snap);
         assertEquals("PAYMENT_PROCESSING", assertThrows(BillingDomainException.class,
-                () -> service.setCancellationPreference("user", 1L, false)).getCode());
+                () -> service.resumeRenewal("user", 1L, "sub_old")).getCode());
         verify(actions, never()).insert(any(SubscriptionRecoveryActionEntity.class));
         verify(stripe, never()).execute(any());
     }
@@ -2940,7 +2952,7 @@ class SubscriptionPaymentRecoveryServiceTest {
         var snap=snapshot();var root=existingRoot();root.setContractSnapshot("{\"cancellation_intent\":{\"action_key\":\"old_cancel\",\"requested\":true}}");ownedFixture(root,snap);
         var previous=new SubscriptionRecoveryActionEntity();previous.setId(98L);previous.setActionKey("old_cancel");previous.setActionType("SET_CANCEL_PREFERENCE");previous.setStatus("DISPATCHING");when(actions.selectByKey("old_cancel")).thenReturn(previous);when(actions.selectByRecovery(1L)).thenReturn(List.of(previous));
         when(actions.insert(any(SubscriptionRecoveryActionEntity.class))).thenAnswer(i->{((SubscriptionRecoveryActionEntity)i.getArgument(0)).setId(99L);return 1;});
-        assertEquals("PAYMENT_PROCESSING",assertThrows(BillingDomainException.class,()->service.setCancellationPreference("user",1L,false)).getCode());
+        assertEquals("PAYMENT_PROCESSING",assertThrows(BillingDomainException.class,()->service.resumeRenewal("user",1L,"sub_old")).getCode());
         var capture=org.mockito.ArgumentCaptor.forClass(SubscriptionRecoveryActionEntity.class);verify(actions).insert(capture.capture());assertTrue(capture.getValue().getPayloadJson().contains("false"));
     }
     @Test
@@ -4151,7 +4163,7 @@ class SubscriptionPaymentRecoveryServiceTest {
         f.snapshot().subscription().setLatestInvoice("in_next");
         var tasks = mock(RenewalCancellationTasks.class);
         org.springframework.test.util.ReflectionTestUtils.setField(service, "renewalTasks", tasks);
-        service.setCancellationPreference("user", 1L, false);
+        service.resumeRenewal("user", 1L, "sub_old");
         verify(tasks).supersede("user", "sub_old", "in_next");
         verify(stripe, never()).execute(any());
     }

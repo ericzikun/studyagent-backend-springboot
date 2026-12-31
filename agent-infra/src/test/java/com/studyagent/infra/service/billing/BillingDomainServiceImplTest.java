@@ -255,9 +255,9 @@ class BillingDomainServiceImplTest {
         org.mockito.Mockito.verifyNoInteractions(coordinator);
         var result = org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> service.cancelAtPeriodEnd("user_badge", "sub_badge"));
         if (locked) assertEquals(List.of("resolve_payment","cancel_subscription"), result.getAvailableActions());
-        org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> service.resumeSubscription("user_badge"));
+        org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> service.resumeSubscription("user_badge", "sub_badge"));
         verify(coordinator).setCancellationPreference("user_badge", 91L, true);
-        verify(coordinator).setCancellationPreference("user_badge", 91L, false);
+        verify(coordinator).resumeRenewal("user_badge", 91L, "sub_badge");
         org.mockito.Mockito.verifyNoInteractions(transactionManager);
         assertNull(service.releasedScheduleId); assertNull(service.lastSubscriptionUpdateParams);
         assertEquals("sub_sched_preserved", current.getStripeScheduleId()); assertEquals("pro_monthly", current.getPlanCode());
@@ -3603,7 +3603,7 @@ class BillingDomainServiceImplTest {
         var first = canceledTrial(current);
         first.scheduleUpdateFailure = new com.stripe.exception.ApiConnectionException("write timeout");
         first.scheduleRetrieveFailure = new com.stripe.exception.ApiConnectionException("read timeout");
-        assertThrows(BillingDomainException.class, () -> first.resumeSubscription("user_badge"));
+        assertThrows(BillingDomainException.class, () -> first.resumeSubscription("user_badge", "sub_badge"));
         assertTrue(first.subscriptionToRetrieve.getCancelAtPeriodEnd());
         assertNull(first.releasedScheduleId);
         var retry = new TestBillingDomainService();
@@ -3623,12 +3623,12 @@ class BillingDomainServiceImplTest {
             schedule.getMetadata().put("intro_resume_target", "price_other");
         }
         if ("retry".equals(scenario) || "scheduled_cancel".equals(scenario)) {
-            retry.resumeSubscription("user_badge");
+            retry.resumeSubscription("user_badge", "sub_badge");
             assertEquals("pro_monthly", current.getPendingPlanCode());
             assertEquals(1, retry.scheduleUpdateAttempts);
             assertEquals(first.lastScheduleUpdateOptions.getIdempotencyKey(), retry.lastScheduleUpdateOptions.getIdempotencyKey());
         } else {
-            assertThrows(BillingDomainException.class, () -> retry.resumeSubscription("user_badge"));
+            assertThrows(BillingDomainException.class, () -> retry.resumeSubscription("user_badge", "sub_badge"));
             assertTrue(retry.subscriptionToRetrieve.getCancelAtPeriodEnd());
             assertEquals(0, retry.scheduleUpdateAttempts);
         }
@@ -3666,12 +3666,12 @@ class BillingDomainServiceImplTest {
             schedule.setMetadata(metadata);
         }
         if (!"valid".equals(variant)) {
-            assertThrows(BillingDomainException.class, () -> service.resumeSubscription("user_badge"));
+            assertThrows(BillingDomainException.class, () -> service.resumeSubscription("user_badge", "sub_badge"));
             assertTrue(current.getCancelAtPeriodEnd());
             assertNull(service.releasedScheduleId);
             return;
         }
-        service.resumeSubscription("user_badge");
+        service.resumeSubscription("user_badge", "sub_badge");
         assertFalse(current.getCancelAtPeriodEnd());
         assertEquals(schedule.getId(), current.getStripeScheduleId());
         assertEquals("pro_monthly", current.getPendingPlanCode());
@@ -3702,7 +3702,7 @@ class BillingDomainServiceImplTest {
         current.setPlanCode("pro_monthly");
         service.subscriptionToRetrieve.setMetadata(Map.of());
         service.subscriptionToRetrieve.setSchedule("sched_existing");
-        assertThrows(BillingDomainException.class, () -> service.resumeSubscription("user_badge"));
+        assertThrows(BillingDomainException.class, () -> service.resumeSubscription("user_badge", "sub_badge"));
         assertTrue(service.subscriptionToRetrieve.getCancelAtPeriodEnd());
         assertNull(service.releasedScheduleId);
         assertNull(service.lastSubscriptionUpdateParams);
@@ -3713,8 +3713,8 @@ class BillingDomainServiceImplTest {
         var current = stubLegacyProBadgeAccount();
         var service = canceledTrial(current);
         Long end = service.subscriptionToRetrieve.getCurrentPeriodEnd();
-        service.resumeSubscription("user_badge");
-        service.resumeSubscription("user_badge");
+        service.resumeSubscription("user_badge", "sub_badge");
+        service.resumeSubscription("user_badge", "sub_badge");
         assertEquals(1, service.createdSchedules);
         assertEquals(1, service.scheduleUpdateAttempts);
         assertNull(service.releasedScheduleId);
@@ -3735,10 +3735,10 @@ class BillingDomainServiceImplTest {
         var service = canceledTrial(current);
         var remote = service.subscriptionToRetrieve;
         remote.setStartDate(remote.getCurrentPeriodStart() - 7 * 86400);
-        assertThrows(BillingDomainException.class, () -> service.resumeSubscription("user_badge"));
+        assertThrows(BillingDomainException.class, () -> service.resumeSubscription("user_badge", "sub_badge"));
         remote.setStartDate(remote.getCurrentPeriodStart());
         remote.setMetadata(Map.of("plan_code", current.getPlanCode(), "conversion_plan_code", "pro_yearly"));
-        assertThrows(BillingDomainException.class, () -> service.resumeSubscription("user_badge"));
+        assertThrows(BillingDomainException.class, () -> service.resumeSubscription("user_badge", "sub_badge"));
         assertEquals(0, service.createdSchedules);
         assertNull(service.lastSubscriptionUpdateParams);
     }
@@ -3749,7 +3749,7 @@ class BillingDomainServiceImplTest {
         var service = canceledTrial(current);
         service.subscriptionToRetrieve.setSchedule("sched_other");
         service.existingScheduleToRetrieve = schedule("sched_other");
-        assertThrows(BillingDomainException.class, () -> service.resumeSubscription("user_badge"));
+        assertThrows(BillingDomainException.class, () -> service.resumeSubscription("user_badge", "sub_badge"));
         assertEquals(0, service.createdSchedules);
         assertEquals(0, service.scheduleUpdateAttempts);
         assertNull(service.releasedScheduleId);
@@ -3761,7 +3761,7 @@ class BillingDomainServiceImplTest {
         var service = canceledTrial(current);
         service.scheduleUpdateFailure = new com.stripe.exception.ApiConnectionException("timeout");
         service.applyScheduleUpdateBeforeFailure = true;
-        service.resumeSubscription("user_badge");
+        service.resumeSubscription("user_badge", "sub_badge");
         assertFalse(current.getCancelAtPeriodEnd());
         assertEquals("pro_monthly", current.getPendingPlanCode());
     }
@@ -3771,7 +3771,7 @@ class BillingDomainServiceImplTest {
         var current = stubLegacyProBadgeAccount();
         var service = canceledTrial(current);
         service.scheduleUpdateFailure = new com.stripe.exception.ApiConnectionException("timeout");
-        assertThrows(BillingDomainException.class, () -> service.resumeSubscription("user_badge"));
+        assertThrows(BillingDomainException.class, () -> service.resumeSubscription("user_badge", "sub_badge"));
         assertTrue(current.getCancelAtPeriodEnd());
         assertTrue(service.subscriptionToRetrieve.getCancelAtPeriodEnd());
         assertEquals("sched_resume", service.releasedScheduleId);
@@ -3783,10 +3783,10 @@ class BillingDomainServiceImplTest {
         var current = stubLegacyProBadgeAccount();
         var service = canceledTrial(current);
         service.scheduleRetrieveFailure = new com.stripe.exception.ApiConnectionException("readback timeout");
-        assertThrows(BillingDomainException.class, () -> service.resumeSubscription("user_badge"));
+        assertThrows(BillingDomainException.class, () -> service.resumeSubscription("user_badge", "sub_badge"));
         assertNull(service.releasedScheduleId);
         service.scheduleRetrieveFailure = null;
-        service.resumeSubscription("user_badge");
+        service.resumeSubscription("user_badge", "sub_badge");
         assertEquals(1, service.createdSchedules);
         assertEquals("pro_monthly", current.getPendingPlanCode());
     }
@@ -3807,13 +3807,13 @@ class BillingDomainServiceImplTest {
             remote.setCancelAtPeriodEnd(!cancel);
             service.subscriptionToRetrieve = remote;
             if (cancel) service.cancelAtPeriodEnd("user_badge");
-            else service.resumeSubscription("user_badge");
+            else service.resumeSubscription("user_badge", "sub_badge");
             assertEquals(cancel, service.lastSubscriptionUpdateParams.getCancelAtPeriodEnd());
             assertEquals(cancel, current.getCancelAtPeriodEnd());
             service.lastSubscriptionUpdateParams = null;
             current.setCancelAtPeriodEnd(!cancel);
             if (cancel) service.cancelAtPeriodEnd("user_badge");
-            else service.resumeSubscription("user_badge");
+            else service.resumeSubscription("user_badge", "sub_badge");
             assertNull(service.lastSubscriptionUpdateParams);
             assertEquals(cancel, current.getCancelAtPeriodEnd());
         }
@@ -5385,6 +5385,22 @@ class BillingDomainServiceImplTest {
     }
 
     @Test
+    void historicalRenewalDoesNotDisplayTheBackfillTimeAsPaymentTime() {
+        var order = new RechargeOrderEntity();
+        order.setOrderNo("RO_historical");
+        order.setOrderType("subscription_renewal");
+        order.setPriceCents(2299);
+        order.setCurrency("sgd");
+        order.setStatus("review_required");
+        order.setFailureReason(StripeBillingWebhookService.HISTORICAL_RENEWAL_REVIEW);
+        order.setCreatedAt(LocalDateTime.parse("2027-03-10T08:00:00"));
+        when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of(order));
+        assertNull(service().getBillingRecords("user_1",null,null).getItems().get(0).getPaidAt());
+        order.setPaidAt(LocalDateTime.parse("2027-02-01T08:00:00"));
+        assertEquals(order.getPaidAt(),service().getBillingRecords("user_1",null,null).getItems().get(0).getPaidAt());
+    }
+
+    @Test
     void getBillingRecordsMapsLocalOrdersWithoutStripeIdentifiers() {
         RechargeOrderEntity paid = new RechargeOrderEntity();
         paid.setOrderNo("RO202606150001");
@@ -6715,7 +6731,7 @@ class BillingDomainServiceImplTest {
     void failedTrialCancellationMustNotLeaveBareWeeklyRenewal(boolean readTimeout) throws Exception {
         var current = stubLegacyProBadgeAccount();
         var initial = canceledTrial(current);
-        initial.resumeSubscription("user_badge");
+        initial.resumeSubscription("user_badge", "sub_badge");
         var remote = initial.subscriptionToRetrieve;
         assertEquals("sched_resume", remote.getSchedule());
         assertEquals("week", remote.getItems().getData().get(0).getPrice().getRecurring().getInterval());
@@ -6870,7 +6886,7 @@ class BillingDomainServiceImplTest {
     void weeklyTrialCancellationSecuresEndBeforeReleaseAndCanResume() throws Exception {
         var current = stubLegacyProBadgeAccount();
         var service = canceledTrial(current);
-        service.resumeSubscription("user_badge");
+        service.resumeSubscription("user_badge", "sub_badge");
         var remote = service.subscriptionToRetrieve;
         service.cancelAtPeriodEnd("user_badge");
         assertEquals(Boolean.TRUE, service.preservedCancelDate);
@@ -6880,7 +6896,7 @@ class BillingDomainServiceImplTest {
         assertNull(current.getPendingPlanCode());
         service.replacementScheduleToCreate = scheduleWithPhases("sched_next",
                 phase(remote.getCurrentPeriodStart(), remote.getCurrentPeriodEnd(), "price_week", 1L, null));
-        service.resumeSubscription("user_badge");
+        service.resumeSubscription("user_badge", "sub_badge");
         assertEquals("sched_next", remote.getSchedule());
         assertEquals("pro_monthly", current.getPendingPlanCode());
         assertNull(remote.getCancelAt());
@@ -6920,7 +6936,7 @@ class BillingDomainServiceImplTest {
     void interruptedTrialCancellationCanResumeAfterProtectedPhaseWrite() throws Exception {
         var current = stubLegacyProBadgeAccount();
         var service = canceledTrial(current);
-        service.resumeSubscription("user_badge");
+        service.resumeSubscription("user_badge", "sub_badge");
         var remote = service.subscriptionToRetrieve;
         service.scheduleUpdateFailure = new com.stripe.exception.ApiConnectionException("lost after update");
         service.applyScheduleUpdateBeforeFailure = true;
@@ -6930,7 +6946,7 @@ class BillingDomainServiceImplTest {
         service.scheduleUpdateFailure = null;
         service.replacementScheduleToCreate = scheduleWithPhases("sched_after_timeout",
                 phase(remote.getCurrentPeriodStart(), remote.getCurrentPeriodEnd(), "price_week", 1L, null));
-        service.resumeSubscription("user_badge");
+        service.resumeSubscription("user_badge", "sub_badge");
         assertEquals("sched_after_timeout", remote.getSchedule());
         assertEquals("pro_monthly", current.getPendingPlanCode());
         assertNull(remote.getCancelAt());
@@ -6941,7 +6957,7 @@ class BillingDomainServiceImplTest {
     void missingTrialIntervalMustNotReleaseBeforeVerification() throws Exception {
         var current = stubLegacyProBadgeAccount();
         var service = canceledTrial(current);
-        service.resumeSubscription("user_badge");
+        service.resumeSubscription("user_badge", "sub_badge");
         var remote = service.subscriptionToRetrieve;
         remote.getItems().getData().get(0).getPrice().setRecurring(null);
         assertThrows(BillingDomainException.class, () -> service.cancelAtPeriodEnd("user_badge"));
@@ -7203,7 +7219,7 @@ class BillingDomainServiceImplTest {
         f.failPauseReadback = true;
         assertThrows(BillingDomainException.class, () -> f.service.cancelAtPeriodEnd("user_1"));
         f.failPauseReadback = false;
-        assertThrows(BillingDomainException.class, () -> f.service.resumeSubscription("user_1"));
+        assertThrows(BillingDomainException.class, () -> f.service.resumeSubscription("user_1", "sub_due"));
         assertNull(f.service.lastSubscriptionUpdateParams);
     }
 
@@ -7422,7 +7438,7 @@ class BillingDomainServiceImplTest {
         f.remote.setCancelAtPeriodEnd(true);
         f.current.setCancelAtPeriodEnd(true);
         f.losePreferenceResponse = true;
-        assertThrows(BillingDomainException.class, () -> f.service.resumeSubscription("user_1"));
+        assertThrows(BillingDomainException.class, () -> f.service.resumeSubscription("user_1", "sub_due"));
         assertEquals(0, f.tasks());
         f.runWorker();
         assertFalse(f.remote.getCancelAtPeriodEnd());
@@ -7433,7 +7449,7 @@ class BillingDomainServiceImplTest {
     void staleWorkerCannotOverrideExplicitResumeEvenIfRenewalWasAlreadyOn() throws Exception {
         var f = new PaidRace();
         f.db.update("UPDATE renewal_cancellation_tasks SET attempts=1");
-        f.service.resumeSubscription("user_1");
+        f.service.resumeSubscription("user_1", "sub_due");
         assertEquals(0, f.tasks());
         f.service.reconcileRenewalCancellation(f.task);
         assertFalse(f.remote.getCancelAtPeriodEnd());
@@ -7448,7 +7464,7 @@ class BillingDomainServiceImplTest {
         f.service.cancelAtPeriodEnd("user_1");
         assertTrue(f.remote.getCancelAtPeriodEnd());
         assertEquals(0, f.tasks());
-        f.service.resumeSubscription("user_1");
+        f.service.resumeSubscription("user_1", "sub_due");
         f.runWorker();
         assertFalse(f.remote.getCancelAtPeriodEnd());
     }
@@ -7721,4 +7737,46 @@ class BillingDomainServiceImplTest {
         } finally {org.springframework.transaction.support.TransactionSynchronizationManager.clearSynchronization();}
     }
 
+
+    @Test
+    void resumeCannotReleaseAStaleSchedule() throws Exception {
+        var f = new PaidRace();
+        f.service.cancelAtPeriodEnd("user_1");
+        f.current.setStripeScheduleId("sub_sched_other");
+        var failure = assertThrows(BillingDomainException.class,
+                () -> f.service.resumeSubscription("user_1", "sub_due"));
+        assertEquals("PAYMENT_PROCESSING", failure.getCode());
+        assertTrue(f.remote.getCancelAtPeriodEnd());
+    }
+
+    @Test
+    void resumeRejectsMissingOrStaleConsentBeforeStripe() {
+        for (String expected : new String[] { null, "", "  " }) {
+            var failure = assertThrows(BillingDomainException.class,
+                    () -> new TestBillingDomainService().resumeSubscription("user_1", expected));
+            assertEquals("PAYMENT_PROCESSING", failure.getCode());
+        }
+        org.mockito.Mockito.verifyNoInteractions(userSubscriptionMapper);
+    }
+
+    @Test
+    void resumeMustNotFollowAReplacementWhileWaitingForTheLock() throws Exception {
+        var f = new PaidRace();
+        f.service.cancelAtPeriodEnd("user_1");
+        assertTrue(f.remote.getCancelAtPeriodEnd());
+        var shown = downgradeCurrentSubscription("user_1", "sub_previous", "pro_monthly", "pro");
+        shown.setCancelAtPeriodEnd(true);
+        org.springframework.test.util.ReflectionTestUtils.setField(f.service, "paymentRecoveryAccessService",
+                org.mockito.Mockito.mock(com.studyagent.service.domain.billing.PaymentRecoveryAccessService.class));
+        org.mockito.Mockito.doReturn(shown).when(userSubscriptionMapper).selectOne(any(Wrapper.class));
+        org.mockito.Mockito.doReturn(f.current).when(userSubscriptionMapper).selectByUserForUpdate("user_1");
+        org.mockito.Mockito.clearInvocations(userSubscriptionMapper);
+        var failure = assertThrows(BillingDomainException.class,
+                () -> f.service.resumeSubscription("user_1", "sub_previous"));
+        assertEquals("PAYMENT_PROCESSING", failure.getCode());
+        var order = org.mockito.Mockito.inOrder(userSubscriptionMapper);
+        order.verify(userSubscriptionMapper).selectOne(any(Wrapper.class));
+        order.verify(userSubscriptionMapper).selectByUserForUpdate("user_1");
+        assertTrue(f.remote.getCancelAtPeriodEnd());
+    }
 }

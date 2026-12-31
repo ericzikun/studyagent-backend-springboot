@@ -1,7 +1,10 @@
 package com.studyagent.infra.service.billing;
 
+import com.google.gson.JsonParser;
+import com.google.gson.JsonParseException;
 import com.studyagent.common.datetime.DateTimeFormats;
 import com.studyagent.infra.entity.SubscriptionPaymentRecoveryEntity;
+import com.studyagent.infra.entity.UserSubscriptionEntity;
 import com.studyagent.infra.mapper.*;
 import com.studyagent.service.domain.billing.*;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -74,25 +77,84 @@ public class PaymentRecoveryAccessServiceImpl implements PaymentRecoveryAccessSe
         // Unknown TEST time holds consumption without changing paid facts or guessing expiry from wall time.
         if(timeUnavailable&&sameSubscription&&!closed)locked=true;
         var replacement = replacements.selectActive(recovery.getStripeSubscriptionId());
+        var cancellation = cancellationView(recovery, user.getCancelAtPeriodEnd());
         var summary = new PaymentRecoverySummary(String.valueOf(recovery.getId()), recovery.getStatus(), locked,
                 recovery.getDisplayTier(), recovery.getPlanCode(), selected.getAmountDueMinor(), selected.getAmountPaidMinor(),
                 selected.getAmountRemainingMinor(), selected.getCurrency(), recovery.getFirstFailedAt(), recovery.getDeadlineAt(),
                 timeUnavailable?null:nextRetry(recovery, replacement != null), timeUnavailable?List.of():allowedActions(recovery,locked,replacement!=null,now), recovery.getAnchorSyncState(), recovery.getReviewState(),
                 replacement == null ? null : new PaymentRecoverySummary.Replacement(replacement.getOrderNo(), replacement.getState(), replacement.getExpiresAt()),
-                selected.getStripeInvoiceStatus(), cancellationPending(recovery, user.getCancelAtPeriodEnd()));
+                selected.getStripeInvoiceStatus(), cancellation.pending(),
+                timeUnavailable || cancellation.pending() || !sameSubscription ? null
+                        : paymentDeadline(recovery, user, now, cancellation));
         return new PaymentRecoveryAccess(locked, paid, paid||timeUnavailable ? start : null, paid||timeUnavailable ? end : null, summary);
     }
-    private boolean cancellationPending(SubscriptionPaymentRecoveryEntity root, Boolean canceled) {
+
+    // Display only. The 30-day deadline still governs dispatch, replacement and reconciliation.
+    private static LocalDateTime paymentDeadline(SubscriptionPaymentRecoveryEntity root,
+                                               UserSubscriptionEntity user, Instant now, CancellationView cancellation) {
+        var deadline = root.getDeadlineAt();
+        if (deadline == null || !now.isBefore(instant(deadline)) || root.getAccountClosedAt() != null
+                || !Set.of("OPEN_MANUAL", "OPEN_AUTO").contains(root.getStatus())
+                || user.getCancelAtPeriodEnd() == null || "canceled".equals(user.getStatus())
+                || root.getStripeCustomerId() == null || !root.getStripeCustomerId().equals(user.getStripeCustomerId()))
+            return null;
+        if (!user.getCancelAtPeriodEnd()) return deadline;
+        if (user.getStripeScheduleId() != null || root.getFirstFailedAt() == null
+                || root.getContractSnapshot() == null) return null;
+        try {
+            var saved = JsonParser.parseString(root.getContractSnapshot()).getAsJsonObject();
+            var period = saved.get("period_end");
+            if (period == null || !period.isJsonPrimitive() || !period.getAsJsonPrimitive().isNumber()) return null;
+            var end = Instant.ofEpochSecond(Long.parseLong(period.getAsString()));
+            if (!now.isBefore(end) || !instant(root.getFirstFailedAt()).isBefore(end)) return null;
+            // A failure may precede the subscription update. Prefer the settled action's
+            // own period end. Only legacy rows need an unambiguous matching local mirror.
+            var receipt = cancellation.receipt() == null ? null : JsonParser.parseString(cancellation.receipt()).getAsJsonObject();
+            if (receipt != null && receipt.has("payment_cancel_at")) {
+                var observed = receipt.get("payment_cancel_at");
+                if (!observed.isJsonPrimitive() || !period.getAsString().equals(observed.getAsString())) return null;
+            } else if (!end.equals(mirroredEnd(user))) return null;
+            return end.isBefore(instant(deadline)) ? DateTimeFormats.fromInstant(end) : deadline;
+        } catch (JsonParseException | IllegalStateException | DateTimeException | NumberFormatException malformed) {
+            return null;
+        }
+    }
+
+    private static Instant mirroredEnd(UserSubscriptionEntity user) {
+        if (user.getCurrentPeriodEnd() == null) return null;
+        if ("UTC".equals(user.getCurrentPeriodTimeZone())) return user.getCurrentPeriodEnd().toInstant(ZoneOffset.UTC);
+        if (DateTimeFormats.APP_ZONE.getId().equals(user.getCurrentPeriodTimeZone())) return instant(user.getCurrentPeriodEnd());
+        return null;
+    }
+
+    private record CancellationView(boolean pending, String receipt) {
+        static final CancellationView NONE = new CancellationView(false, null);
+        static final CancellationView PENDING = new CancellationView(true, null);
+    }
+
+    private CancellationView cancellationView(SubscriptionPaymentRecoveryEntity root, Boolean canceled) {
         boolean paid = "PAID".equals(root.getStatus());
-        if (!paid && !Set.of("OPEN_MANUAL", "OPEN_AUTO", "REVIEW").contains(Objects.toString(root.getStatus(), ""))) return false;
-        if (!paid && Boolean.TRUE.equals(canceled) && !"ACTIVE".equals(root.getProtectionState())) return true;
-        if (root.getContractSnapshot() == null || !root.getContractSnapshot().contains("cancellation_intent")) return false;
-        var intent = com.google.gson.JsonParser.parseString(root.getContractSnapshot()).getAsJsonObject()
-                .getAsJsonObject("cancellation_intent");
-        if (intent == null || !intent.has("requested") || !intent.get("requested").getAsBoolean()) return false;
-        if (intent.has("read_conflict")) return true;
-        var action = SubscriptionPaymentRecoveryService.verifiedCancellationAction(actions, root, intent);
-        return action == null || !"SUCCEEDED".equals(action.getStatus()) || !Boolean.TRUE.equals(canceled);
+        if (!paid && !Set.of("OPEN_MANUAL", "OPEN_AUTO", "REVIEW").contains(Objects.toString(root.getStatus(), "")))
+            return CancellationView.NONE;
+        if (!paid && Boolean.TRUE.equals(canceled) && !"ACTIVE".equals(root.getProtectionState()))
+            return CancellationView.PENDING;
+        if (root.getContractSnapshot() == null || !root.getContractSnapshot().contains("cancellation_intent"))
+            return CancellationView.NONE;
+        try {
+            var stored = JsonParser.parseString(root.getContractSnapshot()).getAsJsonObject().get("cancellation_intent");
+            if (stored == null || !stored.isJsonObject()) return CancellationView.PENDING;
+            var intent = stored.getAsJsonObject();
+            var requested = intent.get("requested");
+            if (requested == null || !requested.isJsonPrimitive() || !requested.getAsJsonPrimitive().isBoolean())
+                return CancellationView.PENDING;
+            if (!requested.getAsBoolean()) return CancellationView.NONE;
+            if (intent.has("read_conflict") || !Boolean.TRUE.equals(canceled)) return CancellationView.PENDING;
+            var action = SubscriptionPaymentRecoveryService.verifiedCancellationAction(actions, root, intent);
+            if (action == null || !"SUCCEEDED".equals(action.getStatus())) return CancellationView.PENDING;
+            return new CancellationView(false, action.getResultJson());
+        } catch (JsonParseException | IllegalStateException | ClassCastException malformed) {
+            return CancellationView.PENDING;
+        }
     }
 
     static SubscriptionPaymentRecoveryEntity selectedInvoice(SubscriptionPaymentRecoveryMapper recoveries,

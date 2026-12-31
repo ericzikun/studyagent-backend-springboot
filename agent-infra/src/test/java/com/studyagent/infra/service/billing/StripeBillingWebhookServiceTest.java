@@ -737,6 +737,7 @@ class StripeBillingWebhookServiceTest {
             when(webhookEventMapper.selectById("evt_b")).thenReturn(webhookEvent(subEvent, "received"));
             var technical = new Invoice();
             technical.setId("in_pro_zero"); technical.setSubscription("sub_annual"); technical.setAmountPaid(0L);
+            technical.setTotal(0L); technical.setStatus("paid"); technical.setAmountRemaining(0L);
             var refunds = org.mockito.Mockito.mock(SubscriptionRecoveryStripeGateway.class);
             when(refunds.readInvoiceHeader("in_pro_zero")).thenReturn(technical);
             org.springframework.test.util.ReflectionTestUtils.setField(h.service,"refundGateway",refunds);
@@ -6462,7 +6463,7 @@ class StripeBillingWebhookServiceTest {
         when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
         try (var stripe = org.mockito.Mockito.mockStatic(Invoice.class)) {
             stripe.when(() -> Invoice.retrieve("in_due")).thenReturn(f.invoice());
-            assertTrue(f.handler().process(event));
+            assertTrue(f.handler().process(event),states.toString());
         }
 
         // Both the order and the idempotency ledger must be visible after the lock wait.
@@ -6771,6 +6772,11 @@ class StripeBillingWebhookServiceTest {
     @org.junit.jupiter.params.provider.ValueSource(strings = {"free", "incomplete_expired", "canceled"})
     void paidRepurchaseRetriesOriginalInboxAndOrderAfterActivation(String previous) throws Exception {
         var store = new CheckoutOrderTestStore();
+        store.db.execute("""
+                CREATE TABLE quota_ledger(id bigint, clerk_user_id varchar, subscription_id varchar,
+                    feature_code varchar, ledger_type varchar, source_type varchar, source_id varchar,
+                    invoice_id varchar, biz_context varchar)
+                """);
         store.db.update("""
                 INSERT INTO recharge_orders
                   (id,clerk_user_id,order_type,plan_code,status,currency,price_cents,stripe_session_id)
@@ -7273,4 +7279,510 @@ class StripeBillingWebhookServiceTest {
         }
     }
 
+
+    void verifyRenewalOrdering(String path,String type, javax.sql.DataSource ds, org.mybatis.spring.SqlSessionTemplate sql) throws Exception {
+        boolean annual = path.startsWith("annual");
+        String interval = annual ? "year" : "month";
+        var f=invoiceFixture(interval,interval,"subscription_cycle",2299,!"invoice_payment.paid".equals(type),true);
+        var member=f.current();member.setStatus("active");member.setPlanCode("basic_monthly");member.setTier("basic");
+        if (annual) member.setPlanCode("basic_yearly");
+        member.setPendingPlanCode(null);member.setPendingEffectiveAt(null);member.setStripeScheduleId(null);
+        f.subscription().setSchedule(null);
+        boolean old = path.endsWith("_old");
+        long currentStart=old?1806062400L:1803643200L,currentEnd=old?1808740800L:1806062400L;
+        if (annual) currentEnd = 1835179200L;
+        f.subscription().setLatestInvoice(old?"in_new":"in_due");
+        f.subscription().setCurrentPeriodStart(currentStart);f.subscription().setCurrentPeriodEnd(currentEnd);
+        member.setCurrentPeriodStart(LocalDateTime.ofEpochSecond(currentStart,0,ZoneOffset.UTC));
+        member.setCurrentPeriodEnd(LocalDateTime.ofEpochSecond(currentEnd,0,ZoneOffset.UTC));
+        member.setQuotaPeriodStart(member.getCurrentPeriodStart());member.setQuotaPeriodEnd(member.getCurrentPeriodEnd());
+        if (annual) {
+            member.setQuotaPeriodStart(member.getCurrentPeriodStart().plusMonths(1));
+            member.setQuotaPeriodEnd(member.getCurrentPeriodStart().plusMonths(2));
+        }
+        member.setLastStripeEventCreatedAt(currentStart);
+        var db=new org.springframework.jdbc.core.JdbcTemplate(ds);
+        var users=sql.getMapper(UserSubscriptionMapper.class);
+        var inbox=sql.getMapper(StripeWebhookEventMapper.class);
+        var orders=sql.getMapper(RechargeOrderMapper.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(f.handler(),"webhookEventMapper",inbox);
+        org.springframework.test.util.ReflectionTestUtils.setField(f.handler(),"userSubscriptionMapper",users);
+        org.springframework.test.util.ReflectionTestUtils.setField(f.handler(),"rechargeOrderMapper",orders);
+        org.springframework.test.util.ReflectionTestUtils.setField(f.handler(),"transactionManager",
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
+        member.setCurrentPeriodTimeZone("UTC");member.setQuotaPeriodTimeZone("UTC");
+        assertEquals(1,users.insert(member));
+        if (List.of("same_old","zero_old","price_old").contains(path)) {
+            currentStart=1803643200L;
+            currentEnd=1806062400L;
+            member.setCurrentPeriodStart(LocalDateTime.ofEpochSecond(currentStart,0,ZoneOffset.UTC));
+            member.setCurrentPeriodEnd(LocalDateTime.ofEpochSecond(currentEnd,0,ZoneOffset.UTC));
+            f.subscription().setCurrentPeriodStart(currentStart);
+            f.subscription().setCurrentPeriodEnd(currentEnd);
+            db.update("UPDATE user_subscriptions SET current_period_start=?,current_period_end=? WHERE clerk_user_id='user_1'",
+                    member.getCurrentPeriodStart(),member.getCurrentPeriodEnd());
+        }
+        if ("legacy_old".equals(path)) db.update("UPDATE user_subscriptions SET current_period_time_zone=NULL WHERE clerk_user_id='user_1'");
+        if ("annual_booked".equals(path)) db.update("""
+                INSERT INTO recharge_orders(id,clerk_user_id,order_type,status,plan_code,stripe_invoice_id,stripe_payment_intent_id,stripe_subscription_id,currency,price_cents,paid_at)
+                VALUES(97,'user_1','subscription_renewal','completed','basic_yearly','in_due','pi_due','sub_due','sgd',2299,NOW())
+                """);
+        if ("booked_old".equals(path)) db.update("""
+                INSERT INTO recharge_orders(id,clerk_user_id,order_type,status,plan_code,stripe_invoice_id,stripe_payment_intent_id,stripe_subscription_id,currency,price_cents,paid_at)
+                VALUES(97,'user_1','subscription_renewal','completed','basic_monthly','in_due','pi_due','sub_due','sgd',2299,NOW())
+                """);
+        if ("failed_old".equals(path)) {
+            db.update("""
+                INSERT INTO recharge_orders(id,clerk_user_id,order_type,status,plan_code,stripe_invoice_id,stripe_subscription_id,currency,price_cents)
+                VALUES(98,'user_1','subscription_renewal','failed','basic_monthly','in_due','sub_due','sgd',2299)
+                """);
+        }
+        if (old) {
+            db.update("""
+                INSERT INTO recharge_orders(id,clerk_user_id,order_type,status,plan_code,stripe_invoice_id,stripe_payment_intent_id,stripe_subscription_id,currency,price_cents,paid_at)
+                VALUES(99,'user_1','subscription_renewal','completed','basic_monthly','in_new','pi_new','sub_due','sgd',2299,NOW())
+                """);
+            db.update("""
+                INSERT INTO quota_ledger(clerk_user_id,feature_code,ledger_type,amount,invoice_id,subscription_id)
+                VALUES('user_1','ai_detection','plan_reset',100,'in_new','sub_due'),('user_1','ai_detection','consume',-56,'in_new','sub_due')
+                """);
+        }
+        db.update("""
+            INSERT INTO user_ai_quotas(clerk_user_id,feature_code,plan_balance,plan_period_start,plan_period_end,version)
+            VALUES('user_1','ai_detection',?,?,?,0)
+            """,old || annual ? 44 : 0,member.getQuotaPeriodStart(),member.getQuotaPeriodEnd());
+        if ("preconsumed".equals(path)) {
+            db.update("UPDATE user_ai_quotas SET plan_balance=44 WHERE clerk_user_id='user_1'");
+            db.update("""
+                INSERT INTO quota_ledger(clerk_user_id,feature_code,ledger_type,amount,subscription_id,source_type,source_id,biz_context)
+                VALUES('user_1','ai_detection','plan_refresh',100,'sub_due','subscription','sub_due',
+                       JSON_OBJECT('plan_code','basic_monthly','quota_period_start',?,'quota_period_end',?))
+                """,member.getCurrentPeriodStart().toString(),member.getCurrentPeriodEnd().toString());
+        }
+        var refunds=org.mockito.Mockito.mock(SubscriptionRecoveryStripeGateway.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(f.handler(),"refundGateway",refunds);
+        var bill=f.invoice();bill.setSubscription("sub_due");bill.setPaymentIntent("pi_due");bill.setAmountRemaining(0L);
+        // Pinned SDK invoice reads include legacy line fields even for a Clover delivery.
+        var header = bill;
+        if (bill.getLines().getData().get(0).getPrice() == null) {
+            header = invoiceFixture("month","month","subscription_cycle",2299,false,false).invoice();
+            header.setPaymentIntent("pi_due");header.setAmountRemaining(0L);
+        }
+        when(refunds.readInvoiceHeader("in_due")).thenReturn(header);
+        org.mockito.Mockito.doReturn(bill).when(f.handler()).retrieveStripeInvoice("in_due");
+
+
+        if ("overlap_old".equals(path)) bill.getLines().getData().get(0).getPeriod().setEnd(currentStart+600);
+        if ("price_old".equals(path)) {
+            f.subscription().setLatestInvoice("in_due");
+            f.subscription().getItems().getData().get(0).getPrice().setId("price_new");
+        }
+        if ("zero_old".equals(path)) {
+            bill.setPaymentIntent((String)null);
+            bill.setAmountPaid(0L);
+            bill.setTotal(0L);
+        }
+        if ("win_after_initial".equals(path)) {
+            bill.setBillingReason("subscription_create");
+            var page = initialSessionFixture("cs_initial","basic_monthly");
+            f.subscription().setMetadata(page.getMetadata());
+            org.mockito.Mockito.doReturn(page).when(f.handler()).initialSession("sub_due");
+            db.update("UPDATE user_subscriptions SET pending_plan_code='basic_monthly' WHERE clerk_user_id='user_1'");
+            db.update("""
+                INSERT INTO recharge_orders(id,clerk_user_id,order_type,status,plan_code,stripe_session_id,stripe_subscription_id,currency,price_cents)
+                VALUES(98,'user_1','subscription_initial','pending','basic_monthly','cs_initial','sub_due','sgd',2299)
+                """);
+        }
+        if ("inactive_old".equals(path)) f.subscription().setStatus("canceled");
+        if ("reason_old".equals(path)) bill.setBillingReason(null);
+        if ("cash_old".equals(path)) bill.setPaidOutOfBand(true);
+        if ("projection_old".equals(path) || "pastdue_old".equals(path) || "annual_projection".equals(path)) {
+            if (!annual) {
+                if ("pastdue_old".equals(path)) f.subscription().setStatus("past_due");
+                f.subscription().setCurrentPeriodStart(1803643200L);
+                f.subscription().setCurrentPeriodEnd(1806062400L);
+                f.subscription().setLatestInvoice("in_due");
+            }
+            var update = com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"evt_sync","object":"event","type":"customer.subscription.updated","created":1806062500,
+                 "api_version":"2023-10-16","data":{"object":{"object":"subscription","id":"sub_due","metadata":{"clerk_user_id":"user_1"}}}}
+                """,Event.class);
+            assertEquals(annual, f.handler().process(update));
+            f.subscription().setStatus("active");
+            assertEquals(annual ? "succeeded" : "review_required",inbox.selectById("evt_sync").getStatus());
+            assertEquals(currentStart,users.selectByUser("user_1").getCurrentPeriodStart().toEpochSecond(ZoneOffset.UTC));
+        }
+        if ("waiting_old".equals(path)) {
+            var oldStart=LocalDateTime.ofEpochSecond(1803643200L,0,ZoneOffset.UTC);
+            db.update("UPDATE user_subscriptions SET current_period_start=?,current_period_end=? WHERE clerk_user_id='user_1'",
+                    oldStart,member.getCurrentPeriodStart());
+        }
+        if (List.of("stale_old","booked_old","legacy_old","waiting_old").contains(path)) {
+            f.subscription().setCurrentPeriodStart(1803643200L);
+            f.subscription().setCurrentPeriodEnd(1806062400L);
+            f.subscription().setLatestInvoice("in_due");
+        }
+        String notice = """
+                {"data":{"object":{"id":"dp_new","payment_intent":"pi_due","charge":"ch_due","status":"needs_response","currency":"sgd","amount":2299}}}
+                """;
+        String insert = "INSERT INTO stripe_webhook_events(event_id,event_type,status,payload_json) VALUES('evt_next','charge.dispute.created','received',?)";
+        if ("other".equals(path)) db.update(insert,notice.replace("pi_due","pi_other"));
+        if ("expanded".equals(path)) db.update(insert,notice.replace("\"pi_due\"","{\"id\":\"pi_due\"}"));
+        var live = new com.stripe.model.Dispute();
+        if (List.of("prior_dispute","lost","won","win_after","warning","partial","refund_win","foreign",
+                "remote_only","lost_conflict","win_after_failed","win_after_initial","wrong_pi","pass_win").contains(path)) {
+            var event=reversalEvent("evt_prior","charge.dispute.created","dispute",
+                    """
+                    "charge":"ch_due","payment_intent":"pi_due","status":"needs_response","amount":2299,"currency":"sgd"
+                    """);
+            live=com.stripe.net.ApiResource.GSON.fromJson(event.getDataObjectDeserializer().getRawJson(), com.stripe.model.Dispute.class);
+            when(refunds.readDispute("obj_external")).thenReturn(live);
+            Charge ch=new Charge();ch.setId("ch_due");ch.setPaymentIntent("pi_due");ch.setCustomer("cus_due");
+            ch.setStatus("succeeded");ch.setPaid(true);ch.setCaptured(true);ch.setCurrency("sgd");
+            ch.setAmount(2299L);ch.setAmountCaptured(2299L);ch.setAmountRefunded(0L);ch.setRefunded(false);ch.setDisputed(true);ch.setInvoice("in_due");
+            when(refunds.readCharge("ch_due")).thenReturn(ch);
+            if ("remote_only".equals(path)) {
+                when(refunds.paymentDisputes("pi_due")).thenReturn(List.of(live));
+            } else {
+                assertFalse(f.handler().process(event));
+                var prior=inbox.selectById("evt_prior");
+                assertEquals("review_required",prior.getStatus());
+                assertTrue(prior.getLastError().contains("Ambiguous disputed payment"));
+                assertTrue(inbox.hasPaymentDispute("pi_due"));
+            }
+            if ("win_after_failed".equals(path)) db.update("""
+                INSERT INTO recharge_orders(id,clerk_user_id,order_type,status,plan_code,stripe_invoice_id,stripe_payment_intent_id,stripe_subscription_id,currency,price_cents)
+                VALUES(98,'user_1','subscription_renewal','failed','basic_monthly','in_due','pi_due','sub_due','sgd',2299)
+                """);
+            if ("lost_conflict".equals(path)) {
+                live.setStatus("won");
+                db.update("UPDATE stripe_webhook_events SET payload_json=JSON_SET(payload_json,'$.data.object.status','lost') WHERE event_id='evt_prior'");
+            }
+            switch(path) {
+                case "lost" -> live.setStatus("lost");
+                case "won" -> live.setStatus("won");
+                case "pass_win" -> {
+                    live.setStatus("won");
+                    f.subscription().setMetadata(Map.of("clerk_user_id","user_1","purchase_type","study_pass"));
+                }
+                case "foreign" -> { live.setStatus("won"); ch.setCustomer("cus_else"); }
+                case "warning" -> live.setStatus("warning_needs_response");
+                case "partial" -> live.setAmount(100L);
+                case "refund_win" -> { live.setStatus("won"); ch.setAmountRefunded(1L); }
+            }
+        }
+        var quotas=sql.getMapper(com.studyagent.infra.mapper.UserAiQuotaMapper.class);
+        var ledger=sql.getMapper(com.studyagent.infra.mapper.QuotaLedgerMapper.class);
+        var plans=org.mockito.Mockito.mock(SubscriptionPlanMapper.class);
+        var plan=new SubscriptionPlanEntity();plan.setPlanCode("basic_monthly");plan.setDetectionQuota(100L);
+        when(plans.selectOne(any())).thenReturn(plan);
+        var quotaService=new com.studyagent.infra.service.PlanQuotaServiceImpl(plans,org.mockito.Mockito.mock(com.studyagent.infra.mapper.AiFeatureDefsMapper.class),quotas,ledger,users);
+        var quotaGateway=org.mockito.Mockito.spy(new BillingQuotaGatewayImpl(quotaService,org.mockito.Mockito.mock(com.studyagent.service.domain.quota.AddonGrantService.class)));
+        when(quotaGatewayProvider.getIfAvailable()).thenReturn(quotaGateway);
+        var e=f.event();e.setType(type);
+        if ("invoice_payment.paid".equals(type)) e=reversalEvent("evt_pay","invoice_payment.paid","invoice_payment",
+                """
+                "invoice":"in_due","amount_paid":2299,"payment":{"type":"payment_intent","payment_intent":"pi_due"}
+                """);
+        if ("during".equals(path)) {
+            org.mockito.Mockito.doAnswer(call -> {
+                call.callRealMethod();
+                assertEquals(5,db.queryForObject("SELECT COUNT(*) FROM quota_ledger WHERE invoice_id='in_due'",Integer.class));
+                java.util.concurrent.CompletableFuture.runAsync(() -> db.update(insert, notice))
+                        .get(5,java.util.concurrent.TimeUnit.SECONDS);
+                return null;
+            }).when(quotaGateway).resetFromPaidInvoice(any(),any(),any(),any(),any(),any(),any());
+        }
+        if ("wrong_pi".equals(path)) e = reversalEvent("evt_foreign", type, "invoice_payment",
+                "\"invoice\":\"in_due\",\"payment\":{\"payment_intent\":\"pi_foreign\"}");
+        if ("zero_old".equals(path)) e = reversalEvent("evt_zero", type, "invoice_payment","\"invoice\":\"in_due\"");
+        if ("expanded_payment".equals(path)) e = reversalEvent("evt_expanded",type,"invoice_payment",
+                """
+                "invoice":{"id":"in_due"},"amount_paid":2299,"payment":{"type":"payment_intent","payment_intent":{"id":"pi_due"}}
+                """);
+        if (path.startsWith("projection_") && !old) {
+            boolean first = path.endsWith("initial");
+            boolean settled = path.endsWith("zero") || path.endsWith("credit");
+            var previous = member.getCurrentPeriodStart().minusMonths(1);
+            if (first) {
+                db.update("UPDATE user_subscriptions SET status='incomplete',tier='free',plan_code=NULL,stripe_subscription_id=NULL,current_period_start=NULL,current_period_end=NULL,quota_period_start=NULL,quota_period_end=NULL WHERE clerk_user_id='user_1'");
+                header.setBillingReason("subscription_create");
+            } else {
+                db.update("UPDATE user_subscriptions SET current_period_start=?,current_period_end=?,quota_period_start=?,quota_period_end=? WHERE clerk_user_id='user_1'",
+                        previous, member.getCurrentPeriodStart(), previous, member.getCurrentPeriodStart());
+                db.update("UPDATE user_ai_quotas SET plan_balance=44,plan_period_start=?,plan_period_end=? WHERE clerk_user_id='user_1'",
+                        previous, member.getCurrentPeriodStart());
+            }
+            boolean partial = path.endsWith("partial");
+            if (!partial) header.setPaymentIntent((String)null);
+            header.setStatus(settled ? "paid" : path.endsWith("draft") ? "draft" : "open");
+            header.setPaid(settled);
+            header.setAmountPaid(partial ? 1000L : 0L);
+            header.setAmountRemaining(settled ? 0L : 2299L-header.getAmountPaid());
+            if (path.endsWith("zero")) header.setTotal(0L);
+            Event update = com.stripe.net.ApiResource.GSON.fromJson("""
+                {"id":"evt_sync","object":"event","type":"customer.subscription.updated","created":1803643300,
+                 "api_version":"2023-10-16","data":{"object":{"object":"subscription","id":"sub_due","metadata":{"clerk_user_id":"user_1"}}}}
+                """, Event.class);
+            update.setType(type);
+            if (path.endsWith("missing")) {
+                f.subscription().setLatestInvoice((String)null);
+                assertFalse(f.handler().process(update));
+                assertEquals("review_required",inbox.selectById("evt_sync").getStatus());
+                assertEquals(previous,users.selectByUser("user_1").getCurrentPeriodStart());
+                return;
+            }
+            assertTrue(f.handler().process(update), inbox.selectById("evt_sync").getLastError());
+            var saved = users.selectByUser("user_1");
+            assertEquals(first ? "free" : "basic", saved.getTier());
+            assertEquals(first ? null : settled ? member.getCurrentPeriodStart() : previous, saved.getCurrentPeriodStart());
+            assertEquals(first ? 0 : 44, db.queryForObject("SELECT plan_balance FROM user_ai_quotas WHERE clerk_user_id='user_1'", Integer.class));
+            plan.setBillingInterval("month");
+            var clock = member.getCurrentPeriodStart().plusDays(1);
+            new org.springframework.transaction.support.TransactionTemplate(new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds))
+                    .executeWithoutResult(tx -> org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                            quotaService, "refreshPlanQuotaIfNeeded", "user_1", "task_create", clock));
+            assertEquals(settled ? 1 : 0, db.queryForObject("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='plan_refresh'",Integer.class));
+            if (!settled && !first) {
+                header.setStatus("paid"); header.setPaid(true); header.setPaymentIntent("pi_due");
+                header.setAmountPaid(2299L); header.setAmountRemaining(0L);
+                e.setType("invoice.paid");
+                assertTrue(f.handler().process(e), inbox.selectById(e.getId()).getLastError());
+                assertEquals(100,db.queryForObject("SELECT plan_balance FROM user_ai_quotas WHERE clerk_user_id='user_1' AND feature_code='ai_detection'",Integer.class));
+            }
+            return;
+        }
+        if (path.startsWith("b57_") || path.startsWith("b56_")) {
+            boolean failedUpgrade = path.startsWith("b56_");
+            boolean prior = path.contains("_prior_"), some = path.contains("_some_");
+            boolean normal = failedUpgrade || path.contains("_normal_");
+            boolean refund = path.endsWith("_refund"), auto = !prior;
+            String pi = prior ? "pi_last" : "pi_due", invoice = prior ? "in_last" : "in_due";
+            String balanceSql = "SELECT plan_balance FROM user_ai_quotas WHERE clerk_user_id='user_1' AND feature_code='ai_detection'";
+            var canceled = new Subscription(); canceled.setId("sub_due"); canceled.setStatus("canceled");
+            org.mockito.Mockito.doReturn(canceled).when(f.handler()).cancelStripeSubscription(any());
+            if (prior) {
+                db.update("""
+                    INSERT INTO recharge_orders(clerk_user_id,order_type,status,plan_code,stripe_invoice_id,stripe_payment_intent_id,stripe_subscription_id,currency,price_cents,paid_at)
+                    VALUES('user_1','subscription_renewal','completed','basic_monthly','in_last','pi_last','sub_due','sgd',2299,NOW())
+                    """);
+                db.update("""
+                    INSERT INTO quota_ledger(clerk_user_id,feature_code,ledger_type,amount,subscription_id,source_type,source_id,invoice_id)
+                    VALUES('user_1','ai_detection','plan_reset',100,'sub_due','invoice','in_last','in_last')
+                    """);
+            }
+            if (!normal) {
+                plan.setBillingInterval("month");
+                db.update("UPDATE user_ai_quotas SET plan_period_start=NULL,plan_period_end=NULL WHERE clerk_user_id='user_1'");
+                new org.springframework.transaction.support.TransactionTemplate(new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds))
+                    .executeWithoutResult(tx -> {
+                        if(some) quotaService.refreshPlanQuotaIfNeeded("user_1","ai_detection");
+                        else quotaService.refreshAllPlanQuotasIfNeeded("user_1");
+                    });
+                assertEquals(100,db.queryForObject(balanceSql,Integer.class));
+                db.update("UPDATE user_ai_quotas SET plan_balance=44 WHERE clerk_user_id='user_1' AND feature_code='ai_detection'");
+            }
+            if (path.contains("_cleared_")) {
+                db.update("""
+                    INSERT INTO quota_ledger(clerk_user_id,feature_code,ledger_type,amount,subscription_id)
+                    SELECT clerk_user_id,feature_code,'plan_clear',0,subscription_id FROM quota_ledger
+                    WHERE ledger_type='plan_refresh'
+                    """);
+                db.update("UPDATE user_ai_quotas SET plan_balance=0 WHERE clerk_user_id='user_1'");
+                assertFalse(f.handler().process(e));
+                assertEquals("review_required",inbox.selectById(e.getId()).getStatus());
+                assertEquals(0,db.queryForObject(balanceSql,Integer.class));
+                return;
+            }
+            assertTrue(f.handler().process(e), inbox.selectById(e.getId()).getLastError());
+            assertEquals(normal?100:44,db.queryForObject(balanceSql,Integer.class));
+            assertEquals(normal?0:some?1:5,db.queryForObject("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='plan_refresh' AND invoice_id IS NULL",Integer.class));
+            assertEquals(normal?5:some?4:0,db.queryForObject("SELECT COUNT(*) FROM quota_ledger WHERE invoice_id='in_due' AND ledger_type='plan_reset'",Integer.class));
+            assertEquals(some || normal ? "in_due" : prior ? "in_last" : null,
+                    orders.selectCurrentGrantInvoiceId("user_1","sub_due"));
+            assertEquals(normal ? 0 : 1, db.queryForObject("""
+                    SELECT COUNT(*) FROM recharge_orders WHERE stripe_invoice_id='in_due'
+                    AND JSON_LENGTH(biz_context->'$.refresh_grant.sources')=5
+                    """, Integer.class));
+            assertEquals("completed",db.queryForObject("SELECT status FROM recharge_orders WHERE stripe_invoice_id='in_due'",String.class));
+            if (path.contains("_invalid_") || path.contains("_extended_") || path.contains("_later_")) {
+                var original = orders.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                        .eq(RechargeOrderEntity::getStripeInvoiceId,"in_due"));
+                var saved = users.selectByUser("user_1");
+                assertTrue(RefreshGrantReceipt.owns(orders, original, saved));
+                if (path.contains("_extended_")) saved.setCurrentPeriodEnd(saved.getCurrentPeriodEnd().plusDays(1));
+                if (path.contains("_invalid_")) original.setBizContext("{\"refresh_grant\":[]}");
+                if (path.contains("_later_")) db.update("""
+                        INSERT INTO quota_ledger(clerk_user_id,feature_code,ledger_type,amount,subscription_id)
+                        VALUES ('user_1','ai_detection','plan_clear',-44,'sub_due')
+                        """);
+                assertFalse(RefreshGrantReceipt.owns(orders, original, saved));
+                return;
+            }
+            if (path.contains("_duplicate_")) {
+                assertFalse(RefreshGrantReceipt.bind(orders,"user_1","sub_due","in_other","pi_other","basic_monthly",
+                        Instant.ofEpochSecond(currentStart), Instant.ofEpochSecond(currentEnd), Instant.ofEpochSecond(currentEnd)));
+                assertTrue(orders.hasOverlappingGrant("user_1","sub_due","in_other",currentStart,currentEnd));
+                return;
+            }
+            if (failedUpgrade) {
+                String pointer = path.endsWith("new_order") ? "RO_new" : "RO_failed";
+                db.update("UPDATE user_subscriptions SET pending_upgrade_order_no=?,pending_upgrade_expires_at=DATE_ADD(NOW(),INTERVAL 1 HOUR) WHERE clerk_user_id='user_1'",pointer);
+                if (path.endsWith("new_contract"))
+                    db.update("UPDATE user_subscriptions SET stripe_subscription_id='sub_new' WHERE clerk_user_id='user_1'");
+                db.update("""
+                    INSERT INTO recharge_orders(order_no,clerk_user_id,order_type,status,stripe_session_id,stripe_subscription_id,stripe_payment_intent_id)
+                    VALUES('RO_failed','user_1','subscription_upgrade_manual','checkout_created','cs_async','sub_due','pi_async')
+                    """);
+                Event failure = com.stripe.net.ApiResource.GSON.fromJson("""
+                    {"id":"evt_async","type":"checkout.session.async_payment_failed","data":{"object":{
+                     "id":"cs_async","object":"checkout.session","mode":"payment","status":"complete","payment_status":"unpaid",
+                     "customer":"cus_due","client_reference_id":"user_1","payment_intent":"pi_async","metadata":{
+                     "purchase_type":"subscription_upgrade_manual","clerk_user_id":"user_1","upgrade_order_no":"RO_failed",
+                     "current_subscription_id":"sub_due","checkout_attempt_id":"attempt_one"}}}}
+                    """,Event.class);
+                var session = com.stripe.net.ApiResource.GSON.fromJson(failure.getDataObjectDeserializer().getRawJson(),Session.class);
+                var intent = new com.stripe.model.PaymentIntent();
+                intent.setId("pi_async"); intent.setStatus("canceled"); intent.setAmountReceived(0L);
+                org.mockito.Mockito.doReturn(session).when(f.handler()).retrieveStripeCheckoutSession("cs_async");
+                org.mockito.Mockito.doReturn(intent).when(f.handler()).retrieveStripePaymentIntent("pi_async");
+                assertTrue(f.handler().process(failure));
+                assertEquals("failed",db.queryForObject("SELECT status FROM recharge_orders WHERE order_no='RO_failed'",String.class));
+                var saved = users.selectByUser("user_1");
+                if (path.contains("_new_")) {
+                    assertEquals(pointer,saved.getPendingUpgradeOrderNo());
+                    org.junit.jupiter.api.Assertions.assertNotNull(saved.getPendingUpgradeExpiresAt());
+                    return;
+                }
+                assertNull(saved.getPendingUpgradeOrderNo());
+                assertNull(saved.getPendingUpgradeExpiresAt());
+                db.update("UPDATE user_subscriptions SET pending_upgrade_order_no='RO_later' WHERE clerk_user_id='user_1'");
+                failure.setId("evt_async_late");
+                assertTrue(f.handler().process(failure));
+                assertEquals("RO_later", users.selectByUser("user_1").getPendingUpgradeOrderNo());
+                db.update("UPDATE user_subscriptions SET pending_upgrade_order_no=NULL WHERE clerk_user_id='user_1'");
+            }
+            var chargeEvent = reversalEvent("evt_ref","charge.refunded","charge","""
+                "payment_intent":"%s","invoice":"%s","customer":"cus_due","currency":"sgd","paid":true,"captured":true,
+                "status":"succeeded","amount":2299,"amount_captured":2299,"amount_refunded":2299,"refunded":true
+                """.formatted(pi,invoice));
+            var charge = com.stripe.net.ApiResource.GSON.fromJson(chargeEvent.getDataObjectDeserializer().getRawJson(),Charge.class);
+            Event reversal = chargeEvent;
+            if (refund) {
+                var r = com.stripe.net.ApiResource.GSON.fromJson("""
+                    {"object":"refund","id":"re_ext","charge":"obj_external","payment_intent":"%s","currency":"sgd","amount":2299,"status":"succeeded"}
+                    """.formatted(pi),com.stripe.model.Refund.class);
+                when(refunds.listChargeRefunds("obj_external")).thenReturn(List.of(r));
+            } else {
+                charge.setAmountRefunded(0L); charge.setRefunded(false); charge.setDisputed(true); charge.setId("ch_due");
+                reversal=reversalEvent("evt_dsp","charge.dispute.created","dispute","""
+                    "charge":"ch_due","payment_intent":"%s","status":"needs_response","amount":2299,"currency":"sgd"
+                    """.formatted(pi));
+                live=com.stripe.net.ApiResource.GSON.fromJson(reversal.getDataObjectDeserializer().getRawJson(), com.stripe.model.Dispute.class);
+                when(refunds.readDispute("obj_external")).thenReturn(live);
+            }
+            when(refunds.readCharge(charge.getId())).thenReturn(charge);
+            boolean ok = f.handler().process(reversal);
+            var result = inbox.selectById(reversal.getId());
+            assertEquals(auto || refund,ok,result.getLastError());
+            assertEquals(auto || refund?"succeeded":"review_required",result.getStatus());
+            if (!auto && !refund) assertTrue(result.getLastError().contains(prior?"no longer owns latest invoice":"not for current benefits"),result.getLastError());
+            assertEquals(auto?(refund?"refunded":"disputed"):(refund?"review_required":"completed"),
+                db.queryForObject("SELECT status FROM recharge_orders WHERE stripe_invoice_id=?",String.class,invoice));
+            assertEquals(auto?(refund?"canceled":"unpaid"):"active",users.selectByUser("user_1").getStatus());
+            assertEquals(auto && refund?0:normal?100:44,db.queryForObject(balanceSql,Integer.class));
+            org.mockito.Mockito.verify(f.handler(),org.mockito.Mockito.times(auto && refund?1:0)).cancelStripeSubscription(any());
+            if (auto && !refund) {
+                live.setStatus("won");
+                var win=reversalEvent("evt_win","charge.dispute.closed","dispute","""
+                    "charge":"ch_due","payment_intent":"pi_due","status":"won","amount":2299,"currency":"sgd"
+                    """);
+                assertTrue(f.handler().process(win),inbox.selectById("evt_win").getLastError());
+                assertEquals("active",users.selectByUser("user_1").getStatus());
+                assertEquals(normal?100:44,db.queryForObject(balanceSql,Integer.class));
+            }
+            return;
+        }
+        boolean preconsumed = "preconsumed".equals(path);
+        boolean control = preconsumed || List.of("control","other","won","expanded_payment").contains(path);
+        boolean applied;
+        if ("waiting_old".equals(path)) {
+            // A newer period commits between ownership lookup and membership lock acquisition.
+            try (var blocker=ds.getConnection()) {
+                blocker.setAutoCommit(false);
+                try (var change=blocker.prepareStatement("UPDATE user_subscriptions SET current_period_start=?,current_period_end=? WHERE clerk_user_id='user_1'")) {
+                    change.setObject(1,member.getCurrentPeriodStart());change.setObject(2,member.getCurrentPeriodEnd());
+                    assertEquals(1,change.executeUpdate());
+                }
+                var reached=new java.util.concurrent.CountDownLatch(1);
+                var waiting=org.mockito.Mockito.mock(UserSubscriptionMapper.class,org.mockito.AdditionalAnswers.delegatesTo(users));
+                org.mockito.Mockito.doAnswer(call->{reached.countDown();return users.selectByUserForUpdate("user_1");})
+                        .when(waiting).selectByUserForUpdate("user_1");
+                org.springframework.test.util.ReflectionTestUtils.setField(f.handler(),"userSubscriptionMapper",waiting);
+                Event delayed=e;
+                var worker=java.util.concurrent.CompletableFuture.supplyAsync(()->f.handler().process(delayed));
+                assertTrue(reached.await(5,java.util.concurrent.TimeUnit.SECONDS));
+                blocker.commit();
+                applied=worker.get(8,java.util.concurrent.TimeUnit.SECONDS);
+            }
+        } else applied = f.handler().process(e);
+        var stored = users.selectByUser("user_1");
+        var balance = db.queryForObject("SELECT plan_balance FROM user_ai_quotas WHERE clerk_user_id='user_1' AND feature_code='ai_detection'",Long.class);
+        var rows = db.queryForObject("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='plan_reset' AND invoice_id='in_due'",Integer.class);
+        assertEquals(currentStart,stored.getCurrentPeriodStart().toEpochSecond(ZoneOffset.UTC));
+        assertEquals(currentEnd,stored.getCurrentPeriodEnd().toEpochSecond(ZoneOffset.UTC));
+        assertEquals(old || preconsumed || annual ? 44L : control ? 100L : 0L,balance);
+        if (annual) {
+            assertEquals(member.getQuotaPeriodStart(),stored.getQuotaPeriodStart());
+            assertEquals(member.getQuotaPeriodEnd(),stored.getQuotaPeriodEnd());
+            assertEquals(0,rows);
+            assertEquals("annual_booked".equals(path),applied);
+            if (!applied) assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM recharge_orders WHERE stripe_invoice_id='in_due' AND status='review_required'",Integer.class));
+            return;
+        }
+        assertEquals(preconsumed ? 4 : control ? 5 : 0,rows);
+        if (preconsumed) {
+            assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM quota_ledger WHERE invoice_id='in_due' AND feature_code='ai_detection'",Integer.class));
+            e.setId("evt_preconsumed_again");
+            assertTrue(f.handler().process(e));
+            assertEquals(44,db.queryForObject("SELECT plan_balance FROM user_ai_quotas WHERE clerk_user_id='user_1' AND feature_code='ai_detection'",Integer.class));
+        }
+        assertEquals(control,applied);
+        assertEquals(control ? "succeeded" : "review_required",inbox.selectById(e.getId()).getStatus());
+        assertEquals(control || "booked_old".equals(path) ? 1 : 0,db.queryForObject("SELECT COUNT(*) FROM recharge_orders WHERE status='completed' AND stripe_invoice_id='in_due'",Integer.class));
+        if ("wrong_pi".equals(path)) assertFalse(inbox.hasHeldInvoice("Invoice held for dispute: in_due/pi_due/obj_external"));
+        if ("during".equals(path)) {
+            assertTrue(inbox.hasPaymentDispute("pi_due"));
+            assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM recharge_orders WHERE stripe_invoice_id='in_due'",Integer.class));
+        }
+        if (path.startsWith("win_after")) {
+            live.setStatus("won");
+            var win=reversalEvent("evt_won","charge.dispute.closed","dispute",
+                    """
+                    "charge":"ch_due","payment_intent":"pi_due","status":"won","amount":2299,"currency":"sgd"
+                    """);
+            boolean restored=f.handler().process(win);
+            assertTrue(restored,inbox.selectById("evt_won").getLastError());
+            db.update("UPDATE user_ai_quotas SET plan_balance=44 WHERE clerk_user_id='user_1' AND feature_code='ai_detection'");
+            f.handler().process(win);
+            assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM recharge_orders WHERE failure_reason='dispute_won:obj_external'",Integer.class));
+            e.setId("evt_repeat");
+            f.handler().process(e);
+            assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM recharge_orders WHERE stripe_invoice_id='in_due' AND status='completed'",Integer.class));
+            assertEquals(5,db.queryForObject("SELECT COUNT(*) FROM quota_ledger WHERE invoice_id='in_due'",Integer.class));
+            assertEquals(44,db.queryForObject("SELECT plan_balance FROM user_ai_quotas WHERE clerk_user_id='user_1' AND feature_code='ai_detection'",Integer.class));
+        }
+        if ("failed_old".equals(path)) assertEquals(98,db.queryForObject("SELECT id FROM recharge_orders WHERE stripe_invoice_id='in_due'",Integer.class));
+        if ("failed_old".equals(path) || "missing_old".equals(path)) {
+            e.setId("evt_late");
+            assertFalse(f.handler().process(e));
+            assertEquals("review_required",inbox.selectById("evt_late").getStatus());
+            assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM quota_ledger WHERE invoice_id='in_due'",Integer.class));
+            assertEquals(1,db.queryForObject("""
+                SELECT COUNT(*) FROM recharge_orders WHERE status='review_required' AND stripe_invoice_id='in_due'
+                  AND stripe_payment_intent_id='pi_due' AND price_cents=2299 AND currency='sgd'
+                  AND failure_reason='historical_renewal_unverified_grant'
+                """,Integer.class));
+        }
+    }
 }

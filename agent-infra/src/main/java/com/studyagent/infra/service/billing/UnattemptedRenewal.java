@@ -24,12 +24,26 @@ final class UnattemptedRenewal {
 
     static boolean cancelIfDue(BillingDomainServiceImpl stripe, UserSubscriptionEntity current,
             Subscription sub, boolean cancel, RenewalCancellationTasks.Task task) throws StripeException {
+        return inspect(stripe, current, sub, cancel, task).ended();
+    }
+
+    // Keep the invoice already read for the first-collection check. A later Stripe
+    // update can move to another invoice; never use this evidence for that successor.
+    record Inspection(boolean ended, Invoice invoice) {}
+
+    static Inspection inspect(BillingDomainServiceImpl stripe, UserSubscriptionEntity current,
+                              Subscription sub, boolean cancel, RenewalCancellationTasks.Task task) throws StripeException {
         if (task != null && (!task.subscription().equals(sub.getId())
                 || !task.invoice().equals(sub.getLatestInvoice()))) throw unconfirmed();
         if (sub.getLatestInvoice() == null || !BillingPricingService.canResumeWithoutSchedule(sub)
-                || !("active".equals(sub.getStatus()) || "canceled".equals(sub.getStatus()))) return false;
+                || !("active".equals(sub.getStatus()) || "canceled".equals(sub.getStatus()))) return new Inspection(false, null);
         Invoice bill = stripe.retrieveStripeInvoice(sub.getLatestInvoice());
         if (bill == null || !sub.getLatestInvoice().equals(bill.getId())) throw unconfirmed();
+        return new Inspection(cancelBeforeCollection(stripe, current, sub, cancel, task, bill), bill);
+    }
+
+    private static boolean cancelBeforeCollection(BillingDomainServiceImpl stripe, UserSubscriptionEntity current,
+            Subscription sub, boolean cancel, RenewalCancellationTasks.Task task, Invoice bill) throws StripeException {
         if (hasMoneyMovement(bill) || Boolean.TRUE.equals(bill.getAttempted())) return false;
         boolean marked = marked(bill, sub);
         if (task != null && (!marked || !Boolean.FALSE.equals(bill.getAutoAdvance()))) throw unconfirmed();

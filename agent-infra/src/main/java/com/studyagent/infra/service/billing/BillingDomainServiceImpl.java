@@ -3997,7 +3997,8 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             Subscription subscription = retrieveStripeSubscription(current.getStripeSubscriptionId());
             verifyResumeTarget(cancel, expected, subscription);
             String checkedInvoice = subscription.getLatestInvoice();
-            if (UnattemptedRenewal.cancelIfDue(this, current, subscription, cancel)) return toResult(current);
+            var renewal = UnattemptedRenewal.inspect(this, current, subscription, cancel, null);
+            if (renewal.ended()) return toResult(current);
             if (!cancel && IntroTrialPlans.isIntroTrialPlanCode(current.getPlanCode())
                     && !IntroTrialPlans.isOneTimeProTrialPlanCode(current.getPlanCode())) {
                 return resumeIntroTrial(current, subscription);
@@ -4024,8 +4025,10 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                     releaseScheduleIfReusable(scheduleId);
                 }
                 subscription = retrieveStripeSubscription(current.getStripeSubscriptionId());
-                if (!Objects.equals(checkedInvoice, subscription.getLatestInvoice())
-                        && UnattemptedRenewal.cancelIfDue(this, current, subscription, true)) return toResult(current);
+                if (!Objects.equals(checkedInvoice, subscription.getLatestInvoice())) {
+                    renewal = UnattemptedRenewal.inspect(this, current, subscription, true, null);
+                    if (renewal.ended()) return toResult(current);
+                }
                 checkedInvoice = subscription.getLatestInvoice();
             }
             if (canSkipCancellationUpdate(subscription.getCancelAtPeriodEnd(), cancel,
@@ -4034,7 +4037,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                     clearPendingScheduleState(current, awaitingPlanSettlement(current, subscription));
                 }
                 if (!Boolean.valueOf(cancel).equals(current.getCancelAtPeriodEnd())) {
-                    syncCancellationFields(current, subscription);
+                    syncCancellationFields(current, subscription, renewal.invoice());
                 }
                 if (cancel) finishConfirmedCancellation(current, subscription);
                 return toResult(current);
@@ -4047,12 +4050,14 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 throw new BillingDomainException("STRIPE_ERROR", "Stripe did not confirm the cancellation preference");
             }
             // Stripe can cross the renewal boundary while the cancellation is in progress.
-            if (cancel && !Objects.equals(checkedInvoice, updated.getLatestInvoice())
-                    && UnattemptedRenewal.cancelIfDue(this, current, updated, true)) return toResult(current);
+            if (!Objects.equals(checkedInvoice, updated.getLatestInvoice())) {
+                renewal = UnattemptedRenewal.inspect(this, current, updated, cancel, null);
+                if (renewal.ended()) return toResult(current);
+            }
             if (shouldClearPendingScheduleState) {
                 clearPendingScheduleState(current, awaitingPlanSettlement(current, updated));
             }
-            syncCancellationFields(current, updated);
+            syncCancellationFields(current, updated, renewal.invoice());
             if (cancel) finishConfirmedCancellation(current, updated);
             return toResult(current);
         } catch (StripeException e) {
@@ -4320,7 +4325,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             throw new BillingDomainException("STRIPE_ERROR", "Trial conversion schedule not confirmed");
         }
         saveIntroSchedule(current, remote, schedule, plan.getPlanCode());
-        syncCancellationFields(current, remote);
+        syncCancellationFields(current, remote, null);
         return toResult(current);
     }
 
@@ -5041,20 +5046,61 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         return second != null && !second.isBlank() ? second : null;
     }
 
-    private void syncCancellationFields(UserSubscriptionEntity current, Subscription updated) {
+    // A preference response confirms renewal intent. Only an unambiguous paid
+    // renewal of the same plan may extend access before the invoice webhook.
+    private boolean confirmedPaidRenewal(UserSubscriptionEntity current, Subscription updated, Invoice invoice) {
+        if (invoice == null || !"paid".equals(invoice.getStatus()) || Boolean.TRUE.equals(invoice.getPaidOutOfBand())
+                || !"subscription_cycle".equals(invoice.getBillingReason()) || !hasText(invoice.getPaymentIntent())
+                || !hasText(current.getPlanCode()) || current.getPendingEffectiveAt() != null) return false;
+        try {
+            UnattemptedRenewal.verifyPaidSuccessor(current, updated, invoice, resolveBusinessNowEpoch(updated));
+            var plan = requireRuntimePlan(current.getPlanCode());
+            var price = updated.getItems().getData().get(0).getPrice();
+            if (!Objects.equals(plan.getBillingInterval(), price.getRecurring().getInterval())
+                    || !price.getId().equals(plan.getStripePriceId())
+                        && zonePricing.skuCodeForPriceId(price.getId()).filter(current.getPlanCode()::equals).isEmpty())
+                return false;
+            var order = rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                    .eq(RechargeOrderEntity::getStripeInvoiceId, invoice.getId()).last("LIMIT 1"));
+            if (order != null && (!"completed".equals(order.getStatus())
+                    || !current.getClerkUserId().equals(order.getClerkUserId())
+                    || !updated.getId().equals(order.getStripeSubscriptionId())
+                    || !invoice.getPaymentIntent().equals(order.getStripePaymentIntentId()))) return false;
+            if (studyPaymentEvents.hasInvoiceRefund(invoice.getId(), invoice.getPaymentIntent())
+                    || studyPaymentEvents.hasPaymentDispute(invoice.getPaymentIntent())) return false;
+            var payment = retrieveStripePaymentIntent(invoice.getPaymentIntent());
+            return payment != null && invoice.getPaymentIntent().equals(payment.getId())
+                    && "succeeded".equals(payment.getStatus())
+                    && invoice.getAmountPaid().equals(payment.getAmountReceived())
+                    && invoice.getCurrency().equals(payment.getCurrency())
+                    && invoice.getCustomer().equals(payment.getCustomer());
+        } catch (BillingDomainException | StripeException unverified) {
+            // Missing or conflicting evidence defers the period to normal settlement.
+            return false;
+        }
+    }
+
+    private void syncCancellationFields(UserSubscriptionEntity current, Subscription updated, Invoice invoice) {
         LocalDateTime now = LocalDateTime.now();
-        boolean updatePeriod = !awaitingPlanSettlement(current, updated);
+        // A past_due webhook may already have mirrored an unpaid period. Matching
+        // dates alone cannot make that restricted row active again.
+        boolean grantsAccess = BillingEntitlementPolicy.allowsPlanRefresh(updated.getStatus());
+        boolean samePaidPeriod = BillingEntitlementPolicy.allowsPlanRefresh(current.getStatus())
+                && BillingPeriodTimes.verifiedZone(current, updated.getCurrentPeriodStart(), updated.getCurrentPeriodEnd()) != null;
+        boolean updatePeriod = grantsAccess && !awaitingPlanSettlement(current, updated)
+                && (samePaidPeriod || confirmedPaidRenewal(current, updated, invoice));
+        boolean updateStatus = !grantsAccess || updatePeriod;
         userSubscriptionMapper.update(null, new LambdaUpdateWrapper<UserSubscriptionEntity>()
                 .eq(UserSubscriptionEntity::getId, current.getId())
                 .set(UserSubscriptionEntity::getCancelAtPeriodEnd, updated.getCancelAtPeriodEnd())
-                .set(UserSubscriptionEntity::getStatus, updated.getStatus())
+                .set(updateStatus, UserSubscriptionEntity::getStatus, updated.getStatus())
                 .set(updatePeriod, UserSubscriptionEntity::getCurrentPeriodStart, fromEpoch(updated.getCurrentPeriodStart()))
                 .set(updatePeriod, UserSubscriptionEntity::getCurrentPeriodEnd, fromEpoch(updated.getCurrentPeriodEnd()))
                 .set(updatePeriod, UserSubscriptionEntity::getCurrentPeriodTimeZone, "UTC")
                 .set(UserSubscriptionEntity::getLastSyncedAt, now)
                 .set(UserSubscriptionEntity::getUpdatedAt, now));
         current.setCancelAtPeriodEnd(Boolean.TRUE.equals(updated.getCancelAtPeriodEnd()));
-        current.setStatus(updated.getStatus());
+        if (updateStatus) current.setStatus(updated.getStatus());
         if (updatePeriod) {
             current.setCurrentPeriodStart(fromEpoch(updated.getCurrentPeriodStart()));
             current.setCurrentPeriodEnd(fromEpoch(updated.getCurrentPeriodEnd()));

@@ -7431,8 +7431,36 @@ class StripeBillingWebhookServiceTest {
     }
 
 
+    private void stopBeforeSettlement(javax.sql.DataSource ds, UserSubscriptionMapper users, RechargeOrderMapper orders,
+            SubscriptionPlanMapper plans, Subscription remote, Invoice invoice) throws Exception {
+        var domain = new BillingDomainServiceImpl(plans, null, null, null, users, orders,
+                null, null, null, null, null, null, null, null) {
+            @Override Subscription retrieveStripeSubscription(String id) {
+                assertEquals(remote.getId(), id);
+                return remote;
+            }
+            @Override Invoice retrieveStripeInvoice(String id) {
+                assertEquals(invoice.getId(), id);
+                return invoice;
+            }
+            @Override Subscription updateStripeSubscription(Subscription sub,
+                    com.stripe.param.SubscriptionUpdateParams params) {
+                assertEquals(Boolean.TRUE, params.getCancelAtPeriodEnd());
+                sub.setCancelAtPeriodEnd(true);
+                return sub;
+            }
+        };
+        org.springframework.test.util.ReflectionTestUtils.setField(domain, "stripeSecretKey", "sk_test_fixture");
+        org.springframework.test.util.ReflectionTestUtils.setField(domain, "transactionManager",
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
+        org.springframework.test.util.ReflectionTestUtils.setField(domain, "paymentRecoveryAccessService",
+                org.mockito.Mockito.mock(com.studyagent.service.domain.billing.PaymentRecoveryAccessService.class));
+        assertTrue(domain.cancelAtPeriodEnd("user_1", "sub_due").getCancelAtPeriodEnd());
+    }
+
     void verifyRenewalOrdering(String path,String type, javax.sql.DataSource ds, org.mybatis.spring.SqlSessionTemplate sql) throws Exception {
-        boolean annual = path.startsWith("annual");
+        boolean stop = path.startsWith("projection_stop_");
+        boolean annual = path.startsWith("annual") || stop;
         String interval = annual ? "year" : "month";
         var f=invoiceFixture(interval,interval,"subscription_cycle",2299,!"invoice_payment.paid".equals(type),true);
         var member=f.current();member.setStatus("active");member.setPlanCode("basic_monthly");member.setTier("basic");
@@ -7654,13 +7682,13 @@ class StripeBillingWebhookServiceTest {
         if (path.startsWith("projection_") && !old) {
             boolean first = path.endsWith("initial");
             boolean settled = path.endsWith("zero") || path.endsWith("credit");
-            var previous = member.getCurrentPeriodStart().minusMonths(1);
+            var previous = member.getCurrentPeriodStart().minusMonths(stop ? 12 : 1);
             if (first) {
                 db.update("UPDATE user_subscriptions SET status='incomplete',tier='free',plan_code=NULL,stripe_subscription_id=NULL,current_period_start=NULL,current_period_end=NULL,quota_period_start=NULL,quota_period_end=NULL WHERE clerk_user_id='user_1'");
                 header.setBillingReason("subscription_create");
             } else {
                 db.update("UPDATE user_subscriptions SET current_period_start=?,current_period_end=?,quota_period_start=?,quota_period_end=? WHERE clerk_user_id='user_1'",
-                        previous, member.getCurrentPeriodStart(), previous, member.getCurrentPeriodStart());
+                        previous, member.getCurrentPeriodStart(), member.getCurrentPeriodStart().minusMonths(1), member.getCurrentPeriodStart());
                 db.update("UPDATE user_ai_quotas SET plan_balance=44,plan_period_start=?,plan_period_end=? WHERE clerk_user_id='user_1'",
                         previous, member.getCurrentPeriodStart());
             }
@@ -7688,11 +7716,31 @@ class StripeBillingWebhookServiceTest {
             assertEquals(first ? "free" : "basic", saved.getTier());
             assertEquals(first ? null : settled ? member.getCurrentPeriodStart() : previous, saved.getCurrentPeriodStart());
             assertEquals(first ? 0 : 44, db.queryForObject("SELECT plan_balance FROM user_ai_quotas WHERE clerk_user_id='user_1'", Integer.class));
-            plan.setBillingInterval("month");
+            if (stop) {
+                plan.setPlanCode("basic_yearly");
+                header.setAttempted(true);
+                header.setAttemptCount(1L);
+                stopBeforeSettlement(ds, users, orders, plans, f.subscription(), header);
+                var stopped = users.selectByUser("user_1");
+                assertTrue(stopped.getCancelAtPeriodEnd());
+                assertEquals(previous, stopped.getCurrentPeriodStart());
+                assertEquals(member.getCurrentPeriodStart(), stopped.getCurrentPeriodEnd());
+                assertEquals("UTC", stopped.getCurrentPeriodTimeZone());
+                assertFalse(f.handler().process(update)); // Duplicate delivery cannot reclaim a succeeded row.
+                assertEquals("succeeded", inbox.selectById("evt_sync").getStatus());
+            }
+            plan.setBillingInterval(interval);
             var clock = member.getCurrentPeriodStart().plusDays(1);
             new org.springframework.transaction.support.TransactionTemplate(new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds))
-                    .executeWithoutResult(tx -> org.springframework.test.util.ReflectionTestUtils.invokeMethod(
-                            quotaService, "refreshPlanQuotaIfNeeded", "user_1", "task_create", clock));
+                    .executeWithoutResult(tx -> {
+                        if (stop && partial) {
+                            org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                                    quotaService, "refreshAllPlanQuotasIfNeeded", "user_1", clock);
+                        } else {
+                            org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                                    quotaService, "refreshPlanQuotaIfNeeded", "user_1", "task_create", clock);
+                        }
+                    });
             assertEquals(settled ? 1 : 0, db.queryForObject("SELECT COUNT(*) FROM quota_ledger WHERE ledger_type='plan_refresh'",Integer.class));
             if (!settled && !first) {
                 header.setStatus("paid"); header.setPaid(true); header.setPaymentIntent("pi_due");
@@ -7700,6 +7748,14 @@ class StripeBillingWebhookServiceTest {
                 e.setType("invoice.paid");
                 assertTrue(f.handler().process(e), inbox.selectById(e.getId()).getLastError());
                 assertEquals(100,db.queryForObject("SELECT plan_balance FROM user_ai_quotas WHERE clerk_user_id='user_1' AND feature_code='ai_detection'",Integer.class));
+                if (stop) {
+                    assertFalse(f.handler().process(e));
+                    assertEquals("succeeded", inbox.selectById(e.getId()).getStatus());
+                    var paid = users.selectByUser("user_1");
+                    assertTrue(paid.getCancelAtPeriodEnd());
+                    assertEquals(member.getCurrentPeriodEnd(), paid.getCurrentPeriodEnd());
+                    assertEquals(1, db.queryForObject("SELECT COUNT(*) FROM quota_ledger WHERE invoice_id='in_due' AND feature_code='ai_detection' AND ledger_type='plan_reset'", Integer.class));
+                }
             }
             return;
         }

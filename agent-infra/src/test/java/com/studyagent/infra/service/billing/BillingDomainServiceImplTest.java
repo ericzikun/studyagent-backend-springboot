@@ -5,19 +5,26 @@ import com.studyagent.infra.entity.AddonPackageDefEntity;
 import com.studyagent.infra.entity.PricingCountryRouteEntity;
 import com.studyagent.infra.entity.PricingZoneEntity;
 import com.studyagent.infra.entity.PricingZonePriceEntity;
+import com.studyagent.infra.entity.QuotaLedgerEntity;
 import com.studyagent.infra.entity.RechargeOrderEntity;
 import com.studyagent.infra.entity.SubscriptionPlanEntity;
+import com.studyagent.infra.entity.UserAiQuotaEntity;
 import com.studyagent.infra.entity.UserSubscriptionEntity;
 import com.studyagent.infra.mapper.AddonPackageDefMapper;
+import com.studyagent.infra.mapper.AiFeatureDefsMapper;
+import com.studyagent.infra.mapper.QuotaLedgerMapper;
 import com.studyagent.infra.mapper.RechargeOrderMapper;
 import com.studyagent.infra.mapper.StudyPassMapper;
 import com.studyagent.infra.mapper.StudyPassProductMapper;
 import com.studyagent.infra.mapper.SubscriptionPlanMapper;
+import com.studyagent.infra.mapper.UserAiQuotaMapper;
 import com.studyagent.infra.mapper.UserSubscriptionMapper;
+import com.studyagent.infra.service.PlanQuotaServiceImpl;
 import com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper;
 import com.studyagent.service.domain.billing.BillingDomainException;
 import com.studyagent.service.domain.billing.ConvertedYearlyTrialMigrationOutcome;
 import com.studyagent.service.domain.billing.IntroTrialPlans;
+import com.studyagent.service.domain.billing.PaymentRecoveryAccessService;
 import com.studyagent.service.domain.payment.CheckoutSessionResult;
 import com.studyagent.service.domain.quota.PlanQuotaService;
 import com.studyagent.service.domain.quota.QuotaVipAccessService;
@@ -50,9 +57,11 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 
@@ -68,6 +77,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -6998,6 +7008,7 @@ class BillingDomainServiceImplTest {
         boolean loseCancellationResponse;
         int updates;
         boolean losePreferenceResponse;
+        boolean paymentReadTimeout;
         boolean unconfirmedPreference;
         final TestBillingDomainService service = new TestBillingDomainService() {
             @Override
@@ -7028,6 +7039,12 @@ class BillingDomainServiceImplTest {
             }
 
             @Override
+            com.stripe.model.PaymentIntent retrieveStripePaymentIntent(String paymentId) throws StripeException {
+                if (paymentReadTimeout) throw new com.stripe.exception.ApiConnectionException("payment read timeout");
+                return super.retrieveStripePaymentIntent(paymentId);
+            }
+
+            @Override
             void pauseUnattemptedRenewal(Invoice target) throws com.stripe.exception.StripeException {
                 actions.add("pause");
                 invoice.setAutoAdvance(false);
@@ -7053,10 +7070,11 @@ class BillingDomainServiceImplTest {
                 org.springframework.beans.factory.ObjectProvider<com.studyagent.service.domain.billing.BillingQuotaGateway>
                         provider = org.mockito.Mockito.mock(org.springframework.beans.factory.ObjectProvider.class);
                 when(provider.getIfAvailable()).thenReturn(gateway);
+                String previousPlan = entity.getPlanCode();
                 new StripeBillingWebhookService(null, userSubscriptionMapper, subscriptionPlanMapper, null,
                         rechargeOrderMapper, null, provider, null, null, null, regionalPricing, zonePricing)
                         .applyConfirmedCancellation(entity, canceled);
-                verify(gateway).clearPlanQuota(eq("user_1"), eq("sub_due"), eq("pro_monthly"),
+                verify(gateway).clearPlanQuota(eq("user_1"), eq("sub_due"), eq(previousPlan),
                         eq("subscription:sub_due:deleted"), any(), any(), any());
                 verify(gateway).pauseAddons("user_1", "sub_due", "subscription:sub_due:pause-addons");
             }
@@ -7831,5 +7849,274 @@ class BillingDomainServiceImplTest {
         assertEquals(4,db.queryForObject("SELECT COUNT(*) FROM verla_sessions",Integer.class));
         assertEquals(0L,resolver.resolve("user_badge").remaining());
         assertFalse(resolver.resolve("user_badge").canCreate());
+    }
+
+    private static final LocalDateTime RENEWAL_START = LocalDateTime.of(2027, 1, 15, 0, 0);
+
+    private RenewalFixture annualRenewal(String outcome) throws Exception {
+        var f = new RenewalFixture(false);
+        ReflectionTestUtils.setField(f.service, "studyPaymentEvents",
+                mock(com.studyagent.infra.mapper.StripeWebhookEventMapper.class));
+        ReflectionTestUtils.setField(f.service, "paymentRecoveryAccessService", mock(PaymentRecoveryAccessService.class));
+        var user = f.current;
+        user.setPlanCode("basic_yearly");
+        user.setTier("basic");
+        user.setCancelAtPeriodEnd(false);
+        user.setCurrentPeriodStart(RENEWAL_START.minusYears(1));
+        user.setCurrentPeriodEnd(RENEWAL_START);
+        user.setQuotaPeriodStart(RENEWAL_START.minusMonths(1));
+        user.setQuotaPeriodEnd(RENEWAL_START);
+        user.setQuotaPeriodTimeZone("UTC");
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(user);
+        org.mockito.Mockito.lenient().when(userSubscriptionMapper.selectByUser("user_1")).thenReturn(user);
+        org.mockito.Mockito.lenient().when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
+
+        var target = plan("basic_yearly", "basic", "year", 10999);
+        target.setAssignmentQuota(3L);
+        target.setAllowedOutputTypes("[]");
+        target.setCurrency("sgd");
+        target.setStripePriceId("price_basic_yearly");
+        org.mockito.Mockito.lenient().when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(target);
+        var remote = f.remote;
+        remote.setCurrentPeriodStart(RENEWAL_START.toEpochSecond(ZoneOffset.UTC));
+        remote.setCurrentPeriodEnd(RENEWAL_START.plusYears(1).toEpochSecond(ZoneOffset.UTC));
+        remote.setCurrency("sgd");
+        var price = remote.getItems().getData().get(0).getPrice();
+        price.setId(target.getStripePriceId());
+        price.getRecurring().setInterval("year");
+        price.getRecurring().setIntervalCount(1L);
+        var bill = f.invoice;
+        bill.setCurrency("sgd");
+        var line = bill.getLines().getData().get(0);
+        line.setPrice(price);
+        line.getPeriod().setStart(remote.getCurrentPeriodStart());
+        line.getPeriod().setEnd(remote.getCurrentPeriodEnd());
+        if (!"draft".equals(outcome)) {
+            bill.setStatus("open");
+            bill.setAttempted(true);
+            bill.setAttemptCount(1L);
+            var pi = new com.stripe.model.PaymentIntent();
+            pi.setId("pi_due");
+            pi.setStatus("processing");
+            pi.setAmountReceived(0L);
+            bill.setPaymentIntent(pi.getId());
+            f.service.paymentIntentsById.put(pi.getId(), pi);
+            switch (outcome) {
+                case "partial" -> {
+                    bill.setAmountPaid(1000L);
+                    bill.setAmountRemaining(9999L);
+                }
+                case "paid" -> {
+                    bill.setPaid(true);
+                    bill.setStatus("paid");
+                    bill.setAmountPaid(10999L);
+                    bill.setAmountRemaining(0L);
+                    pi.setStatus("succeeded");
+                    pi.setAmountReceived(10999L);
+                    pi.setCustomer("cus_due");
+                    pi.setCurrency("sgd");
+                }
+                case "past_due" -> {
+                    remote.setStatus("past_due");
+                    pi.setStatus("requires_payment_method");
+                }
+                case "processing" -> { }
+                default -> throw new AssertionError(outcome);
+            }
+        }
+        return f;
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"processing", "partial", "paid", "draft", "past_due"})
+    void annualStopDoesNotGrantUnsettledRenewal(String outcome) throws Exception {
+        var f = annualRenewal(outcome);
+        var clock = mock(RecoveryTestClockSupport.class);
+        when(clock.localTime("user_1", "sub_due", "cus_due"))
+                .thenReturn(RENEWAL_START.plusMinutes(20).toInstant(ZoneOffset.UTC));
+        var recovery = mock(PaymentRecoveryAccessService.class);
+        ReflectionTestUtils.setField(f.service, "paymentRecoveryAccessService", recovery);
+        var pass = mock(SimulationPassService.class);
+        when(pass.access("user_1", true)).thenReturn(new SimulationPassService.Access(
+                false, false, false, "simulation_lab_7d", null, 199, "usd", 7, false));
+        var sim = new SimulationEntitlementService(f.service, pass, mock(SimulationTrialGrantService.class),
+                recovery, mock(org.springframework.jdbc.core.JdbcTemplate.class));
+        ReflectionTestUtils.setField(sim, "testClock", clock);
+        assertFalse(sim.resolve("user_1").canCreate());
+
+        var after = f.service.cancelAtPeriodEnd("user_1", "sub_due");
+        if ("draft".equals(outcome)) {
+            assertEquals("free", after.getStatus());
+            assertNull(after.getStripeSubscriptionId());
+            return;
+        }
+        assertTrue(after.getCancelAtPeriodEnd());
+        if ("past_due".equals(outcome)) {
+            assertFalse(after.getCanConsumePaidEntitlements());
+            assertFalse(f.service.isPaidMember("user_1"));
+            return;
+        }
+
+        var balances = mock(UserAiQuotaMapper.class);
+        var ledgers = mock(QuotaLedgerMapper.class);
+        var row = new UserAiQuotaEntity();
+        row.setId(42L);
+        row.setClerkUserId("user_1");
+        row.setFeatureCode("task_create");
+        row.setVersion(1);
+        row.setPlanPeriodStart(RENEWAL_START.minusMonths(1).plusHours(8));
+        row.setPlanPeriodEnd(RENEWAL_START.plusHours(8));
+        row.setFreeBalance(0L);
+        row.setPlanBalance(0L);
+        row.setPaidBalance(0L);
+        when(balances.selectOne(any(Wrapper.class))).thenReturn(row);
+        org.mockito.Mockito.lenient().when(balances.update(isNull(), any(Wrapper.class))).thenReturn(1);
+        org.mockito.Mockito.lenient().when(balances.updateById(any(UserAiQuotaEntity.class))).thenReturn(1);
+        org.mockito.Mockito.lenient().when(ledgers.insert(any(QuotaLedgerEntity.class))).thenReturn(1);
+        var quota = new PlanQuotaServiceImpl(subscriptionPlanMapper, mock(AiFeatureDefsMapper.class),
+                balances, ledgers, userSubscriptionMapper);
+        ReflectionTestUtils.setField(quota, "paymentRecoveryAccessService", recovery);
+        ReflectionTestUtils.setField(quota, "recoveryTestClockSupport", clock);
+        var eligibility = sim.resolve("user_1");
+        quota.refreshPlanQuotaIfNeeded("user_1", "task_create");
+        if ("paid".equals(outcome)) {
+            assertTrue(eligibility.canCreate());
+            assertEquals(3L, eligibility.remaining());
+            assertEquals(RENEWAL_START.plusHours(8), eligibility.periodStart());
+            assertEquals(RENEWAL_START.plusMonths(1).plusHours(8), eligibility.periodEnd());
+            assertEquals(RENEWAL_START.plusYears(1), f.current.getCurrentPeriodEnd());
+            assertEquals(3L, row.getPlanBalance());
+            var captor = ArgumentCaptor.forClass(QuotaLedgerEntity.class);
+            verify(ledgers).insert(captor.capture());
+            assertEquals("plan_refresh", captor.getValue().getLedgerType());
+        } else {
+            org.junit.jupiter.api.Assertions.assertAll(
+                    () -> assertFalse(eligibility.canCreate()),
+                    () -> assertEquals(0L, eligibility.remaining()),
+                    () -> assertEquals(0L, row.getPlanBalance()),
+                    () -> assertEquals(RENEWAL_START, f.current.getCurrentPeriodEnd()),
+                    () -> assertEquals(RENEWAL_START.minusYears(1), f.current.getCurrentPeriodStart()),
+                    () -> assertNull(row.getPlanPeriodEnd()));
+            var expired = ArgumentCaptor.forClass(QuotaLedgerEntity.class);
+            verify(ledgers).insert(expired.capture());
+            assertEquals("plan_expired", expired.getValue().getLedgerType());
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"already_stopped", "resume", "cross", "missing",
+            "foreign", "wrong_period", "amount_remaining", "manual", "old_valid", "lost_reply",
+            "processing_payment", "short_payment", "review", "refund", "dispute", "missing_payment", "payment_timeout"})
+    void changingPreferenceCannotExtendUnverifiedPeriod(String scenario) throws Exception {
+        var f = annualRenewal(switch (scenario) {
+            case "foreign", "wrong_period", "amount_remaining", "manual", "processing_payment",
+                    "short_payment", "review", "refund", "dispute", "missing_payment", "payment_timeout" -> "paid";
+            default -> "processing";
+        });
+        switch (scenario) {
+            case "already_stopped" -> f.remote.setCancelAtPeriodEnd(true);
+            case "resume" -> {
+                f.current.setCancelAtPeriodEnd(true);
+                f.remote.setCancelAtPeriodEnd(true);
+            }
+            case "cross" -> {
+                f.remote.setLatestInvoice((String) null);
+                f.crossBoundary = true;
+            }
+            case "missing" -> f.remote.setLatestInvoice((String) null);
+            case "foreign" -> f.invoice.setSubscription("sub_other");
+            case "wrong_period" -> f.invoice.getLines().getData().get(0).getPeriod()
+                    .setEnd(f.remote.getCurrentPeriodEnd() - 1);
+            case "amount_remaining" -> f.invoice.setAmountRemaining(1L);
+            case "manual" -> f.invoice.setPaidOutOfBand(true);
+            case "processing_payment" -> f.service.paymentIntentsById.get("pi_due").setStatus("processing");
+            case "short_payment" -> f.service.paymentIntentsById.get("pi_due").setAmountReceived(1000L);
+            case "missing_payment" -> f.service.paymentIntentsById.clear();
+            case "payment_timeout" -> f.paymentReadTimeout = true;
+            case "review" -> {
+                var order = new RechargeOrderEntity();
+                order.setStatus("review_required");
+                order.setStripeSubscriptionId("sub_due");
+                order.setClerkUserId("user_1");
+                when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(order);
+            }
+            case "refund", "dispute" -> {
+                var events = mock(com.studyagent.infra.mapper.StripeWebhookEventMapper.class);
+                ReflectionTestUtils.setField(f.service, "studyPaymentEvents", events);
+                if ("refund".equals(scenario)) when(events.hasInvoiceRefund("in_due", "pi_due")).thenReturn(true);
+                else when(events.hasPaymentDispute("pi_due")).thenReturn(true);
+            }
+            case "old_valid" -> {
+                f.current.setCurrentPeriodStart(RENEWAL_START.minusYears(1).plusDays(1));
+                f.current.setCurrentPeriodEnd(RENEWAL_START.plusDays(1));
+            }
+            case "lost_reply" -> {
+                f.losePreferenceResponse = true;
+                assertThrows(BillingDomainException.class, () -> f.service.cancelAtPeriodEnd("user_1", "sub_due"));
+                f.losePreferenceResponse = false;
+            }
+        }
+        var previousEnd = f.current.getCurrentPeriodEnd();
+        var previousStart = f.current.getCurrentPeriodStart();
+        boolean resume = "resume".equals(scenario);
+        if (resume) f.service.resumeSubscription("user_1", "sub_due");
+        else f.service.cancelAtPeriodEnd("user_1", "sub_due");
+        assertEquals(!resume, f.current.getCancelAtPeriodEnd());
+        assertEquals(!resume, f.remote.getCancelAtPeriodEnd());
+        assertEquals(previousStart, f.current.getCurrentPeriodStart());
+        assertEquals(previousEnd, f.current.getCurrentPeriodEnd());
+        assertEquals("UTC", f.current.getCurrentPeriodTimeZone());
+        assertEquals("already_stopped".equals(scenario) ? 0 : 1, f.updates);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"processing", "partial", "paid"})
+    void preferenceCannotReactivateUnpaidYearAlreadyMirroredAsPastDue(String outcome) throws Exception {
+        var f = annualRenewal(outcome);
+        f.current.setStatus("past_due");
+        f.current.setCurrentPeriodStart(RENEWAL_START);
+        f.current.setCurrentPeriodEnd(RENEWAL_START.plusYears(1));
+        var result = f.service.cancelAtPeriodEnd("user_1", "sub_due");
+        assertTrue(result.getCancelAtPeriodEnd());
+        assertEquals("paid".equals(outcome), result.getCanConsumePaidEntitlements());
+        assertEquals("paid".equals(outcome) ? "active" : "past_due", f.current.getStatus());
+    }
+
+    @Test
+    void stoppedAnnualRenewalStaysRestrictedAfterFailureAndRecoveryTakeover() throws Exception {
+        var f = annualRenewal("processing");
+        assertTrue(f.service.cancelAtPeriodEnd("user_1", "sub_due").getCancelAtPeriodEnd());
+        // The failure handler now owns this invoice. A repeated stop must use its durable action.
+        f.current.setStatus("past_due");
+        f.current.setPaymentRecoveryId(91L);
+        var summary = new com.studyagent.service.domain.billing.PaymentRecoverySummary("91", "OPEN_MANUAL", true,
+                "basic", "basic_yearly", 10999L, 0L, 10999L, "sgd", null, null, null, List.of(), "PENDING", null, null);
+        var resolver = mock(PaymentRecoveryAccessService.class);
+        when(resolver.resolve("user_1", "sub_due")).thenReturn(
+                new com.studyagent.service.domain.billing.PaymentRecoveryAccess(true, false, null, null, summary));
+        var coordinator = mock(SubscriptionPaymentRecoveryService.class);
+        ReflectionTestUtils.setField(f.service, "paymentRecoveryAccessService", resolver);
+        ReflectionTestUtils.setField(f.service, "paymentRecoveryService", coordinator);
+        var result = f.service.cancelAtPeriodEnd("user_1", "sub_due");
+        verify(coordinator).setCancellationPreference("user_1", 91L, true);
+        assertFalse(result.getCanConsumePaidEntitlements());
+        assertFalse(result.getCanRefreshPlan());
+        assertTrue(result.getCancelAtPeriodEnd());
+        assertEquals(RENEWAL_START, f.current.getCurrentPeriodEnd());
+        assertEquals(1, f.updates);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"paid", "partial"})
+    void resumeAcrossInvoiceChangeRechecksNewInvoice(String outcome) throws Exception {
+        var f = annualRenewal(outcome);
+        f.current.setCancelAtPeriodEnd(true);
+        f.remote.setCancelAtPeriodEnd(true);
+        f.remote.setLatestInvoice((String) null);
+        f.crossBoundary = true;
+        var result = f.service.resumeSubscription("user_1", "sub_due");
+        assertFalse(result.getCancelAtPeriodEnd());
+        assertEquals("paid".equals(outcome) ? RENEWAL_START.plusYears(1) : RENEWAL_START,
+                f.current.getCurrentPeriodEnd());
     }
 }

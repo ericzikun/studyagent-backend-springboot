@@ -5548,7 +5548,8 @@ class SubscriptionPaymentRecoveryMysqlIT {
         "projection_initial,customer.subscription.created","projection_open,customer.subscription.updated",
         "projection_partial,customer.subscription.updated","projection_draft,customer.subscription.updated",
         "projection_zero,customer.subscription.updated","projection_credit,customer.subscription.updated",
-        "projection_missing,customer.subscription.updated"
+        "projection_missing,customer.subscription.updated",
+        "projection_stop_open,customer.subscription.updated","projection_stop_partial,customer.subscription.updated"
     })
     void renewalOrdering(String scenario,String type) throws Exception {
         var fixture = new StripeBillingWebhookServiceTest();

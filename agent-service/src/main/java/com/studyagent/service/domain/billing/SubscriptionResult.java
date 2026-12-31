@@ -32,6 +32,9 @@ public class SubscriptionResult {
     private String stripeScheduleId;
     private LocalDateTime currentPeriodStart;
     private LocalDateTime currentPeriodEnd;
+    /** Internal calendar for rolling annual allowances. API timestamps are already in app time. */
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private java.time.ZoneId quotaCalendarZone;
     private LocalDateTime quotaPeriodStart;
     private LocalDateTime quotaPeriodEnd;
     private Boolean cancelAtPeriodEnd;

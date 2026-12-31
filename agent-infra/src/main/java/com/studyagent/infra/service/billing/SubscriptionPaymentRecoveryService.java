@@ -2515,7 +2515,28 @@ public class SubscriptionPaymentRecoveryService {
             }
             return registerPreference(u, r, cancel, snapshot.subscription());
         });
-        dispatchPreference(actionId);
+        if (actionId != null) {
+            dispatchPreference(actionId);
+            return;
+        }
+        // No dispatch means there is no new write receipt. A schedule could have
+        // committed on Stripe while its local transaction rolled back. Re-read
+        // outside both locks and never install the pre-lock snapshot locally.
+        try {
+            var fresh = stripe.readInvoice(root.getStripeInvoiceId());
+            Subscription observed = fresh == null ? null : fresh.subscription();
+            if (observed == null || !root.getStripeSubscriptionId().equals(observed.getId())
+                    || !Objects.equals(snapshot.subscription().getCustomer(), observed.getCustomer())
+                    || observed.getSchedule() != null || "canceled".equals(observed.getStatus())
+                    || !Objects.equals(snapshot.subscription().getLatestInvoice(), observed.getLatestInvoice())
+                    || !Objects.equals(snapshot.subscription().getCurrentPeriodEnd(), observed.getCurrentPeriodEnd())
+                    || !Boolean.valueOf(cancel).equals(observed.getCancelAtPeriodEnd())
+                    || !Objects.equals(snapshot.subscription().getCancelAt(), observed.getCancelAt())
+                    || !cancel && !BillingPricingService.canResumeWithoutSchedule(observed))
+                throw pendingCancellation();
+        } catch (PaymentRecoveryReadException unavailable) {
+            throw pendingCancellation();
+        }
     }
 
     private Long registerPreference(UserSubscriptionEntity u, SubscriptionPaymentRecoveryEntity r,
@@ -2528,7 +2549,15 @@ public class SubscriptionPaymentRecoveryService {
                     || remote == null && "SUCCEEDED".equals(existing.getStatus()) && Boolean.TRUE.equals(u.getCancelAtPeriodEnd())))return existing.getId();
         }
         boolean olderPending=actions.selectByRecovery(r.getId()).stream().anyMatch(a->"SET_CANCEL_PREFERENCE".equals(a.getActionType()) && Set.of("READY","DISPATCHING","UNKNOWN","REVIEW").contains(a.getStatus()));
-        if(remote != null && !olderPending && Boolean.valueOf(cancel).equals(remote.getCancelAtPeriodEnd())){u.setCancelAtPeriodEnd(cancel);saveRecoveryUser(u);return null;}
+        // The provider read preceded the member lock. An opposite intent may
+        // already have finished, so absence of pending actions alone is insufficient.
+        boolean sameIntent = prior == null || (prior.has("requested") && prior.get("requested").getAsBoolean() == cancel);
+        if (remote != null && !olderPending && sameIntent
+                && Objects.equals(r.getStripeSubscriptionId(), remote.getId())
+                && Boolean.valueOf(cancel).equals(remote.getCancelAtPeriodEnd())
+                && cancel == Boolean.TRUE.equals(u.getCancelAtPeriodEnd())) {
+            return null;
+        }
         String key="recovery:"+r.getId()+":cancel-preference:"+UUID.randomUUID();
         var intent=new JsonObject();intent.addProperty("action_key",key);intent.addProperty("requested",cancel);intent.addProperty("requested_at",Instant.now().toString());
         saved.add("cancellation_intent",intent);r.setContractSnapshot(saved.toString());

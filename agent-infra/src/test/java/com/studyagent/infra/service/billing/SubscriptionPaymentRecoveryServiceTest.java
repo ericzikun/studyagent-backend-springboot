@@ -4232,4 +4232,63 @@ class SubscriptionPaymentRecoveryServiceTest {
         assertEquals("sub_new",u.getStripeSubscriptionId());
         assertEquals(newCancel,u.getCancelAtPeriodEnd(),"Replacement retained cancellation from old subscription");
     }
+
+    @Test void staleReadCannotConfirmStopAfterConcurrentResume() {
+        var f=paidPreferenceFixture("month");
+        var user=users.selectByUser("user");
+        user.setCancelAtPeriodEnd(true);
+        var snap=f.snapshot();
+        snap.subscription().setCancelAtPeriodEnd(true);
+        snap.subscription().setCancelAt(snap.subscription().getCurrentPeriodEnd());
+        snap.subscription().setLatestInvoice("in_old");
+        var old=ApiResource.GSON.fromJson(ApiResource.GSON.toJson(snap.subscription()),Subscription.class);
+        var stale=new SubscriptionRecoveryStripeGateway.Snapshot(snap.invoice(),old,snap.schedule(),snap.lines(),snap.paymentIntent(),snap.charge(),snap.businessNow());
+        when(stripe.execute(any())).thenAnswer(call->{
+            SubscriptionRecoveryActionEntity action = call.getArgument(0);
+            boolean stop = Boolean.TRUE.equals(SubscriptionRecoveryStripeGateway.thaw(action.getPayloadJson()).get("cancel_at_period_end"));
+            snap.subscription().setCancelAtPeriodEnd(stop);
+            snap.subscription().setCancelAt(stop ? snap.subscription().getCurrentPeriodEnd() : null);
+            return new SubscriptionRecoveryStripeGateway.WriteResult("SUCCEEDED","req_resume",null,snap.subscription());
+        });
+        var delayed=new java.util.concurrent.atomic.AtomicBoolean(true);
+        when(stripe.readInvoice("in_old")).thenAnswer(call->{
+            if(delayed.getAndSet(false)){
+                service.resumeRenewal("user",1L,"sub_old");
+                assertFalse(user.getCancelAtPeriodEnd());
+                assertFalse(snap.subscription().getCancelAtPeriodEnd());
+                return stale;
+            }
+            return snap;
+        });
+        service.setCancellationPreference("user",1L,true);
+        assertTrue(user.getCancelAtPeriodEnd());
+        assertTrue(snap.subscription().getCancelAtPeriodEnd());
+        var only=f.ledger().stream().filter(a->"SET_CANCEL_PREFERENCE".equals(a.getActionType())).toList();
+        assertEquals(2,only.size()); assertEquals("SUCCEEDED",only.get(0).getStatus());
+        assertEquals(false,SubscriptionRecoveryStripeGateway.thaw(only.get(0).getPayloadJson()).get("cancel_at_period_end"));
+        assertEquals(true,SubscriptionRecoveryStripeGateway.thaw(only.get(1).getPayloadJson()).get("cancel_at_period_end"));
+        assertEquals("SUCCEEDED",only.get(1).getStatus());
+        verify(stripe,times(2)).execute(any());
+        var projection=new PaymentRecoveryAccessServiceImpl(users,recoveries,actions,replacements);
+        var summary=projection.resolve("user","sub_old").summary();
+        assertNotNull(summary); assertFalse(summary.cancellationPending());
+        service.reconcile(1L);
+        assertTrue(user.getCancelAtPeriodEnd());
+    }
+
+    @Test void paidStopMustRecheckIfAnotherScheduleOnlyCommittedRemotely() {
+        var fixture = paidPreferenceFixture("month");
+        var stale = fixture.snapshot();
+        stale.subscription().setCancelAtPeriodEnd(true);
+        stale.subscription().setCancelAt(stale.subscription().getCurrentPeriodEnd());
+        users.selectByUser("user").setCancelAtPeriodEnd(true);
+        var latest = paidSnapshot();
+        latest.subscription().setCancelAtPeriodEnd(false);
+        latest.subscription().setSchedule("sched_later");
+        when(stripe.readInvoice("in_old")).thenReturn(stale, latest);
+        var failure = assertThrows(BillingDomainException.class,
+                () -> service.setCancellationPreference("user", 1L, true));
+        assertEquals("PAYMENT_PROCESSING", failure.getCode());
+        verify(stripe, never()).execute(any());
+    }
 }

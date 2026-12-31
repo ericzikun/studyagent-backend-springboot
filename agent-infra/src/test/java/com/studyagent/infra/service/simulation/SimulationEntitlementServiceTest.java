@@ -63,22 +63,22 @@ class SimulationEntitlementServiceTest {
     }
 
     @Test
-    void memberUsageCountsAgainstStoredUtcPeriodBounds() {
-        LocalDateTime startUtc = LocalDateTime.of(2026, 11, 22, 9, 17, 26);
-        LocalDateTime endUtc = startUtc.plusMonths(1);
+    void memberUsageCountsAgainstSessionStorageBounds() {
+        LocalDateTime sessionStart = LocalDateTime.now().minusDays(2);
+        LocalDateTime sessionEnd = sessionStart.plusMonths(1);
         when(billing.isPaidMember("member")).thenReturn(true);
         when(billing.getEffectivePlanOrFree("member")).thenReturn(
                 BillingPlan.builder().assignmentQuota(3L).build());
         when(billing.getCurrentSubscription("member")).thenReturn(
                 SubscriptionResult.builder()
                         .planCode("pro_monthly")
-                        .quotaPeriodStart(startUtc)
-                        .quotaPeriodEnd(endUtc)
+                        .quotaPeriodStart(sessionStart.atZone(java.time.ZoneId.systemDefault()).withZoneSameInstant(com.studyagent.common.datetime.DateTimeFormats.APP_ZONE).toLocalDateTime())
+                        .quotaPeriodEnd(sessionEnd.atZone(java.time.ZoneId.systemDefault()).withZoneSameInstant(com.studyagent.common.datetime.DateTimeFormats.APP_ZONE).toLocalDateTime())
                         .build());
-        // main's SubscriptionResult exposes the stored UTC wall clock directly.
+        // Subscription API times are in Shanghai. Session creation uses the JVM clock.
         when(jdbcTemplate.queryForObject(
                 anyString(), eq(Long.class), eq("member"),
-                eq(startUtc), eq(endUtc)))
+                eq(sessionStart), eq(sessionEnd)))
                 .thenReturn(3L);
 
         SimulationEntitlementService.Entitlement entitlement = service.resolve("member");
@@ -101,7 +101,7 @@ class SimulationEntitlementServiceTest {
 
     @Test
     void memberQuotaFollowsAssignmentQuotaAndPeriodUsage() {
-        LocalDateTime start = LocalDateTime.of(2026, 11, 1, 0, 0);
+        LocalDateTime start = com.studyagent.common.datetime.DateTimeFormats.now().minusDays(2);
         LocalDateTime end = start.plusMonths(1);
         when(billing.isPaidMember("member")).thenReturn(true);
         when(billing.getEffectivePlanOrFree("member")).thenReturn(
@@ -156,7 +156,7 @@ class SimulationEntitlementServiceTest {
 
     @Test
     void membershipSupersedesAnExhaustedActivePass() {
-        LocalDateTime start = LocalDateTime.of(2026, 11, 1, 0, 0);
+        LocalDateTime start = com.studyagent.common.datetime.DateTimeFormats.now().minusDays(2);
         LocalDateTime end = start.plusMonths(1);
         when(billing.isPaidMember("member_with_pass")).thenReturn(true);
         when(billing.getEffectivePlanOrFree("member_with_pass")).thenReturn(
@@ -278,5 +278,38 @@ class SimulationEntitlementServiceTest {
 
         assertTrue(entitlement.canCreate());
         assertEquals(SimulationEntitlementService.ENTITLEMENT_ADMIN, entitlement.entitlement());
+    }
+
+    @Test
+    void simulationUsesCurrentAllowanceMonthWithinAPaidYear() {
+        var start = com.studyagent.common.datetime.DateTimeFormats.today().withDayOfMonth(1).minusMonths(2).atStartOfDay();
+        when(billing.isPaidMember("annual")).thenReturn(true);
+        when(billing.getEffectivePlanOrFree("annual")).thenReturn(
+                BillingPlan.builder().billingInterval("year").assignmentQuota(3L).build());
+        when(billing.getCurrentSubscription("annual")).thenReturn(SubscriptionResult.builder()
+                .planCode("basic_yearly").currentPeriodStart(start).currentPeriodEnd(start.plusYears(1))
+                .quotaPeriodStart(start).quotaPeriodEnd(start.plusMonths(1)).build());
+        var result = service.resolve("annual");
+        assertTrue(result.canCreate());
+        assertEquals(start.plusMonths(1).plusMonths(1), result.periodStart());
+        org.mockito.Mockito.verify(jdbcTemplate).queryForObject(anyString(), eq(Long.class), eq("annual"),
+                eq(result.periodStart().atZone(com.studyagent.common.datetime.DateTimeFormats.APP_ZONE).withZoneSameInstant(java.time.ZoneId.systemDefault()).toLocalDateTime()),
+                eq(result.periodEnd().atZone(com.studyagent.common.datetime.DateTimeFormats.APP_ZONE).withZoneSameInstant(java.time.ZoneId.systemDefault()).toLocalDateTime()));
+    }
+
+    @Test
+    void expiredMembershipCannotHideASeparateValidPass() {
+        var now = com.studyagent.common.datetime.DateTimeFormats.now();
+        when(billing.isPaidMember("expired")).thenReturn(true);
+        when(billing.getCurrentSubscription("expired")).thenReturn(SubscriptionResult.builder()
+                .planCode("basic_monthly").currentPeriodStart(now.minusMonths(1)).currentPeriodEnd(now.minusMinutes(1))
+                .quotaPeriodStart(now.minusMonths(1)).quotaPeriodEnd(now.plusHours(7)).build());
+        when(passService.hasActivePass("expired")).thenReturn(true);
+        when(passService.access("expired",true)).thenReturn(new SimulationPassService.Access(
+                true, false, false, "simulation_lab_7d", now.plusDays(3), 199, "usd", 7, true));
+        var result = service.resolve("expired");
+        assertEquals(SimulationEntitlementService.ENTITLEMENT_PASS, result.entitlement());
+        assertTrue(result.canCreate());
+        assertFalse(result.membershipIncluded());
     }
 }

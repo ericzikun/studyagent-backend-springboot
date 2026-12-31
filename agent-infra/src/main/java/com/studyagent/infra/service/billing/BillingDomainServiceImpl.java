@@ -3112,7 +3112,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         UpgradeChargeQuote quote = UpgradeChargeCalculator.quoteFromUtc(currentPlan, targetPlan,
                 quotaStart, LocalDateTime.ofInstant(current.getCurrentPeriodEnd().atZone(zone).toInstant(), ZoneOffset.UTC),
                 LocalDateTime.now(ZoneOffset.UTC), basis.netPaidCents(), basis.sourceInvoiceId(), basis.carriedCreditCents(),
-                BillingPeriodTimes.quotaZone(current, zone));
+                AnnualQuotaWindow.calendar(current, BillingPeriodTimes.quotaZone(current, zone)));
         return quote.toBuilder()
                 .sourceType(basis.sourceType())
                 .sourceOrderNo(basis.sourceOrderNo())
@@ -4003,6 +4003,11 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 return resumeIntroTrial(current, subscription);
             }
             if (!cancel) {
+                // Consent to resume the displayed contract never authorizes dropping
+                // a newer plan reservation, even on that very same subscription.
+                if (hasText(current.getStripeScheduleId()) || hasText(subscription.getSchedule())
+                        || hasText(current.getPendingPlanCode()) || current.getPendingEffectiveAt() != null)
+                    throw changedSubscription();
                 requireStandardRenewalPrice(subscription);
                 // Even an already-renewing subscription can have an interrupted cancellation.
                 if (renewalTasks != null && checkedInvoice != null)
@@ -4011,20 +4016,17 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             String scheduleId = firstNonBlank(current.getStripeScheduleId(), subscription.getSchedule());
             boolean shouldClearPendingScheduleState =
                     shouldClearPendingScheduleStateBeforeCancellation(cancel, scheduleId, current);
-            if (scheduleId != null) {
-                if (cancel && hasText(subscription.getSchedule()) && isWeeklyPrice(subscription)) {
+            if (cancel && scheduleId != null) {
+                if (hasText(subscription.getSchedule()) && isWeeklyPrice(subscription)) {
                     secureTrialEndBeforeRelease(current, subscription);
                 } else {
-                    if (cancel && hasText(subscription.getSchedule())) requireStandardRenewalPrice(subscription);
-                    if (cancel) releaseScheduleIfReusable(scheduleId);
-                    else releaseResumeSchedule(scheduleId, subscription);
+                    if (hasText(subscription.getSchedule())) requireStandardRenewalPrice(subscription);
+                    releaseScheduleIfReusable(scheduleId);
                 }
                 subscription = retrieveStripeSubscription(current.getStripeSubscriptionId());
-                verifyResumeTarget(cancel, expected, subscription);
                 if (!Objects.equals(checkedInvoice, subscription.getLatestInvoice())
-                        && UnattemptedRenewal.cancelIfDue(this, current, subscription, cancel)) return toResult(current);
+                        && UnattemptedRenewal.cancelIfDue(this, current, subscription, true)) return toResult(current);
                 checkedInvoice = subscription.getLatestInvoice();
-                if (!cancel) requireStandardRenewalPrice(subscription);
             }
             if (canSkipCancellationUpdate(subscription.getCancelAtPeriodEnd(), cancel,
                     shouldClearPendingScheduleState ? null : current.getStripeScheduleId(), subscription.getSchedule())) {
@@ -4080,13 +4082,28 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     private void secureTrialEndBeforeRelease(UserSubscriptionEntity current, Subscription sub) throws StripeException {
         String id = sub.getSchedule();
         SubscriptionSchedule schedule = retrieveStripeSubscriptionSchedule(id);
+        var params = trialStopParams(current, sub, schedule, resolveBusinessNowEpoch(sub), null);
+        if (params != null) {
+            schedule = updateStripeSubscriptionSchedule(schedule, params, RequestOptions.builder()
+                    .setIdempotencyKey("intro-cancel:" + id + ":" + sub.getCurrentPeriodEnd()).build());
+        }
+        verifyTrialStop(sub, schedule, retrieveStripeSubscription(sub.getId()));
+        releaseStripeSubscriptionSchedule(schedule, SubscriptionScheduleReleaseParams.builder()
+                .setPreserveCancelDate(true).build());
+    }
+
+    static final String UPGRADE_TRIAL_STOP = "upgrade_trial_stop";
+
+    static SubscriptionScheduleUpdateParams trialStopParams(UserSubscriptionEntity current, Subscription sub,
+            SubscriptionSchedule schedule, long now, String upgradeMarker) {
+        String id = sub.getSchedule();
         var item = requireSingleSubscriptionItem(sub);
         Long start = sub.getCurrentPeriodStart();
         Long end = sub.getCurrentPeriodEnd();
         var metadata = schedule == null ? null : schedule.getMetadata();
         if (schedule == null || !id.equals(schedule.getId()) || !"active".equals(schedule.getStatus())
                 || !current.getStripeSubscriptionId().equals(sub.getId()) || !sub.getId().equals(schedule.getSubscription())
-                || start == null || end == null || start >= end || end <= resolveBusinessNowEpoch(sub)
+                || start == null || end == null || start >= end || end <= now
                 || metadata == null || !current.getClerkUserId().equals(metadata.get("clerk_user_id"))
                 || !IntroTrialPlans.SCHEDULE_CHANGE_TYPE_INTRO_CONVERSION.equals(metadata.get("change_type"))
                 || schedule.getPhases() == null || schedule.getPhases().isEmpty()
@@ -4102,21 +4119,32 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 throw new BillingDomainException("STRIPE_ERROR", "Cannot confirm current trial phase");
             }
             validateCurrentPhaseShape(phase, expected.priceId(), 1L, currency);
+            var phaseParams = SubscriptionScheduleUpdateParams.Phase.builder()
+                    .setStartDate(start).setEndDate(end).setCurrency(currency)
+                    .setProrationBehavior(SubscriptionScheduleUpdateParams.Phase.ProrationBehavior.NONE)
+                    .addItem(SubscriptionScheduleUpdateParams.Phase.Item.builder()
+                            .setPrice(expected.priceId()).setQuantity(1L).build());
             var params = SubscriptionScheduleUpdateParams.builder()
                     .setEndBehavior(SubscriptionScheduleUpdateParams.EndBehavior.CANCEL)
-                    .putMetadata(INTRO_CANCEL_SCHEDULE, id)
                     .putMetadata("clerk_user_id", current.getClerkUserId())
                     .putMetadata("change_type", IntroTrialPlans.SCHEDULE_CHANGE_TYPE_INTRO_CONVERSION)
-                    .setProrationBehavior(SubscriptionScheduleUpdateParams.ProrationBehavior.NONE)
-                    .addPhase(SubscriptionScheduleUpdateParams.Phase.builder()
-                            .setStartDate(start).setEndDate(end).setCurrency(currency)
-                            .setProrationBehavior(SubscriptionScheduleUpdateParams.Phase.ProrationBehavior.NONE)
-                            .addItem(SubscriptionScheduleUpdateParams.Phase.Item.builder()
-                                    .setPrice(expected.priceId()).setQuantity(1L).build()).build()).build();
-            schedule = updateStripeSubscriptionSchedule(schedule, params, RequestOptions.builder()
-                    .setIdempotencyKey("intro-cancel:" + id + ":" + end).build());
+                    .setProrationBehavior(SubscriptionScheduleUpdateParams.ProrationBehavior.NONE);
+            if (upgradeMarker == null) {
+                params.putMetadata(INTRO_CANCEL_SCHEDULE, id);
+            } else {
+                params.putMetadata(UPGRADE_TRIAL_STOP, upgradeMarker);
+                phaseParams.putMetadata(UPGRADE_TRIAL_STOP, upgradeMarker);
+            }
+            return params.addPhase(phaseParams.build()).build();
         }
-        Subscription confirmed = retrieveStripeSubscription(sub.getId());
+        return null;
+    }
+
+    static void verifyTrialStop(Subscription sub, SubscriptionSchedule schedule, Subscription confirmed) {
+        String id = sub.getSchedule();
+        Long end = sub.getCurrentPeriodEnd();
+        var expected = new DowngradeSource(sub.getCurrentPeriodStart(), end, null,
+                BillingPricingService.subscriptionCurrency(sub), requireSingleSubscriptionItem(sub).getPrice().getId(), 1L, schedule);
         if (schedule == null || !id.equals(schedule.getId()) || !sub.getId().equals(schedule.getSubscription())
                 || !"active".equals(schedule.getStatus()) || !"cancel".equals(schedule.getEndBehavior())
                 || !isUnconfiguredTrialPhase(schedule, expected) || confirmed == null
@@ -4125,8 +4153,6 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 || !expected.priceId().equals(requireSingleSubscriptionItem(confirmed).getPrice().getId())) {
             throw new BillingDomainException("STRIPE_ERROR", "Trial cancellation date not confirmed");
         }
-        releaseStripeSubscriptionSchedule(schedule, SubscriptionScheduleReleaseParams.builder()
-                .setPreserveCancelDate(true).build());
     }
 
     private static void requireStandardRenewalPrice(Subscription subscription) {
@@ -4226,7 +4252,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 "intro_resume_end", source.getCurrentPeriodEnd().toString());
     }
 
-    private boolean isUnconfiguredTrialPhase(SubscriptionSchedule schedule, DowngradeSource expected) {
+    private static boolean isUnconfiguredTrialPhase(SubscriptionSchedule schedule, DowngradeSource expected) {
         if (schedule.getPhases() == null || schedule.getPhases().size() != 1) return false;
         var phase = schedule.getPhases().get(0);
         return Objects.equals(expected.phaseStart(), phase.getStartDate()) && Objects.equals(expected.phaseEnd(), phase.getEndDate())
@@ -4372,7 +4398,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         return TestClock.retrieve(testClockId).getFrozenTime();
     }
 
-    private BillingDomainException downgradeConflict(String reason) {
+    private static BillingDomainException downgradeConflict(String reason) {
         return new BillingDomainException(
                 "SUBSCRIPTION_STATE_INVALID",
                 "Subscription downgrade requires review: " + reason);
@@ -4474,7 +4500,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 phaseStart, phaseEnd, preservedTrialEnd, currency, priceId, quantity, existingSchedule);
     }
 
-    private SubscriptionSchedule.Phase findSchedulePhase(
+    private static SubscriptionSchedule.Phase findSchedulePhase(
             List<SubscriptionSchedule.Phase> phases, Long start, Long end) {
         for (SubscriptionSchedule.Phase phase : phases) {
             if (Objects.equals(phase.getStartDate(), start) && Objects.equals(phase.getEndDate(), end)) {
@@ -4484,7 +4510,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         return null;
     }
 
-    private void validateCurrentPhaseShape(
+    private static void validateCurrentPhaseShape(
             SubscriptionSchedule.Phase phase, String priceId, long quantity, String currency) {
         if (phase.getItems() == null || phase.getItems().size() != 1) {
             throw downgradeConflict("current_phase_items_invalid");
@@ -4966,19 +4992,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 .build());
     }
 
-    private void releaseResumeSchedule(String id, Subscription subscription) throws StripeException {
-        // Releasing a schedule can remove its cancellation date. Check both sides first.
-        if (!id.equals(subscription.getSchedule())) throw changedSubscription();
-        var schedule = retrieveStripeSubscriptionSchedule(id);
-        if (schedule == null || !id.equals(schedule.getId())
-                || !subscription.getId().equals(schedule.getSubscription())
-                || !("active".equals(schedule.getStatus()) || "not_started".equals(schedule.getStatus())))
-            throw changedSubscription();
-        releaseStripeSubscriptionSchedule(schedule, SubscriptionScheduleReleaseParams.builder()
-                .setPreserveCancelDate(false).build());
-    }
-
-    private SubscriptionItem requireSingleSubscriptionItem(Subscription stripeSubscription) {
+    private static SubscriptionItem requireSingleSubscriptionItem(Subscription stripeSubscription) {
         if (stripeSubscription.getItems() == null
                 || stripeSubscription.getItems().getData() == null
                 || stripeSubscription.getItems().getData().size() != 1) {
@@ -6049,8 +6063,12 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 .stripeScheduleId(entity.getStripeScheduleId())
                 .currentPeriodStart(recovery.paidCycleValid() ? com.studyagent.common.datetime.DateTimeFormats.fromInstant(recovery.paidPeriodStart()) : subscriptionApiTime(entity.getCurrentPeriodStart(), entity.getCurrentPeriodTimeZone()))
                 .currentPeriodEnd(recovery.paidCycleValid() ? com.studyagent.common.datetime.DateTimeFormats.fromInstant(recovery.paidPeriodEnd()) : subscriptionApiTime(entity.getCurrentPeriodEnd(), entity.getCurrentPeriodTimeZone()))
-                .quotaPeriodStart(subscriptionApiTime(entity.getQuotaPeriodStart(), entity.getQuotaPeriodTimeZone()))
-                .quotaPeriodEnd(subscriptionApiTime(entity.getQuotaPeriodEnd(), entity.getQuotaPeriodTimeZone()))
+                .quotaCalendarZone(AnnualQuotaWindow.calendar(entity, BillingPeriodTimes.quotaZone(entity,
+                        BillingPeriodTimes.zoneOrNull(entity.getCurrentPeriodTimeZone()))))
+                .quotaPeriodStart(subscriptionApiTime(entity.getQuotaPeriodStart(),
+                        firstNonBlank(entity.getQuotaPeriodTimeZone(), entity.getCurrentPeriodTimeZone())))
+                .quotaPeriodEnd(subscriptionApiTime(entity.getQuotaPeriodEnd(),
+                        firstNonBlank(entity.getQuotaPeriodTimeZone(), entity.getCurrentPeriodTimeZone())))
                 .cancelAtPeriodEnd(Boolean.TRUE.equals(entity.getCancelAtPeriodEnd()))
                 .pendingPlanCode(entity.getPendingPlanCode())
                 .pendingEffectiveAt(entity.getPendingEffectiveAt())

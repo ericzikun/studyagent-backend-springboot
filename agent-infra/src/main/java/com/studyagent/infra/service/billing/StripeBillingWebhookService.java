@@ -2316,8 +2316,20 @@ public class StripeBillingWebhookService {
                 currentPlan = pricedWebhookPlan(requirePlan(order.getPlanCode()), currency);
                 targetPlan = pricedWebhookPlan(requirePlan(order.getTargetPlanCode()), currency);
             }
-            if (current != null) {
-                clearPaidTrialPendingConversionTarget(current);
+            boolean temporaryStop = false;
+            if (IntroTrialPlans.isIntroTrialPlanCode(current.getPlanCode())
+                    && !IntroTrialPlans.isOneTimeProTrialPlanCode(current.getPlanCode())) {
+                try {
+                    temporaryStop = protectPaidTrialSwitch(order, current, subscription, targetPlan);
+                } catch (BillingDomainException | TrialSwitchConflict conflict) {
+                    markManualUpgradeReviewRequired(order, "trial_upgrade_protection_unverified");
+                    return false;
+                }
+            } else {
+                if (BillingDomainServiceImpl.isWeeklyPrice(subscription)) {
+                    markManualUpgradeReviewRequired(order, "unmatched_weekly_upgrade_source");
+                    return false;
+                }
                 releasePendingScheduleIfPresent(current, subscription);
             }
 
@@ -2341,10 +2353,22 @@ public class StripeBillingWebhookService {
             Subscription updated = updateStripeSubscription(
                     subscription,
                     buildManualUpgradeUpdateParams(item, targetPlan, clerkUserId, order.getOrderNo(), strategy,
-                            shouldResumePaidUpgrade(order, subscription)),
+                            !temporaryStop && shouldResumePaidUpgrade(order, subscription), temporaryStop),
                     RequestOptions.builder()
                             .setIdempotencyKey("manual-upgrade-switch:" + order.getOrderNo())
                             .build());
+            if (temporaryStop && (updated == null || !subscription.getId().equals(updated.getId())
+                    || updated.getSchedule() != null || updated.getCancelAt() != null
+                    || !Boolean.FALSE.equals(updated.getCancelAtPeriodEnd())
+                    || !BillingPricingService.canResumeWithoutSchedule(updated)
+                    || updated.getMetadata() == null || !order.getOrderNo().equals(updated.getMetadata().get(UPGRADE_ORDER))
+                    || !targetPlan.getBillingInterval().equals(updated.getItems().getData().get(0).getPrice().getRecurring().getInterval())
+                    || !Long.valueOf(1).equals(updated.getItems().getData().get(0).getPrice().getRecurring().getIntervalCount())
+                    || !targetPlan.getStripePriceId().equals(updated.getItems().getData().get(0).getPrice().getId()))) {
+                markManualUpgradeReviewRequired(order, "trial_upgrade_outcome_unverified");
+                return false;
+            }
+            clearPaidTrialPendingConversionTarget(current);
             Long periodStartEpoch = resolvePeriodEpoch(null, resolveSubscriptionPeriodStart(updated));
             Long periodEndEpoch = resolvePeriodEpoch(null, resolveSubscriptionPeriodEnd(updated));
             if (strategy.annualStartEpoch() != null && (!strategy.trialEndEpoch().equals(periodEndEpoch)
@@ -2891,6 +2915,12 @@ public class StripeBillingWebhookService {
             String orderNo,
             ManualUpgradeSwitchStrategy strategy,
             boolean resumeRenewal) {
+        return buildManualUpgradeUpdateParams(item, targetPlan, clerkUserId, orderNo, strategy, resumeRenewal, false);
+    }
+
+    private static SubscriptionUpdateParams buildManualUpgradeUpdateParams(
+            SubscriptionItem item, SubscriptionPlanEntity targetPlan, String clerkUserId, String orderNo,
+            ManualUpgradeSwitchStrategy strategy, boolean resumeRenewal, boolean temporaryStop) {
         SubscriptionUpdateParams.Builder builder = SubscriptionUpdateParams.builder()
                 .setProrationBehavior(SubscriptionUpdateParams.ProrationBehavior.NONE)
                 .addItem(SubscriptionUpdateParams.Item.builder()
@@ -2901,7 +2931,11 @@ public class StripeBillingWebhookService {
                 .putMetadata("clerk_user_id", clerkUserId)
                 .putMetadata(UPGRADE_ORDER, orderNo)
                 .putMetadata("change_type", "upgrade");
-        if (resumeRenewal) builder.setCancelAtPeriodEnd(false);
+        if (temporaryStop) {
+            // Change the price and clear only our own deadline in the SAME provider request.
+            builder.setCancelAt(com.stripe.param.common.EmptyParam.EMPTY)
+                    .putMetadata(BillingDomainServiceImpl.UPGRADE_TRIAL_STOP, "");
+        } else if (resumeRenewal) builder.setCancelAtPeriodEnd(false);
         if (strategy != null
                 && strategy.mode() == ManualUpgradeSwitchMode.RESET_CYCLE_WITH_TRIAL
                 && strategy.trialEndEpoch() != null) {
@@ -5196,6 +5230,82 @@ public class StripeBillingWebhookService {
                 .set(UserSubscriptionEntity::getUpdatedAt, LocalDateTime.now()));
         current.setPendingPlanCode(null);
         current.setPendingEffectiveAt(null);
+    }
+
+    private static final class TrialSwitchConflict extends RuntimeException {}
+
+    private boolean protectPaidTrialSwitch(RechargeOrderEntity order, UserSubscriptionEntity current,
+                                           Subscription sub, SubscriptionPlanEntity target) throws StripeException {
+        String scheduleId = sub.getSchedule();
+        boolean weekly = BillingDomainServiceImpl.isWeeklyPrice(sub);
+        if (!weekly && !hasText(scheduleId) && !hasText(current.getStripeScheduleId())) return false;
+        Long end = sub.getCurrentPeriodEnd();
+        String key = BillingDomainServiceImpl.UPGRADE_TRIAL_STOP;
+        if (!weekly || !hasText(order.getOrderNo()) || end == null
+                || sub.getCurrentPeriodStart() == null || sub.getCurrentPeriodStart() >= end
+                || !hasText(target.getStripePriceId()) || IntroTrialPlans.isIntroTrialPlanCode(target.getPlanCode())
+                || !("month".equals(target.getBillingInterval()) || "year".equals(target.getBillingInterval()))
+                || target.getStripePriceId().equals(sub.getItems().getData().get(0).getPrice().getId()))
+            throw new TrialSwitchConflict();
+        String marker = order.getOrderNo() + ":" + end;
+        long now = resolveStripeSubscriptionNow(sub, LocalDateTime.now(ZoneOffset.UTC)).toEpochSecond(ZoneOffset.UTC);
+        if (end <= now) throw new TrialSwitchConflict();
+        // Passing no baseline forces verification of the actual recurring Price
+        // even for legacy contracts in the default currency.
+        pricingService.amount(target.getStripePriceId(), BillingPricingService.subscriptionCurrency(sub),
+                null, target.getCurrency(), target.getBillingInterval(), true, target.getStripeProductId());
+        if (!hasText(scheduleId)) {
+            String previous = sub.getMetadata() == null ? null : sub.getMetadata().get(key);
+            if (hasText(previous)) {
+                // A retry after release requires the same order and no later user stop.
+                requireProtectedTrial(sub, sub, end, marker);
+                return true;
+            }
+            if (Boolean.TRUE.equals(sub.getCancelAtPeriodEnd())) return false;
+            if (sub.getCancelAt() != null || !Boolean.FALSE.equals(sub.getCancelAtPeriodEnd())
+                    || !hasText(sub.getItems().getData().get(0).getId())
+                    || sub.getMetadata() == null || !current.getClerkUserId().equals(sub.getMetadata().get("clerk_user_id")))
+                throw new TrialSwitchConflict();
+            // Legacy or interrupted release with no conversion left: arm a stop first.
+            updateStripeSubscription(sub, SubscriptionUpdateParams.builder()
+                    .setCancelAt(end).putMetadata(key, marker)
+                    .setProrationBehavior(SubscriptionUpdateParams.ProrationBehavior.NONE).build(),
+                    RequestOptions.builder().setIdempotencyKey("trial-upgrade-detached:" + marker).build());
+            requireProtectedTrial(sub, retrieveStripeSubscription(sub.getId()), end, marker);
+            return true;
+        }
+        if (hasText(current.getStripeScheduleId()) && !scheduleId.equals(current.getStripeScheduleId()))
+            throw new TrialSwitchConflict();
+        var schedule = SubscriptionSchedule.retrieve(scheduleId);
+        var params = BillingDomainServiceImpl.trialStopParams(current, sub, schedule, now, marker);
+        if (params != null) {
+            if (sub.getCancelAt() != null || !Boolean.FALSE.equals(sub.getCancelAtPeriodEnd()))
+                throw new TrialSwitchConflict();
+            schedule = schedule.update(params, RequestOptions.builder()
+                    .setIdempotencyKey("trial-upgrade-stop:" + scheduleId + ":" + marker).build());
+        }
+        Subscription confirmed = retrieveStripeSubscription(sub.getId());
+        BillingDomainServiceImpl.verifyTrialStop(sub, schedule, confirmed);
+        if (schedule.getMetadata() == null || !marker.equals(schedule.getMetadata().get(key))
+                || confirmed.getMetadata() == null || !marker.equals(confirmed.getMetadata().get(key))
+                || !Boolean.FALSE.equals(confirmed.getCancelAtPeriodEnd()))
+            throw new TrialSwitchConflict();
+        schedule.release(SubscriptionScheduleReleaseParams.builder().setPreserveCancelDate(true).build());
+        requireProtectedTrial(sub, retrieveStripeSubscription(sub.getId()), end, marker);
+        return true;
+    }
+
+    private void requireProtectedTrial(Subscription source, Subscription live, Long end, String marker) {
+        if (live == null || !source.getId().equals(live.getId()) || live.getSchedule() != null
+                || live.getMetadata() == null || !marker.equals(live.getMetadata().get(BillingDomainServiceImpl.UPGRADE_TRIAL_STOP))
+                || !Objects.equals(source.getCustomer(), live.getCustomer()) || !"active".equals(live.getStatus())
+                || !end.equals(live.getCurrentPeriodEnd()) || !end.equals(live.getCancelAt())
+                || !Boolean.FALSE.equals(live.getCancelAtPeriodEnd()) || !BillingDomainServiceImpl.isWeeklyPrice(live)
+                || live.getItems().getData().size() != 1
+                || !Objects.equals(source.getItems().getData().get(0).getId(), live.getItems().getData().get(0).getId())
+                || !Objects.equals(source.getItems().getData().get(0).getPrice().getId(), live.getItems().getData().get(0).getPrice().getId())
+                || end <= resolveStripeSubscriptionNow(live, LocalDateTime.now(ZoneOffset.UTC)).toEpochSecond(ZoneOffset.UTC))
+            throw new TrialSwitchConflict();
     }
 
     private void releasePendingScheduleIfPresent(

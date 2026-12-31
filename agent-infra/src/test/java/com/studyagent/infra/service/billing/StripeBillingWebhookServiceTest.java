@@ -2597,6 +2597,176 @@ class StripeBillingWebhookServiceTest {
 
     @Test
     void paidProTrialUpgradeActivatesFormalProAndClearsConversionTarget() {
+        var fixture = paidProTrialUpgrade();
+        var current = fixture.current();
+        var service = fixture.handler();
+        var order = fixture.order();
+        when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
+        assertTrue(service.attemptManualUpgradeSwitch(
+                order,
+                "user_1",
+                "cs_trial_upgrade",
+                "pi_trial_upgrade"));
+
+        assertEquals(IntroTrialPlans.PRO_CONVERSION_PLAN_CODE_MONTHLY, current.getPlanCode());
+        assertEquals("pro", current.getTier());
+        assertEquals(IntroTrialPlans.PHASE_STANDARD, current.getSubscriptionPhase());
+        assertNull(current.getPendingPlanCode());
+        assertNull(current.getPendingEffectiveAt());
+        verify(billingQuotaGateway).grantUpgradeFromCheckout(
+                eq("user_1"),
+                eq("sub_trial"),
+                eq(IntroTrialPlans.PRO_CONVERSION_PLAN_CODE_MONTHLY),
+                any(),
+                any(),
+                eq("RO_TRIAL_UPGRADE"));
+        verify(billingQuotaGateway, never()).clearPlanQuota(any(), any(), any(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"interrupted", "success", "releaseTimeout", "userStopped",
+            "missingMarker", "changedMarker", "foreign", "unattached", "wrongPrice", "wrongResult"})
+    void interruptedPaidTrialSwitchPreservesOriginalEndAfterRelease(String scenario) throws Exception {
+        var fixture = paidProTrialUpgrade();
+        var remote = fixture.remote();
+        long end = Instant.now().getEpochSecond() + 16 * 60;
+        long start = end - 7 * 86400;
+        remote.setCurrentPeriodStart(start);
+        remote.setCurrentPeriodEnd(end);
+        remote.setCancelAtPeriodEnd(false);
+        remote.setSchedule("unattached".equals(scenario) ? null : "sched_trial");
+        var recurring = new Price.Recurring();
+        recurring.setInterval("week");
+        remote.getItems().getData().get(0).getPrice().setRecurring(recurring);
+        var current = fixture.current();
+        current.setStripeScheduleId(remote.getSchedule());
+        current.setCurrentPeriodStart(LocalDateTime.ofEpochSecond(start, 0, ZoneOffset.UTC));
+        current.setCurrentPeriodEnd(LocalDateTime.ofEpochSecond(end, 0, ZoneOffset.UTC));
+        current.setPendingEffectiveAt(current.getCurrentPeriodEnd());
+
+        var schedule = org.mockito.Mockito.spy(new SubscriptionSchedule());
+        schedule.setId(remote.getSchedule());
+        schedule.setSubscription("foreign".equals(scenario) ? "sub_other" : remote.getId());
+        schedule.setStatus("active");
+        schedule.setEndBehavior("release");
+        schedule.setMetadata(Map.of("clerk_user_id", "user_1",
+                "change_type", IntroTrialPlans.SCHEDULE_CHANGE_TYPE_INTRO_CONVERSION));
+        var week = trialUpgradePhase(start, end, "price_pro_trial_monthly");
+        schedule.setPhases(List.of(week, trialUpgradePhase(end, end + 30 * 86400, "price_pro_monthly")));
+        org.mockito.Mockito.lenient().doAnswer(call -> {
+            com.stripe.param.SubscriptionScheduleUpdateParams params = call.getArgument(0);
+            assertEquals("cancel", params.getEndBehavior().getValue());
+            assertEquals(1, params.getPhases().size());
+            assertEquals(end, params.getPhases().get(0).getEndDate());
+            schedule.setEndBehavior("cancel");
+            schedule.setMetadata((Map<String, String>) params.getMetadata());
+            var phaseMarker = params.getPhases().get(0).getMetadata().get("upgrade_trial_stop");
+            assertEquals("RO_TRIAL_UPGRADE:" + end, phaseMarker);
+            if (!"missingMarker".equals(scenario))
+                remote.setMetadata(Map.of("clerk_user_id", "user_1", "upgrade_trial_stop", phaseMarker));
+            schedule.setPhases(List.of(week));
+            remote.setCancelAt(end);
+            return schedule;
+        }).when(schedule).update(any(com.stripe.param.SubscriptionScheduleUpdateParams.class), any());
+        org.mockito.Mockito.lenient().doAnswer(call -> {
+            com.stripe.param.SubscriptionScheduleReleaseParams params = call.getArgument(0);
+            if (!Boolean.TRUE.equals(params.getPreserveCancelDate())) remote.setCancelAt(null);
+            remote.setSchedule(null);
+            schedule.setStatus("released");
+            if ("changedMarker".equals(scenario)) remote.setMetadata(Map.of("upgrade_trial_stop","another_order"));
+            if ("releaseTimeout".equals(scenario) || "userStopped".equals(scenario))
+                throw new com.stripe.exception.ApiConnectionException("release response lost");
+            return schedule;
+        }).when(schedule).release(any(com.stripe.param.SubscriptionScheduleReleaseParams.class));
+
+        var handler = org.mockito.Mockito.spy(fixture.handler());
+        var price = org.mockito.Mockito.mock(BillingPricingService.class);
+        org.mockito.Mockito.lenient().when(price.amount(any(), any(), any(), any(), any(), org.mockito.ArgumentMatchers.anyBoolean(), any()))
+                .thenAnswer(call -> {
+                    if (call.getArgument(2) == null && "wrongPrice".equals(scenario))
+                        throw BillingPricingService.unavailable("not a formal price");
+                    return call.getArgument(2) == null ? 7999 : (Integer)call.getArgument(2);
+                });
+        org.springframework.test.util.ReflectionTestUtils.setField(handler, "pricingService", price);
+        org.mockito.Mockito.lenient().when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
+        var switches = new java.util.concurrent.atomic.AtomicInteger();
+        org.mockito.Mockito.lenient().doAnswer(call -> {
+            SubscriptionUpdateParams params = call.getArgument(1);
+            if (params.getItems() == null || ((java.util.List<?>) params.getItems()).isEmpty()) {
+                remote.setCancelAt((Long) params.getCancelAt());
+                remote.setMetadata((Map<String,String>)params.getMetadata());
+                return remote;
+            }
+            switches.incrementAndGet();
+            assertEquals(end, remote.getCancelAt());
+            assertEquals(com.stripe.param.common.EmptyParam.EMPTY, params.getCancelAt());
+            assertNull(params.getCancelAtPeriodEnd());
+            if ("interrupted".equals(scenario) || "unattached".equals(scenario))
+                throw new com.stripe.exception.ApiConnectionException("price update not sent");
+            Subscription updated = (Subscription) call.callRealMethod();
+            var target = new Price.Recurring();
+            target.setInterval("wrongResult".equals(scenario) ? "week" : "month");
+            target.setIntervalCount(1L);
+            updated.getItems().getData().get(0).getPrice().setRecurring(target);
+            updated.setCancelAtPeriodEnd(false);
+            updated.setMetadata(Map.of("clerk_user_id", "user_1", "manual_upgrade_order_no",fixture.order().getOrderNo()));
+            return updated;
+        }).when(handler).updateStripeSubscription(any(), any(), any());
+        try (var schedules = org.mockito.Mockito.mockStatic(SubscriptionSchedule.class)) {
+            schedules.when(() -> SubscriptionSchedule.retrieve("sched_trial")).thenReturn(schedule);
+            boolean success = "success".equals(scenario);
+            assertEquals(success,handler.attemptManualUpgradeSwitch(fixture.order(), "user_1", "cs_trial_upgrade", "pi_trial_upgrade"));
+            if ("foreign".equals(scenario) || "wrongPrice".equals(scenario) || "missingMarker".equals(scenario)) {
+                assertEquals("sched_trial", remote.getSchedule());
+                assertEquals(0, switches.get());
+            } else {
+                assertNull(remote.getSchedule());
+                assertEquals(end, remote.getCancelAt(), "The weekly price must stop at the original trial end");
+            }
+            if ("releaseTimeout".equals(scenario) || "userStopped".equals(scenario)) {
+                assertEquals(0, switches.get());
+                if ("userStopped".equals(scenario)) remote.setCancelAtPeriodEnd(true);
+                success = "releaseTimeout".equals(scenario);
+                assertEquals(success,handler.attemptManualUpgradeSwitch(fixture.order(), "user_1", "cs_trial_upgrade", "pi_trial_upgrade"));
+                verify(schedule, org.mockito.Mockito.times(1)).release(any(com.stripe.param.SubscriptionScheduleReleaseParams.class));
+            }
+            if (success) {
+                assertEquals(1, switches.get());
+                verify(billingQuotaGateway).grantUpgradeFromCheckout(any(),any(),any(),any(),any(),eq("RO_TRIAL_UPGRADE"));
+                assertNull(current.getPendingPlanCode());
+            } else {
+                if ("changedMarker".equals(scenario) || "userStopped".equals(scenario)) assertEquals(0, switches.get());
+                if (List.of("userStopped","foreign","missingMarker","changedMarker","wrongPrice","wrongResult").contains(scenario)) {
+                    var writes = ArgumentCaptor.forClass(LambdaUpdateWrapper.class);
+                    verify(rechargeOrderMapper, org.mockito.Mockito.atLeastOnce()).update(isNull(), writes.capture());
+                    assertTrue(writes.getValue().getParamNameValuePairs().containsValue("review_required"));
+                }
+                if ("interrupted".equals(scenario) || "unattached".equals(scenario)) {
+                    assertEquals(1, switches.get());
+                    var writes = ArgumentCaptor.forClass(LambdaUpdateWrapper.class);
+                    verify(rechargeOrderMapper, org.mockito.Mockito.atLeastOnce()).update(isNull(), writes.capture());
+                    assertTrue(writes.getValue().getParamNameValuePairs().containsValue("switch_failed"));
+                }
+                org.mockito.Mockito.verifyNoInteractions(billingQuotaGateway);
+            }
+        }
+    }
+
+    private SubscriptionSchedule.Phase trialUpgradePhase(long start, long end, String price) {
+        var phase = new SubscriptionSchedule.Phase();
+        phase.setStartDate(start);
+        phase.setEndDate(end);
+        var item = new SubscriptionSchedule.Phase.Item();
+        item.setPrice(price);
+        item.setQuantity(1L);
+        phase.setItems(List.of(item));
+        return phase;
+    }
+
+    private record PaidTrialUpgrade(StripeBillingWebhookService handler, RechargeOrderEntity order,
+                                    UserSubscriptionEntity current, Subscription remote) {}
+
+    private PaidTrialUpgrade paidProTrialUpgrade() {
         RechargeOrderEntity order = new RechargeOrderEntity();
         order.setId(33L);
         order.setOrderNo("RO_TRIAL_UPGRADE");
@@ -2638,7 +2808,6 @@ class StripeBillingWebhookServiceTest {
         when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
         when(subscriptionPlanMapper.selectOne(any())).thenReturn(trialPlan, proPlan, proPlan);
         when(rechargeOrderMapper.update(isNull(), any())).thenReturn(1);
-        when(quotaGatewayProvider.getIfAvailable()).thenReturn(billingQuotaGateway);
 
         Subscription trialSubscription = new Subscription();
         trialSubscription.setCurrency("usd");
@@ -2694,30 +2863,12 @@ class StripeBillingWebhookServiceTest {
             Subscription updateStripeSubscription(
                     Subscription source,
                     SubscriptionUpdateParams params,
-                    com.stripe.net.RequestOptions options) {
+                    com.stripe.net.RequestOptions options) throws com.stripe.exception.StripeException {
                 return switched;
             }
         };
 
-        assertTrue(service.attemptManualUpgradeSwitch(
-                order,
-                "user_1",
-                "cs_trial_upgrade",
-                "pi_trial_upgrade"));
-
-        assertEquals(IntroTrialPlans.PRO_CONVERSION_PLAN_CODE_MONTHLY, current.getPlanCode());
-        assertEquals("pro", current.getTier());
-        assertEquals(IntroTrialPlans.PHASE_STANDARD, current.getSubscriptionPhase());
-        assertNull(current.getPendingPlanCode());
-        assertNull(current.getPendingEffectiveAt());
-        verify(billingQuotaGateway).grantUpgradeFromCheckout(
-                eq("user_1"),
-                eq("sub_trial"),
-                eq(IntroTrialPlans.PRO_CONVERSION_PLAN_CODE_MONTHLY),
-                any(),
-                any(),
-                eq("RO_TRIAL_UPGRADE"));
-        verify(billingQuotaGateway, never()).clearPlanQuota(any(), any(), any(), any());
+        return new PaidTrialUpgrade(service, order, current, trialSubscription);
     }
 
     @Test
@@ -7784,5 +7935,59 @@ class StripeBillingWebhookServiceTest {
                   AND failure_reason='historical_renewal_unverified_grant'
                 """,Integer.class));
         }
+    }
+
+    @Test
+    void annualCreditRejectsAnAnchorFromTheFuture() {
+        var h = new AnnualSwitchHarness();
+        var now = LocalDateTime.of(2027, 1, 12, 8, 0);
+        var failure = org.junit.jupiter.api.Assertions.assertThrows(
+                com.studyagent.service.domain.billing.BillingDomainException.class, () ->
+                        UpgradeChargeCalculator.quoteFromUtc(h.plusPlan, h.proPlan, now.plusHours(7),
+                                now.plusMonths(10), now, 63159, "in_plus", 56741, ZoneOffset.UTC));
+        assertEquals("UPGRADE_QUOTE_UNAVAILABLE", failure.getCode());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"2028-02-29T00:00", "2026-01-31T18:00"})
+    void annualCreditAndQuotaAgreeOnAllTwelveWindows(String initial) {
+        var start = LocalDateTime.parse(initial);
+        var end = start.plusYears(1);
+        var cursor = start;
+        for (int index = 0; index < 12; index++) {
+            var window = AnnualQuotaWindow.at(cursor, end, cursor);
+            assertEquals(11 - index, UpgradeChargeCalculator.calculateRemainingAnnualMonthsExcludingCurrent(cursor, end, cursor));
+            assertEquals(cursor, window.start());
+            cursor = window.end();
+        }
+        assertEquals(end, cursor);
+        assertNull(AnnualQuotaWindow.at(start, end, end));
+    }
+
+    @Test void slightlyLatePaymentCannotMergeTheLastTwoMonths() {
+        var start = LocalDateTime.parse("2027-01-15T08:00:01");
+        var end = start.plusYears(1).minusSeconds(1);
+        assertEquals(start.plusMonths(11), AnnualQuotaWindow.at(start, end, start.plusMonths(11)).start());
+        assertEquals(end, AnnualQuotaWindow.at(start, end, start.plusMonths(11)).end());
+    }
+
+    @Test void cancellationMirrorDoesNotChangeTheRecoveryCalendar() {
+        var member = new UserSubscriptionEntity();
+        member.setCurrentPeriodStart(LocalDateTime.parse("2027-01-31T17:00"));
+        member.setCurrentPeriodEnd(member.getCurrentPeriodStart().plusYears(1));
+        member.setCurrentPeriodTimeZone("UTC");
+        member.setQuotaPeriodStart(LocalDateTime.parse("2027-03-01T01:00"));
+        member.setQuotaPeriodEnd(LocalDateTime.parse("2027-03-29T01:00"));
+        member.setQuotaPeriodTimeZone("Asia/Shanghai");
+        assertEquals(ZoneOffset.UTC, AnnualQuotaWindow.calendar(member, java.time.ZoneId.of("Asia/Shanghai")));
+    }
+
+    @Test void leapDayUpgradeCannotOpenAThirteenthAllowance() {
+        var start = LocalDateTime.parse("2028-02-29T01:00");
+        var end = LocalDateTime.parse("2029-03-01T01:00");
+        var last = LocalDateTime.parse("2029-01-29T01:00");
+        var window = AnnualQuotaWindow.at(last, end, end.minusHours(1), start, com.studyagent.common.datetime.DateTimeFormats.APP_ZONE);
+        assertEquals(last, window.start());
+        assertEquals(end, window.end());
     }
 }

@@ -26,6 +26,9 @@ import com.stripe.exception.InvalidRequestException;
 import com.stripe.exception.StripeException;
 import com.stripe.model.Customer;
 import com.stripe.model.Invoice;
+import com.studyagent.infra.service.simulation.SimulationEntitlementService;
+import com.studyagent.infra.service.simulation.SimulationPassService;
+import com.studyagent.infra.service.simulation.SimulationTrialGrantService;
 import com.stripe.model.InvoiceItem;
 import com.stripe.model.Price;
 import com.stripe.model.Subscription;
@@ -3268,7 +3271,9 @@ class BillingDomainServiceImplTest {
         when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(targetPlan, currentPlan);
         if (!failWrite) when(userSubscriptionMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
 
-        TestBillingDomainService service = new TestBillingDomainService();
+        TestBillingDomainService service = new TestBillingDomainService() {
+            @Override protected long resolveBusinessNowEpoch(Subscription sub) { return sub.getCurrentPeriodStart()+3600; }
+        };
         setStripeSecretKey(service, "sk_test_123");
         service.subscriptionToRetrieve = subscription(
                 "sub_123",
@@ -3276,7 +3281,11 @@ class BillingDomainServiceImplTest {
                 "price_pro_monthly",
                 1782302367L,
                 1784894367L);
+        service.subscriptionToRetrieve.setStatus("active");
         service.subscriptionToRetrieve.setCancelAtPeriodEnd(true);
+        var paid = new Invoice();
+        paid.setId("in_latest_paid"); paid.setStatus("paid"); paid.setAmountPaid(7999L); paid.setAttempted(true);
+        service.invoicesById.put(paid.getId(), paid);
         service.replacementScheduleToCreate = scheduleWithPhases("sub_sched_new",
                 phase(1782302367L, 1784894367L, "price_pro_monthly", 1L, null));
         service.updatedScheduleToReturn = schedule("sub_sched_new");
@@ -3300,6 +3309,18 @@ class BillingDomainServiceImplTest {
         assertNull(service.lastSubscriptionUpdateParams);
         assertFalse(service.subscriptionToRetrieve.getCancelAtPeriodEnd());
         assertFalse(current.getCancelAtPeriodEnd());
+        // A resume sent while the old panel still showed Pro ending must not undo this reservation.
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(current);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "paymentRecoveryAccessService",
+                org.mockito.Mockito.mock(com.studyagent.service.domain.billing.PaymentRecoveryAccessService.class));
+        for (int attempt = 0; attempt < 2; attempt++) {
+            var changed = assertThrows(BillingDomainException.class, () -> service.resumeSubscription("user_1", "sub_123"));
+            assertEquals("PAYMENT_PROCESSING", changed.getCode());
+            assertEquals("sub_sched_new", service.subscriptionToRetrieve.getSchedule());
+            assertEquals("sub_sched_new", current.getStripeScheduleId());
+            assertEquals("plus_monthly", current.getPendingPlanCode());
+            assertNull(service.releasedScheduleId);
+        }
     }
 
     @Test
@@ -7778,5 +7799,37 @@ class BillingDomainServiceImplTest {
         order.verify(userSubscriptionMapper).selectOne(any(Wrapper.class));
         order.verify(userSubscriptionMapper).selectByUserForUpdate("user_1");
         assertTrue(f.remote.getCancelAtPeriodEnd());
+    }
+
+    @Test void simulationCannotSpendExpiredMembershipAllowance() {
+        var member=stubLegacyProBadgeAccount();
+        var end=com.studyagent.common.datetime.DateTimeFormats.now().minusMinutes(20);
+        member.setCurrentPeriodStart(end.minusMonths(1)); member.setCurrentPeriodEnd(end);
+        member.setQuotaPeriodStart(end.minusMonths(1)); member.setQuotaPeriodEnd(end);
+        member.setCurrentPeriodTimeZone("Asia/Shanghai"); member.setQuotaPeriodTimeZone("Asia/Shanghai");
+        var plan=plan("pro_monthly","pro","month",7999);plan.setAssignmentQuota(3L);
+        plan.setAllowedOutputTypes("[]");
+        org.mockito.Mockito.doReturn(plan).when(subscriptionPlanMapper).selectOne(any(Wrapper.class));
+        var pass=org.mockito.Mockito.mock(SimulationPassService.class);
+        org.mockito.Mockito.lenient().when(pass.access(eq("user_badge"),org.mockito.ArgumentMatchers.anyBoolean())).thenReturn(new SimulationPassService.Access(false,false,false,"simulation_lab_7d",null,199,"usd",7,false));
+        var ds=new org.springframework.jdbc.datasource.DriverManagerDataSource("jdbc:h2:mem:"+java.util.UUID.randomUUID()+";MODE=MySQL;DB_CLOSE_DELAY=-1");
+        var db=new org.springframework.jdbc.core.JdbcTemplate(ds);
+        db.execute("CREATE TABLE verla_sessions (conversation_id BIGINT, kind VARCHAR(50), status VARCHAR(30), created_at TIMESTAMP)");
+        db.execute("CREATE TABLE verla_conversations (id BIGINT, user_id VARCHAR(50),status VARCHAR(30))");
+        for(int i=1;i<=4;i++)db.update("INSERT INTO verla_conversations VALUES(?,'user_badge','active')",i);
+        var billing=service();
+        var resolver=new SimulationEntitlementService(billing,pass,org.mockito.Mockito.mock(SimulationTrialGrantService.class),
+            org.mockito.Mockito.mock(com.studyagent.service.domain.billing.PaymentRecoveryAccessService.class),db);
+        String write="INSERT INTO verla_sessions VALUES(?,'SIMULATION','SUCCEEDED',?)";
+        db.update(write,1,end.minusDays(5)); db.update(write,2,end.minusDays(3));
+        assertTrue(billing.getCurrentSubscription("user_badge").getCanConsumePaidEntitlements());
+        for(int i=3;i<=4;i++) {
+            assertEquals(0L,resolver.resolve("user_badge").remaining());
+            assertFalse(resolver.resolve("user_badge").canCreate());
+            db.update(write,i,end.plusMinutes(i*2));
+        }
+        assertEquals(4,db.queryForObject("SELECT COUNT(*) FROM verla_sessions",Integer.class));
+        assertEquals(0L,resolver.resolve("user_badge").remaining());
+        assertFalse(resolver.resolve("user_badge").canCreate());
     }
 }

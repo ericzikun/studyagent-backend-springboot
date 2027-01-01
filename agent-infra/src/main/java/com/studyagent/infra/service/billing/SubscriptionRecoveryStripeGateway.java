@@ -59,6 +59,14 @@ public class SubscriptionRecoveryStripeGateway {
             else for(var line:invoice.getLines().list(Map.of("limit",100L)).autoPagingIterable())lines.add(line);
             PaymentIntent pi=invoice.getPaymentIntent()==null?null:PaymentIntent.retrieve(invoice.getPaymentIntent());
             Charge charge=pi==null||pi.getLatestCharge()==null?null:Charge.retrieve(pi.getLatestCharge());
+            // Read refund history outside membership transactions, including returned
+            // transfers where Stripe has already reset amount_refunded to zero.
+            if (charge != null && Boolean.TRUE.equals(charge.getPaid()) && Boolean.TRUE.equals(charge.getCaptured())) {
+                var receipts = new RefundCollection();
+                receipts.setData(listChargeRefunds(charge.getId()));
+                receipts.setHasMore(false);
+                charge.setRefunds(receipts);
+            }
             Subscription sub=null;SubscriptionSchedule schedule=null;
             try {
                 sub=Subscription.retrieve(invoice.getSubscription());
@@ -140,6 +148,86 @@ public class SubscriptionRecoveryStripeGateway {
         catch (StripeException e) { throw readFailure(id, e); }
     }
     public Charge readCharge(String id){outsideTransaction();try{return Charge.retrieve(id);}catch(StripeException e){throw readFailure(id,e);}}
+    // A Simulation pass has no recharge_order. Bind the paid Checkout to its
+    // original line, payment and captured charge before any local entitlement.
+    public boolean hasSimulationPaymentConflict(Session event, String expectedPrice) {
+        outsideTransaction();
+        Session page = readCheckout(event.getId());
+        String user = event.getClientReferenceId();
+        if (page == null || !event.getId().equals(page.getId())
+                || !"payment".equals(page.getMode()) || !"complete".equals(page.getStatus())
+                || !"paid".equals(page.getPaymentStatus()) || !user.equals(page.getClientReferenceId())
+                || !event.getPaymentIntent().equals(page.getPaymentIntent())
+                || !event.getAmountTotal().equals(page.getAmountTotal())
+                || !event.getCurrency().equalsIgnoreCase(page.getCurrency())
+                || page.getMetadata() == null || page.getLineItems() == null
+                || Boolean.TRUE.equals(page.getLineItems().getHasMore())
+                || page.getLineItems().getData() == null || page.getLineItems().getData().size() != 1)
+            return true;
+        var line = page.getLineItems().getData().get(0);
+        if (line == null || line.getPrice() == null || !expectedPrice.equals(line.getPrice().getId())
+                || !Long.valueOf(1L).equals(line.getQuantity())) return true;
+        for (String key : List.of("clerk_user_id", "purchase_type", "pass_code", "checkout_attempt_id", "stripe_price_id"))
+            if (!Objects.equals(page.getMetadata().get(key), event.getMetadata().get(key))) return true;
+
+        var intent = readUpgradePayment(page.getPaymentIntent());
+        if (intent == null || !page.getPaymentIntent().equals(intent.getId())
+                || !"succeeded".equals(intent.getStatus()) || intent.getMetadata() == null
+                || !page.getAmountTotal().equals(intent.getAmountReceived())
+                || !page.getCurrency().equalsIgnoreCase(intent.getCurrency())
+                || intent.getLatestCharge() == null || intent.getLatestCharge().isBlank()) return true;
+        for (String key : List.of("clerk_user_id", "purchase_type", "pass_code"))
+            if (!Objects.equals(page.getMetadata().get(key), intent.getMetadata().get(key))) return true;
+
+        var charge = readCharge(intent.getLatestCharge());
+        return charge == null || !intent.getLatestCharge().equals(charge.getId())
+                || !"succeeded".equals(charge.getStatus()) || !page.getAmountTotal().equals(charge.getAmount())
+                || !intent.getId().equals(charge.getPaymentIntent())
+                || !page.getCurrency().equalsIgnoreCase(charge.getCurrency())
+                || !page.getAmountTotal().equals(charge.getAmountCaptured())
+                || !Boolean.TRUE.equals(charge.getPaid()) || !Boolean.TRUE.equals(charge.getCaptured())
+                || !Boolean.FALSE.equals(charge.getRefunded()) || !Long.valueOf(0).equals(charge.getAmountRefunded())
+                || !Boolean.FALSE.equals(charge.getDisputed());
+    }
+
+    // Payment-scoped lookup also covers a missing or delayed dispute webhook.
+    public List<Dispute> paymentDisputes(String paymentId) {
+        outsideTransaction();
+        try {
+            var page = Dispute.list(com.stripe.param.DisputeListParams.builder()
+                    .setPaymentIntent(paymentId).setLimit(2L).build());
+            if (page == null || page.getData() == null || !Boolean.FALSE.equals(page.getHasMore()))
+                throw new IllegalStateException("Incomplete dispute history");
+            return page.getData();
+        } catch (StripeException e) {
+            throw readFailure(paymentId, e);
+        }
+    }
+
+    public boolean hasPaymentRefund(String paymentId) {
+        outsideTransaction();
+        // Even a failed transfer can leave charge.amount_refunded at zero.
+        try {
+            var page = Refund.list(Map.of("payment_intent", paymentId, "limit", 1L));
+            if (page == null || page.getData() == null) throw new IllegalStateException("Missing payment refund history");
+            return !page.getData().isEmpty() || Boolean.TRUE.equals(page.getHasMore());
+        } catch (StripeException e) {
+            throw readFailure(paymentId, e);
+        }
+    }
+
+    public List<Refund> listChargeRefunds(String chargeId) {
+        outsideTransaction();
+        try {
+            List<Refund> refunds = new ArrayList<>();
+            for (Refund refund : Refund.list(Map.of("charge", chargeId, "limit", 100L)).autoPagingIterable()) {
+                refunds.add(refund);
+            }
+            return List.copyOf(refunds);
+        } catch (StripeException e) {
+            throw readFailure(chargeId, e);
+        }
+    }
     public Dispute readDispute(String id){outsideTransaction();try{return Dispute.retrieve(id);}catch(StripeException e){throw readFailure(id,e);}}
     public Session findCheckout(String customerId,String orderNo){
         outsideTransaction();try{
@@ -171,7 +259,58 @@ public class SubscriptionRecoveryStripeGateway {
             return null;
         }catch(StripeException e){throw readFailure(chargeId==null?paymentIntentId:chargeId,e);}
     }
+    static boolean receiptPending(Invoice invoice, PaymentIntent intent, Charge charge) {
+        if (intent != null && ("processing".equals(intent.getStatus()) || "requires_capture".equals(intent.getStatus()))) return true;
+        // The invoice is read before its PI/Charge. A newer cash receipt must settle before another payment or close.
+        long recorded=invoice.getAmountPaid()==null?0:invoice.getAmountPaid();
+        // Failed Link charges can retain captured=true and a positive amount_captured without any cash receipt.
+        // Exclude only an explicit failed/unpaid attempt confirmed by its PI; incomplete or conflicting reads still wait.
+        boolean failedWithoutReceipt=intent!=null && "requires_payment_method".equals(intent.getStatus())
+                && Long.valueOf(0).equals(intent.getAmountReceived()) && charge!=null
+                && "failed".equals(charge.getStatus()) && Boolean.FALSE.equals(charge.getPaid())
+                && charge.getBalanceTransaction()==null;
+        return intent!=null&&(("succeeded".equals(intent.getStatus())&&recorded==0)
+                ||intent.getAmountReceived()!=null&&intent.getAmountReceived()>recorded)
+                ||charge!=null&&!failedWithoutReceipt&&(charge.getAmountCaptured()!=null&&charge.getAmountCaptured()>recorded
+                ||recorded==0&&Boolean.TRUE.equals(charge.getPaid()));
+    }
+    // This read is after the lease was claimed. A failure here precedes any write.
+    private WriteResult closeInvoice(String type, String target, Map<String,Object> params, RequestOptions options)
+            throws StripeException {
+        Invoice invoice;
+        boolean finalizeDraft = "FINALIZE_INVOICE".equals(type);
+        try {
+            invoice = Invoice.retrieve(target);
+            if (!target.equals(invoice.getId())) return new WriteResult("FAILED",null,"invoice_id_mismatch",null);
+            if (("paid".equals(invoice.getStatus()) && Long.valueOf(0).equals(invoice.getAmountRemaining()))
+                    || "void".equals(invoice.getStatus()) || (finalizeDraft && "open".equals(invoice.getStatus())))
+                return new WriteResult("SKIPPED",null,"invoice_already_terminal",invoice);
+            boolean eligible = finalizeDraft ? "draft".equals(invoice.getStatus())
+                    : "open".equals(invoice.getStatus()) || "uncollectible".equals(invoice.getStatus());
+            if (!eligible || !Long.valueOf(0).equals(invoice.getAmountPaid()))
+                return new WriteResult("READY",null,"invoice_state_changed",null);
+            var pi = invoice.getPaymentIntent() == null ? null : PaymentIntent.retrieve(invoice.getPaymentIntent());
+            String chargeId = pi != null && pi.getLatestCharge() != null ? pi.getLatestCharge() : invoice.getCharge();
+            var charge = chargeId == null ? null : Charge.retrieve(chargeId);
+            if (receiptPending(invoice,pi,charge))
+                return new WriteResult("READY",null,"invoice_payment_pending",null);
+        } catch (StripeException | RuntimeException unavailable) {
+            return new WriteResult("READY",null,"invoice_preflight_unavailable",null);
+        }
+        Invoice result = finalizeDraft ? invoice.finalizeInvoice(params,options) : invoice.voidInvoice(params,options);
+        return new WriteResult("SUCCEEDED",result.getLastResponse()==null?null:result.getLastResponse().requestId(),null,result);
+    }
+
     public WriteResult execute(SubscriptionRecoveryActionEntity action){
+        return execute(action, null);
+    }
+    WriteResult expireReplacement(SubscriptionRecoveryActionEntity action, Session page) {
+        if (!"EXPIRE_CHECKOUT".equals(action.getActionType()) || page == null || page.getId() == null
+                || !page.getId().equals(action.getTargetId()) || !"open".equals(page.getStatus())
+                || !"unpaid".equals(page.getPaymentStatus())) throw new IllegalArgumentException("Unverified checkout expiry");
+        return execute(action, page);
+    }
+    private WriteResult execute(SubscriptionRecoveryActionEntity action, Session expiryPage) {
         outsideTransaction();
         if(testClockSupport!=null)testClockSupport.safeRuntime();
         if(!"DISPATCHING".equals(action.getStatus())||action.getProviderIdempotencyKey()==null||action.getPayloadJson()==null)
@@ -180,18 +319,18 @@ public class SubscriptionRecoveryStripeGateway {
         RequestOptions options=RequestOptions.builder().setIdempotencyKey(action.getProviderIdempotencyKey()).setMaxNetworkRetries(0).build();
         String target=action.getTargetId();
         try {
+            if ("FINALIZE_INVOICE".equals(action.getActionType()) || "VOID_INVOICE".equals(action.getActionType()))
+                return closeInvoice(action.getActionType(), target, params, options);
             StripeObject object=switch(action.getActionType()){
                 case "DISABLE_ADVANCE", "RESTORE_ADVANCE" -> Invoice.retrieve(target).update(params,options);
                 case "PAUSE_COLLECTION", "SHIFT_RENEWAL", "RELEASE_PAUSE", "SET_CANCEL_PREFERENCE" -> Subscription.retrieve(target).update(params,options);
                 case "RETRY_PAY" -> Invoice.retrieve(target).pay(params,options);
-                case "FINALIZE_INVOICE" -> Invoice.retrieve(target).finalizeInvoice(params,options);
-                case "VOID_INVOICE" -> Invoice.retrieve(target).voidInvoice(params,options);
                 case "CANCEL_SUBSCRIPTION" -> Subscription.retrieve(target).cancel(params,options);
                 case "CANCEL_SCHEDULE" -> SubscriptionSchedule.retrieve(target).cancel(params,options);
                 case "RELEASE_SCHEDULE" -> SubscriptionSchedule.retrieve(target).release(params,options);
                 case "CREATE_CHECKOUT" -> Session.create(params,options);
                 case "CREATE_PORTAL" -> com.stripe.model.billingportal.Session.create(params,options);
-                case "EXPIRE_CHECKOUT" -> Session.retrieve(target).expire(params,options);
+                case "EXPIRE_CHECKOUT" -> (expiryPage != null ? expiryPage : Session.retrieve(target)).expire(params,options);
                 case "UPDATE_METHOD" -> {
                     String resource=Objects.toString(params.remove("resource"),"");
                     String method=Objects.toString(params.get("default_payment_method"),"");
@@ -219,11 +358,68 @@ public class SubscriptionRecoveryStripeGateway {
             proof.setLastPaymentError(receiptError);if(proof.getLatestCharge()==null&&e.getCharge()!=null)proof.setLatestCharge(e.getCharge());
             return new WriteResult("DECLINED",e.getRequestId(),e.getDeclineCode(),proof);
         }catch(InvalidRequestException e){
+            if ("CREATE_CHECKOUT".equals(action.getActionType())) return checkoutFailure(action, e);
             return new WriteResult("FAILED",e.getRequestId(),Objects.toString(e.getCode(),"invalid_request"),null);
         }catch(StripeException e){
             return new WriteResult("UNKNOWN",e.getRequestId(),e.getClass().getSimpleName(),null);
         }
     }
+    private static final Set<String> CHECKOUT_VALIDATION_CODES = Set.of(
+            "parameter_invalid_boolean", "parameter_invalid_empty", "parameter_invalid_integer",
+            "parameter_invalid_string_blank", "parameter_invalid_string_empty", "parameter_missing",
+            "parameter_unknown", "resource_missing", "url_invalid", "currency_not_supported",
+            "amount_too_large", "amount_too_small");
+    private static final Set<String> CHECKOUT_VALIDATION_PARAMS = Set.of(
+            "customer", "currency", "expires_at", "mode", "client_reference_id", "allow_promotion_codes",
+            "line_items", "line_items[0][price]", "line_items[0][quantity]", "success_url", "cancel_url",
+            "subscription_data", "metadata");
+
+    private static WriteResult checkoutFailure(SubscriptionRecoveryActionEntity action, InvalidRequestException e) {
+        String request = e.getRequestId();
+        if (request == null || !request.matches("req_[A-Za-z0-9_]{1,92}")) request = null;
+        var unverified = new WriteResult("FAILED", request, "checkout_unverified", null);
+        StripeError detail = e.getStripeError();
+        if (request == null || !Integer.valueOf(400).equals(e.getStatusCode()) || e.getCause() != null
+                || detail == null || !"invalid_request_error".equals(detail.getType())
+                || detail.getPaymentIntent() != null || detail.getCharge() != null || detail.getSetupIntent() != null
+                || detail.getPaymentMethod() != null || detail.getDeclineCode() != null
+                || !firstCheckoutDispatch(action)) return unverified;
+
+        var response = detail.getLastResponse();
+        if (response != null && (response.code() != 400 || !request.equals(response.requestId())
+                || (response.idempotencyKey() != null && !action.getProviderIdempotencyKey().equals(response.idempotencyKey()))
+                || !"false".equalsIgnoreCase(response.headers().firstValue("Stripe-Should-Retry").orElse("false"))
+                || !"false".equalsIgnoreCase(response.headers().firstValue("Idempotent-Replayed").orElse("false")))) {
+            return unverified;
+        }
+        // Never copy provider text, metadata paths or unknown codes into persisted evidence.
+        String code = detail.getCode();
+        String param = detail.getParam();
+        if (!Objects.equals(code, e.getCode()) || !Objects.equals(param, e.getParam())
+                || (code == null && param == null)
+                || (code != null && !CHECKOUT_VALIDATION_CODES.contains(code))
+                || (param != null && !CHECKOUT_VALIDATION_PARAMS.contains(param))) return unverified;
+        String reason = "checkout_rejected:" + Objects.toString(code, "none") + ":" + Objects.toString(param, "none");
+        return reason.length() <= 96 ? new WriteResult("FAILED", request, reason, null) : unverified;
+    }
+
+    private static boolean firstCheckoutDispatch(SubscriptionRecoveryActionEntity action) {
+        // markDispatched increments the DB count only. The claimed object still has the pre-dispatch count.
+        if (!Integer.valueOf(0).equals(action.getTransportAttempts()) || action.getFirstDispatchedAt() == null
+                || action.getProviderIdempotencyKey().isBlank() || action.getProviderRequestId() != null
+                || action.getChargeId() != null || action.getPaymentIntentId() != null || action.getLastError() != null) {
+            return false;
+        }
+        if (action.getResultJson() == null) return true;
+        try {
+            var evidence = thaw(action.getResultJson());
+            return evidence != null && Set.of("before_charge_id", "before_latest_invoice", "before_invoice_ids")
+                    .containsAll(evidence.keySet());
+        } catch (IllegalArgumentException invalidEvidence) {
+            return false;
+        }
+    }
+
     private static void outsideTransaction(){
         if(TransactionSynchronizationManager.isActualTransactionActive())throw new IllegalStateException("Recovery network I/O cannot run inside a database transaction");
     }

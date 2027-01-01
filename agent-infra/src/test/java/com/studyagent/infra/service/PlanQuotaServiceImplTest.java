@@ -157,6 +157,57 @@ class PlanQuotaServiceImplTest {
                 eq("subscription:sub:deleted"), any(LocalDateTime.class));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"subscription_initial,false", "subscription_intro_trial,false",
+            "subscription_intro_trial,true"})
+    void delayedInitialReceiptPreservesAlreadyConsumedRefresh(String kind, boolean advanced) {
+        com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper.initTableInfo(UserAiQuotaEntity.class);
+        var service = new PlanQuotaServiceImpl(subscriptionPlanMapper, aiFeatureDefsMapper,
+                userAiQuotaMapper, quotaLedgerMapper, userSubscriptionMapper);
+        var simulation = mock(SimulationQuotaLedgerService.class);
+        ReflectionTestUtils.setField(service, "simulationQuotaLedgerService", simulation);
+        String code = "subscription_initial".equals(kind) ? "basic_monthly" : "pro_trial_to_monthly";
+        var start = Instant.parse("2026-12-14T18:25:06Z");
+        var end = start.plusSeconds(7 * 86400);
+        var stamp = "subscription_initial".equals(kind) ? DateTimeFormats.fromInstant(start)
+                : LocalDateTime.ofInstant(start, java.time.ZoneOffset.UTC);
+        when(subscriptionPlanMapper.selectOne(any())).thenReturn(plan(code, 1L, 3000L, 1000L));
+        var prior = new java.util.ArrayList<QuotaLedgerEntity>();
+        for (String feature : List.of("ai_detection", "simulation")) {
+            var row = new QuotaLedgerEntity();
+            row.setLedgerType("plan_refresh");
+            row.setClerkUserId("user");
+            row.setFeatureCode(feature);
+            row.setSubscriptionId("sub");
+            row.setSourceId("sub");
+            row.setSourceType("subscription");
+            row.setBizContext(String.format(
+                    "{\"plan_code\":\"%s\",\"quota_period_start\":\"%s\",\"quota_period_end\":\"%s\"}",
+                    code, stamp, stamp.plusDays(7)));
+            prior.add(row);
+        }
+        org.mockito.Mockito.lenient().when(quotaLedgerMapper.selectList(any())).thenReturn(prior);
+        var detection = quota(12L, "ai_detection", 0L, 44L, 0L);
+        detection.setPlanPeriodStart(advanced ? stamp.plusDays(7) : stamp);
+        detection.setPlanPeriodEnd(stamp.plusDays(advanced ? 37 : 7));
+        when(userAiQuotaMapper.selectOne(any())).thenAnswer(call -> {
+            var q = (com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<?>) call.getArgument(0);
+            q.getSqlSegment();
+            var values = q.getParamNameValuePairs().values();
+            if (values.contains("ai_detection")) return detection;
+            return quota(11L, "task_create", 0L, 0L, 0L);
+        });
+        when(userAiQuotaMapper.updateById(any(UserAiQuotaEntity.class))).thenReturn(1);
+        service.resetFromPaidInvoice("user", "sub", code, start, end, "in_trial", kind);
+        assertEquals(44L, detection.getPlanBalance());
+        assertEquals(advanced ? stamp.plusDays(7) : DateTimeFormats.fromInstant(start), detection.getPlanPeriodStart());
+        assertEquals(advanced ? stamp.plusDays(37) : DateTimeFormats.fromInstant(end), detection.getPlanPeriodEnd());
+        var ledger = ArgumentCaptor.forClass(QuotaLedgerEntity.class);
+        verify(quotaLedgerMapper, times(4)).insert(ledger.capture());
+        assertTrue(ledger.getAllValues().stream().noneMatch(l -> "ai_detection".equals(l.getFeatureCode())));
+        org.mockito.Mockito.verifyNoInteractions(simulation);
+    }
+
     @Test
     void resetFromPaidInvoice_isIdempotent_perInvoiceAndFeature() {
         SubscriptionPlanEntity plan = plan("basic_monthly", 3L, 3L, 2L);
@@ -849,6 +900,40 @@ class PlanQuotaServiceImplTest {
         verify(userAiQuotaMapper, times(1)).selectOne(any(Wrapper.class));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"month", "year"})
+    void expiredContractCannotRefreshOrCarryTheFinalBalance(String interval) {
+        var end = LocalDateTime.parse("2026-07-15T00:00:00");
+        var code = "year".equals(interval) ? "basic_yearly" : "basic_monthly";
+        var plan = plan(code, 3L, 3L, 2L);
+        plan.setBillingInterval(interval);
+        var subscription = subscription("user_1", code, "active", end.minusMonths(1), end);
+        subscription.setCurrentPeriodEnd(end);
+        subscription.setCurrentPeriodTimeZone("UTC");
+        subscription.setStripeSubscriptionId("sub_old");
+        var quota = quota(11L, "task_create", 1L, 30L, 7L);
+        quota.setPlanPeriodStart(end.minusMonths(1));
+        quota.setPlanPeriodEnd(end.plusHours(8));
+        when(userSubscriptionMapper.selectByUser("user_1")).thenReturn(subscription);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(subscription);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(plan);
+        when(userAiQuotaMapper.selectOne(any(Wrapper.class))).thenReturn(quota);
+        when(userAiQuotaMapper.update(isNull(), any(Wrapper.class))).thenReturn(1);
+        var service = new PlanQuotaServiceImpl(subscriptionPlanMapper, aiFeatureDefsMapper,
+                userAiQuotaMapper, quotaLedgerMapper, userSubscriptionMapper);
+        service.refreshPlanQuotaIfNeeded("user_1", "task_create", end.plusHours(7));
+        assertEquals(30L, quota.getPlanBalance());
+        service.refreshPlanQuotaIfNeeded("user_1", "task_create", end.plusHours(9));
+        service.refreshPlanQuotaIfNeeded("user_1", "task_create", end.plusHours(10));
+        assertEquals(0L, quota.getPlanBalance());
+        assertEquals(7L, quota.getPaidBalance());
+        var ledger = ArgumentCaptor.forClass(QuotaLedgerEntity.class);
+        verify(quotaLedgerMapper).insert(ledger.capture());
+        assertEquals("plan_expired", ledger.getValue().getLedgerType());
+        assertEquals(-30L, ledger.getValue().getAmount());
+        verify(userAiQuotaMapper, never()).updateById(any(UserAiQuotaEntity.class));
+    }
+
     @Test
     void refreshPlanQuotaIfNeeded_expiresMonthlyPlanWithoutRefill() {
         SubscriptionPlanEntity plan = plan("basic_monthly", 3L, 3L, 2L);
@@ -1090,5 +1175,90 @@ class PlanQuotaServiceImplTest {
         featureDef.setFreeQuotaPeriod("monthly");
         featureDef.setIsActive(true);
         return featureDef;
+    }
+
+    @Test void annualWindowUsesContractTimeThroughFinalMonth() {
+        var start=LocalDateTime.parse("2026-01-15T00:00:00");
+        var end=start.plusYears(1);
+        var plan=plan("basic_yearly",3L,3L,2L);
+        plan.setBillingInterval("year"); plan.setPriceCents(61900);
+        var plus=plan("plus_yearly",6L,6L,4L);
+        plus.setBillingInterval("year"); plus.setPriceCents(119900);
+        var sub=subscription("user_1","basic_yearly","active",start,start.plusMonths(1));
+        sub.setCurrentPeriodStart(start);sub.setCurrentPeriodEnd(end);
+        sub.setCurrentPeriodTimeZone("UTC");sub.setQuotaPeriodTimeZone("UTC");
+        sub.setStripeSubscriptionId("sub_yearly");
+        var row=quota(11L,"task_create",0L,0L,0L);
+        row.setPlanPeriodStart(start.plusHours(8));row.setPlanPeriodEnd(start.plusMonths(1).plusHours(8));
+        when(userSubscriptionMapper.selectByUser("user_1")).thenReturn(sub);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(sub);
+        when(userSubscriptionMapper.update(any(),any(Wrapper.class))).thenReturn(1);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(plan);
+        when(userAiQuotaMapper.selectOne(any(Wrapper.class))).thenReturn(row);
+        when(userAiQuotaMapper.updateById(any(UserAiQuotaEntity.class))).thenReturn(1);
+        when(userAiQuotaMapper.update(isNull(),any(Wrapper.class))).thenReturn(1);
+        var keys=new java.util.HashSet<String>();
+        when(quotaLedgerMapper.insert(any(QuotaLedgerEntity.class))).thenAnswer(i->{
+            var key=((QuotaLedgerEntity)i.getArgument(0)).getIdempotencyKey();
+            assertEquals(true,keys.add(key));return 1;
+        });
+        var service=new PlanQuotaServiceImpl(subscriptionPlanMapper,aiFeatureDefsMapper,userAiQuotaMapper,quotaLedgerMapper,userSubscriptionMapper);
+        service.refreshPlanQuotaIfNeeded("user_1","task_create",start.plusMonths(1).plusHours(9));
+        var mar=start.plusMonths(2);
+        assertEquals(start.plusMonths(1),sub.getQuotaPeriodStart());
+        assertEquals(mar.plusHours(8),row.getPlanPeriodEnd());
+        row.setPlanBalance(0L);
+        var nowUtc=mar.minusHours(7);
+        var quoteType=com.studyagent.infra.service.billing.UpgradeChargeCalculator.class;
+        java.util.function.Supplier<com.studyagent.infra.service.billing.UpgradeChargeQuote> calc=()->ReflectionTestUtils.invokeMethod(
+               quoteType,"quoteFromUtc",plan,plus,sub.getQuotaPeriodStart(),end,nowUtc,61900,"in_1",0,java.time.ZoneId.of(sub.getQuotaPeriodTimeZone()));
+        assertEquals(68317,calc.get().getAmountCents());
+        service.refreshPlanQuotaIfNeeded("user_1","task_create",mar.plusHours(1));
+        assertEquals(start.plusMonths(1),sub.getQuotaPeriodStart());
+        assertEquals(0L,row.getPlanBalance());
+        assertEquals("UTC",sub.getQuotaPeriodTimeZone());
+        assertEquals(68317,calc.get().getAmountCents());
+        sub.setCancelAtPeriodEnd(true);
+        for(int n=2;n<12;n++){
+            row.setPlanBalance(0L);
+            service.refreshPlanQuotaIfNeeded("user_1","task_create",start.plusMonths(n).plusHours(9));
+        }
+        assertEquals(11,keys.size());
+        assertEquals(end.plusHours(8),row.getPlanPeriodEnd());
+        row.setPlanBalance(0L);
+        service.refreshPlanQuotaIfNeeded("user_1","task_create",end.plusHours(1));
+        assertEquals(end.minusMonths(1),sub.getQuotaPeriodStart());assertEquals(end.plusHours(8),row.getPlanPeriodEnd());
+        assertEquals(0L,row.getPlanBalance());
+        service.refreshPlanQuotaIfNeeded("user_1","task_create",end.plusHours(9));
+        assertEquals(0L,row.getPlanBalance());
+        assertEquals(end.minusMonths(1),sub.getQuotaPeriodStart());
+    }
+
+    @Test void paidRecoveryHonorsFirstAllowanceEndAcrossUtcMonthBoundary() {
+        var start = LocalDateTime.parse("2027-03-01T01:00");
+        var firstEnd = LocalDateTime.parse("2027-03-29T01:00");
+        var sub = subscription("user_1", "basic_yearly", "active", start, firstEnd);
+        sub.setCurrentPeriodStart(start);
+        sub.setCurrentPeriodEnd(start.plusYears(1));
+        sub.setQuotaPeriodTimeZone("Asia/Shanghai");
+        sub.setCurrentPeriodTimeZone("Asia/Shanghai");
+        sub.setStripeSubscriptionId("sub_replaced");
+        var plan = plan("basic_yearly", 3L, 3L, 2L);
+        plan.setBillingInterval("year");
+        var row = quota(11L, "task_create", 0L, 0L, 0L);
+        row.setPlanPeriodStart(start); row.setPlanPeriodEnd(firstEnd);
+        when(userSubscriptionMapper.selectByUser("user_1")).thenReturn(sub);
+        when(userSubscriptionMapper.selectByUserForUpdate("user_1")).thenReturn(sub);
+        when(userSubscriptionMapper.update(any(),any(Wrapper.class))).thenReturn(1);
+        when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(plan);
+        when(userAiQuotaMapper.selectOne(any(Wrapper.class))).thenReturn(row);
+        when(userAiQuotaMapper.updateById(any(UserAiQuotaEntity.class))).thenReturn(1);
+        var service = new PlanQuotaServiceImpl(subscriptionPlanMapper, aiFeatureDefsMapper,
+                userAiQuotaMapper, quotaLedgerMapper, userSubscriptionMapper);
+        service.refreshPlanQuotaIfNeeded("user_1", "task_create", firstEnd);
+        assertEquals(firstEnd, row.getPlanPeriodStart());
+        row.setPlanBalance(1L);
+        service.refreshPlanQuotaIfNeeded("user_1", "task_create", start.plusMonths(1).plusHours(1));
+        assertEquals(1L, row.getPlanBalance());
     }
 }

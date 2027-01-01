@@ -5,7 +5,6 @@ import com.studyagent.infra.entity.SubscriptionPlanEntity;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
-import java.time.temporal.ChronoUnit;
 
 public final class UpgradeChargeCalculator {
     static final int TRANSFER_VERSION = 3;
@@ -94,6 +93,9 @@ public final class UpgradeChargeCalculator {
                     .build();
         }
 
+        if (quotaPeriodStart != null && quotaPeriodStart.isAfter(now))
+            throw new com.studyagent.service.domain.billing.BillingDomainException(
+                    "UPGRADE_QUOTE_UNAVAILABLE", "Annual allowance period has not started");
         int remainingMonths = calculateRemainingAnnualMonthsExcludingCurrent(quotaPeriodStart, currentPeriodEnd, now);
         int credit = annualCredit(Math.max(0, currentNetPaidCents), carriedCreditCents, remainingMonths, targetPlan.getPriceCents());
         int amountCents = Math.max(targetPlan.getPriceCents() - credit, 0);
@@ -130,15 +132,19 @@ public final class UpgradeChargeCalculator {
         if (quotaPeriodStart == null || currentPeriodEnd == null || !quotaPeriodStart.isBefore(currentPeriodEnd)) {
             return 0;
         }
-        LocalDateTime currentWindowStart = quotaPeriodStart;
-        while (!currentWindowStart.plusMonths(1).isAfter(now)) {
-            currentWindowStart = currentWindowStart.plusMonths(1);
-        }
-        LocalDateTime nextWindowStart = currentWindowStart.plusMonths(1);
+        var window = AnnualQuotaWindow.at(quotaPeriodStart, currentPeriodEnd, now);
+        if (window == null) return 0;
+        LocalDateTime nextWindowStart = window.end();
         if (!nextWindowStart.isBefore(currentPeriodEnd)) {
             return 0;
         }
-        long remaining = ChronoUnit.MONTHS.between(nextWindowStart, currentPeriodEnd);
-        return (int) Math.max(remaining, 0);
+        // Jan 29 -> Feb 28 and a leap-day anniversary are complete calendar months
+        // even when ChronoUnit.MONTHS truncates the shorter final month.
+        int remaining = 0;
+        while (!nextWindowStart.plusMonths(1).isAfter(currentPeriodEnd)) {
+            remaining++;
+            nextWindowStart = nextWindowStart.plusMonths(1);
+        }
+        return remaining;
     }
 }

@@ -15,6 +15,7 @@ import com.studyagent.infra.entity.SubscriptionPlanEntity;
 import com.studyagent.infra.entity.UserAiQuotaEntity;
 import com.studyagent.infra.entity.UserSubscriptionEntity;
 import com.studyagent.infra.service.simulation.SimulationQuotaLedgerService;
+import com.studyagent.infra.service.billing.AnnualQuotaWindow;
 import com.studyagent.infra.mapper.AiFeatureDefsMapper;
 import com.studyagent.infra.mapper.QuotaLedgerMapper;
 import com.studyagent.infra.mapper.SubscriptionPlanMapper;
@@ -30,12 +31,16 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 @Slf4j
@@ -137,7 +142,7 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
         if (businessNow == null) throw new IllegalStateException("RECOVERY_BUSINESS_TIME_MISSING");
         applyPlanGrantFromSource(clerkUserId, subscriptionId, planCode, quotaPeriodStart, quotaPeriodEnd,
                 invoiceId, "invoice", "invoice", LEDGER_TYPE_PLAN_RESET, false, GRANT_TYPE_SUBSCRIPTION_RENEWAL,
-                DateTimeFormats.fromInstant(businessNow));
+                DateTimeFormats.fromInstant(businessNow), false);
     }
 
     @Override
@@ -431,7 +436,22 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
 
         boolean missingPlanWindow = quota.getPlanPeriodStart() == null || quota.getPlanPeriodEnd() == null;
         LocalDateTime currentPlanEnd = quota.getPlanPeriodEnd();
-        boolean planWindowExpired = currentPlanEnd != null && now.isAfter(currentPlanEnd);
+        boolean planWindowExpired = currentPlanEnd != null && !now.isBefore(currentPlanEnd);
+        // An unpaid renewal must not extend the previous active row indefinitely.
+        // Keep expiry/cleanup available and compare Stripe UTC against the app clock.
+        if (("year".equals(billingInterval) || missingPlanWindow) && subscription.getCurrentPeriodEnd() != null) {
+            String zone = subscription.getCurrentPeriodTimeZone();
+            try {
+                var end = subscription.getCurrentPeriodEnd().atZone(zone == null || zone.isBlank()
+                        ? DateTimeFormats.APP_ZONE : ZoneId.of(zone)).toInstant();
+                if (!now.atZone(DateTimeFormats.APP_ZONE).toInstant().isBefore(end)) {
+                    if (planWindowExpired) expireMonthlyPlanQuota(clerkUserId, subscription, quota, featureCode, now);
+                    return;
+                }
+            } catch (java.time.DateTimeException unknownZone) {
+                return;
+            }
+        }
         if ("year".equals(billingInterval)) {
             refreshAnnualPlanQuota(clerkUserId, subscription, quota, featureCode, plan, now);
             return;
@@ -560,17 +580,27 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
             String grantType) {
         applyPlanGrantFromSource(clerkUserId, subscriptionId, planCode, quotaPeriodStart, quotaPeriodEnd,
                 sourceId, sourceType, idempotencyPrefix, ledgerType, additive, grantType,
-                resolveRefreshTime(subscriptionId, DateTimeFormats.now()));
+                resolveRefreshTime(subscriptionId, DateTimeFormats.now()),
+                !additive && "invoice".equals(sourceType) && GRANT_TYPE_SUBSCRIPTION_RENEWAL.equals(grantType));
     }
 
     private void applyPlanGrantFromSource(String clerkUserId, String subscriptionId, String planCode,
             Instant quotaPeriodStart, Instant quotaPeriodEnd, String sourceId, String sourceType,
-            String idempotencyPrefix, String ledgerType, boolean additive, String grantType, LocalDateTime now) {
+            String idempotencyPrefix, String ledgerType, boolean additive, String grantType, LocalDateTime now,
+            boolean ordinaryRenewal) {
         SubscriptionPlanEntity plan = requirePlan(planCode);
         LocalDateTime periodStart = DateTimeFormats.fromInstant(quotaPeriodStart);
         LocalDateTime periodEnd = DateTimeFormats.fromInstant(quotaPeriodEnd);
+        boolean initial = GRANT_TYPE_SUBSCRIPTION_INITIAL.equals(grantType)
+                || IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL.equals(grantType);
+        Set<String> refreshed = initial || ordinaryRenewal
+                ? matchingRefreshes(clerkUserId, subscriptionId, planCode, quotaPeriodStart, quotaPeriodEnd) : Set.of();
 
         for (FeatureGrant featureGrant : featureGrants(plan)) {
+            if (refreshed.contains(featureGrant.featureCode())) {
+                alignRefreshedWindow(clerkUserId, featureGrant.featureCode(), quotaPeriodStart, quotaPeriodEnd, now);
+                continue;
+            }
             String idempotencyKey = idempotencyPrefix + ":" + sourceId + ":"
                     + (additive ? "upgrade" : "plan") + ":" + featureGrant.featureCode();
             if (hasLedger(featureGrant.featureCode(), ledgerType, idempotencyKey)) {
@@ -622,11 +652,59 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
                     periodStart,
                     periodEnd);
         }
-        if (simulationQuotaLedgerService != null) {
+        if (simulationQuotaLedgerService != null && !refreshed.contains(FeatureCode.SIMULATION.getCode())) {
             simulationQuotaLedgerService.recordPlanGrant(
                     clerkUserId, subscriptionId, planCode, ledgerType, sourceType, sourceId,
                     idempotencyPrefix, additive, defaultLong(plan.getAssignmentQuota()),
                     periodStart, periodEnd, now);
+        }
+    }
+
+    // The subscription refresh may have written UTC wall times. The quota expiry
+    // comparison uses app time. Only adjust the original window, never a later grant.
+    private void alignRefreshedWindow(String user, String feature, Instant start, Instant end, LocalDateTime now) {
+        var quota = userAiQuotaMapper.selectOne(new LambdaQueryWrapper<UserAiQuotaEntity>()
+                .eq(UserAiQuotaEntity::getClerkUserId, user)
+                .eq(UserAiQuotaEntity::getFeatureCode, feature).last("LIMIT 1 FOR UPDATE"));
+        if (quota == null || !LocalDateTime.ofInstant(start, ZoneOffset.UTC).equals(quota.getPlanPeriodStart())
+                || !LocalDateTime.ofInstant(end, ZoneOffset.UTC).equals(quota.getPlanPeriodEnd())
+                || DateTimeFormats.fromInstant(end).equals(quota.getPlanPeriodEnd())) return;
+        quota.setPlanPeriodStart(DateTimeFormats.fromInstant(start));
+        quota.setPlanPeriodEnd(DateTimeFormats.fromInstant(end));
+        quota.setUpdatedAt(now);
+        updateQuotaOrThrow(quota, "align refreshed quota window");
+    }
+
+    // During webhook lag a first visit can already have funded (and spent) part of
+    // the current allowance. Refresh rows use the subscription's wall clock, whereas
+    // invoice grants use the application zone. Match the full window in a single zone.
+    private Set<String> matchingRefreshes(String user, String subscription, String plan, Instant start, Instant end) {
+        var rows = quotaLedgerMapper.selectList(new LambdaQueryWrapper<QuotaLedgerEntity>()
+                .eq(QuotaLedgerEntity::getClerkUserId, user)
+                .eq(QuotaLedgerEntity::getSubscriptionId, subscription)
+                .eq(QuotaLedgerEntity::getLedgerType, LEDGER_TYPE_PLAN_REFRESH)
+                .eq(QuotaLedgerEntity::getSourceType, "subscription")
+                .eq(QuotaLedgerEntity::getSourceId, subscription));
+        Set<String> features = new HashSet<>();
+        for (var row : rows) {
+            if (!user.equals(row.getClerkUserId()) || !subscription.equals(row.getSubscriptionId())
+                    || !subscription.equals(row.getSourceId())) continue;
+            RefreshWindow window = GSON.fromJson(row.getBizContext(), RefreshWindow.class);
+            if (window == null || !plan.equals(window.planCode())) continue;
+            if (window.matches(start, end, ZoneOffset.UTC) || window.matches(start, end, DateTimeFormats.APP_ZONE)) {
+                features.add(row.getFeatureCode());
+            }
+        }
+        return features;
+    }
+
+    private record RefreshWindow(
+            @com.google.gson.annotations.SerializedName("plan_code") String planCode,
+            @com.google.gson.annotations.SerializedName("quota_period_start") String periodStart,
+            @com.google.gson.annotations.SerializedName("quota_period_end") String periodEnd) {
+        boolean matches(Instant start, Instant end, ZoneId zone) {
+            return LocalDateTime.ofInstant(start, zone).toString().equals(periodStart)
+                    && LocalDateTime.ofInstant(end, zone).toString().equals(periodEnd);
         }
     }
 
@@ -641,30 +719,48 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
             return;
         }
 
-        LocalDateTime anchor = subscription.getQuotaPeriodStart();
-        LocalDateTime windowStart = anchor;
-        while (!windowStart.plusMonths(1).isAfter(now)) {
-            windowStart = windowStart.plusMonths(1);
+        // Keep the subscription cursor and its idempotency key in the original
+        // calendar. Balances and comparisons use the application wall clock.
+        ZoneId periodZone;
+        ZoneId quotaZone;
+        try {
+            String period = subscription.getCurrentPeriodTimeZone();
+            String calendar = subscription.getQuotaPeriodTimeZone();
+            periodZone = period == null || period.isBlank() ? DateTimeFormats.APP_ZONE : ZoneId.of(period);
+            quotaZone = calendar == null || calendar.isBlank() ? periodZone : ZoneId.of(calendar);
+        } catch (java.time.DateTimeException unavailable) {
+            return;
         }
-        LocalDateTime windowEnd = windowStart.plusMonths(1);
-        if (paymentRecoveryAccessService != null) {
-            var access = paymentRecoveryAccessService.resolveForUpdate(clerkUserId, subscription.getStripeSubscriptionId());
-            if (access != null && access.paidCycleValid()) {
-                var paidEnd = DateTimeFormats.fromInstant(access.paidPeriodEnd());
-                if (!now.isBefore(paidEnd)) return;
-                if (windowEnd.isAfter(paidEnd)) windowEnd = paidEnd;
-            }
-        }
-
-        syncAnnualSubscriptionQuotaWindow(subscription, windowStart, windowEnd, now);
+        ZoneId calendar = AnnualQuotaWindow.calendar(subscription, quotaZone);
+        var paidStart = subscription.getCurrentPeriodStart() == null ? null
+                : subscription.getCurrentPeriodStart().atZone(periodZone).withZoneSameInstant(calendar).toLocalDateTime();
+        var paidEnd = subscription.getCurrentPeriodEnd() == null ? null
+                : subscription.getCurrentPeriodEnd().atZone(periodZone).withZoneSameInstant(calendar).toLocalDateTime();
+        var calendarNow = now.atZone(DateTimeFormats.APP_ZONE).withZoneSameInstant(calendar).toLocalDateTime();
+        var anchor = subscription.getQuotaPeriodStart().atZone(quotaZone).withZoneSameInstant(calendar).toLocalDateTime();
+        var window = AnnualQuotaWindow.at(anchor, paidEnd, calendarNow, paidStart, calendar);
+        if (window == null) return;
+        var storedStart = window.start().atZone(calendar).withZoneSameInstant(quotaZone).toLocalDateTime();
+        var storedEnd = window.end().atZone(calendar).withZoneSameInstant(quotaZone).toLocalDateTime();
+        LocalDateTime windowStart = DateTimeFormats.fromInstant(window.start().atZone(calendar).toInstant());
+        LocalDateTime windowEnd = DateTimeFormats.fromInstant(window.end().atZone(calendar).toInstant());
+        syncAnnualSubscriptionQuotaWindow(subscription, storedStart, storedEnd, now);
 
         if (windowStart.equals(quota.getPlanPeriodStart()) && windowEnd.equals(quota.getPlanPeriodEnd())) {
             return;
         }
 
         long grantAmount = featureGrantAmount(plan, featureCode);
-        String idempotencyKey = "plan-refresh:" + clerkUserId + ":" + featureCode + ":" + windowStart;
+        String idempotencyKey = "plan-refresh:" + clerkUserId + ":" + featureCode + ":" + storedStart;
         if (hasLedger(featureCode, LEDGER_TYPE_PLAN_REFRESH, idempotencyKey)) {
+            // A pre-fix UTC row may appear expired eight hours early. Align just
+            // this proven window, preserving consumption and the original ledger.
+            if (storedStart.equals(quota.getPlanPeriodStart()) && storedEnd.equals(quota.getPlanPeriodEnd())) {
+                quota.setPlanPeriodStart(windowStart);
+                quota.setPlanPeriodEnd(windowEnd);
+                quota.setUpdatedAt(now);
+                updateQuotaOrThrow(quota, "align annual allowance");
+            }
             return;
         }
 
@@ -722,6 +818,7 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
 
     private String normalizeResetGrantType(String grantType) {
         if (GRANT_TYPE_SUBSCRIPTION_INITIAL.equals(grantType)
+                || IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL.equals(grantType)
                 || GRANT_TYPE_SUBSCRIPTION_RENEWAL.equals(grantType)) {
             return grantType;
         }
@@ -961,7 +1058,7 @@ public class PlanQuotaServiceImpl implements PlanQuotaService {
     private boolean needsPlanRefresh(UserAiQuotaEntity quota, LocalDateTime now) {
         LocalDateTime currentPlanEnd = quota.getPlanPeriodEnd();
         boolean missingPlanWindow = quota.getPlanPeriodStart() == null || currentPlanEnd == null;
-        boolean planWindowExpired = currentPlanEnd != null && now.isAfter(currentPlanEnd);
+        boolean planWindowExpired = currentPlanEnd != null && !now.isBefore(currentPlanEnd);
         return missingPlanWindow || planWindowExpired;
     }
 

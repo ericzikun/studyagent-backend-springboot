@@ -75,7 +75,12 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -89,6 +94,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -105,12 +111,19 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private SubscriptionPaymentRecoveryMapper subscriptionPaymentRecoveryMapper;
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.studyagent.infra.mapper.StripeWebhookEventMapper studyPaymentEvents;
+
     private static final Set<String> BLOCKING_SUBSCRIPTION_STATUSES = Set.of(
             "active", "trialing", "past_due", "unpaid", "incomplete", "paused"
     );
-    private static final Set<String> PAID_PENDING_MANUAL_UPGRADE_STATUSES = Set.of(
-            "paid", "switching", "switched", "switch_failed", "quota_failed", "review_required"
-    );
+    private static final List<String> OPEN_CHECKOUT_STATES = List.of(
+            "pending", "pending_checkout", "checkout_created");
+    private static final List<String> MEMBERSHIP_PAYMENT_TYPES = List.of(
+            "subscription_upgrade_manual", "subscription_upgrade", "subscription_replacement",
+            "subscription_initial", IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL, IntroTrialPlans.ORDER_TYPE_PRO_TRIAL_ONCE);
+    private static final List<String> UNSETTLED_PAYMENT_STATES = List.of(
+            "paid", "switching", "switched", "switch_failed", "quota_failed", "review_required", "refund_pending");
     private static final Gson GSON = new Gson();
     private static final int DEFAULT_BILLING_RECORD_LIMIT = 50;
     private static final int MAX_BILLING_RECORD_LIMIT = 50;
@@ -177,6 +190,8 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     private PaymentRecoveryProperties paymentRecoveryProperties;
     @org.springframework.beans.factory.annotation.Autowired
     private org.springframework.transaction.PlatformTransactionManager transactionManager;
+    @org.springframework.beans.factory.annotation.Autowired
+    private CheckoutCreationGuard checkoutGuard;
 
 
 
@@ -579,7 +594,32 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 || !("month".equals(plan.getBillingInterval()) || "year".equals(plan.getBillingInterval()))) {
             throw new BillingDomainException("PRICING_NOT_ELIGIBLE", "Choose a current formal subscription plan");
         }
-        SubscriptionPlanEntity selected = pricedPlanForSale(plan, true);
+        return plan;
+    }
+
+    private SubscriptionPlanEntity priceReplacement(SubscriptionPlanEntity plan, UserSubscriptionEntity current,
+                                                      PaymentRecoverySummary summary) {
+        String currency = summary == null ? null : summary.currency();
+        if (currency == null || !currency.matches("[a-zA-Z]{3}")
+                || (hasText(current.getCurrency()) && !currency.equalsIgnoreCase(current.getCurrency())))
+            throw BillingPricingService.unavailable("Cannot verify the original subscription currency");
+        // Reuse the existing contract price registry. Legacy contracts also require a live price lookup,
+        // even when new-purchase regional pricing is disabled.
+        SubscriptionPlanEntity selected = zonePricing.memberSelection(current, plan.getPlanCode(),
+                        ZonePricingSelectionService.KIND_SUBSCRIPTION_PLAN)
+                .map(selection -> applyPlanSelection(plan, selection))
+                .orElseGet(() -> {
+                    if (!hasText(plan.getStripePriceId()))
+                        throw BillingPricingService.unavailable("Missing replacement price");
+                    SubscriptionPlanEntity copy = new SubscriptionPlanEntity();
+                    org.springframework.beans.BeanUtils.copyProperties(plan, copy);
+                    copy.setCurrency(currency.toLowerCase(java.util.Locale.ROOT));
+                    copy.setPriceCents(pricingService.amount(plan.getStripePriceId(), copy.getCurrency(), null, null,
+                            plan.getBillingInterval(), true, plan.getStripeProductId()));
+                    return copy;
+                });
+        if (!currency.equalsIgnoreCase(selected.getCurrency()) || selected.getPriceCents() == null || selected.getPriceCents() <= 0)
+            throw BillingPricingService.unavailable("Replacement price unavailable in subscription currency");
         if (!hasText(selected.getStripePriceId()))
             throw new BillingDomainException("PLAN_PRICE_NOT_CONFIGURED", "Stripe Price is not configured for the formal target");
         return selected;
@@ -598,7 +638,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         paymentRecoveryService.assertReplacementEligible(user, id);
         UserSubscriptionEntity current = findByUser(user);
         if (current == null) throw new BillingDomainException("BILLING_RECORD_NOT_FOUND", "Recovery record not found");
-        return recoveryReplacementQuote(user, id, plan, current);
+        return recoveryReplacementQuote(user, id, priceReplacement(plan, current, paymentRecoveryService.summary(user,id)), current);
     }
 
     @Override
@@ -617,6 +657,8 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         UserSubscriptionEntity current = findByUser(user);
         if (current == null || !hasText(current.getStripeCustomerId()))
             throw new BillingDomainException("STRIPE_CUSTOMER_NOT_FOUND", "Recovery billing customer is unavailable");
+        PaymentRecoverySummary summary = paymentRecoveryService.summary(user, id);
+        plan = priceReplacement(plan, current, summary);
         BillingQuote quote = recoveryReplacementQuote(user, id, plan, current);
         if (!hasText(command.quoteVersion()) || !hasText(command.expectedCurrency()) || command.expectedAmountCents() == null)
             throw new com.studyagent.service.domain.billing.BillingPricingException("PRICING_QUOTE_REQUIRED", quote);
@@ -629,9 +671,8 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             RechargeOrderEntity order = rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
                     .eq(RechargeOrderEntity::getOrderNo, active.getOrderNo())
                     .eq(RechargeOrderEntity::getClerkUserId, user).last("LIMIT 1"));
-            return recoveryCheckoutResult(user, id, current, plan, quote, active, order, command.resumeToken());
+            return recoveryCheckoutResult(user, id, current, plan, active, order, command.resumeToken());
         }
-        PaymentRecoverySummary summary = paymentRecoveryService.summary(user, id);
         Instant expires = Instant.now().plusSeconds(31 * 60);
         if (summary.deadlineAt() == null) throw new BillingDomainException("PAYMENT_PROCESSING", "Recovery deadline is being verified");
         Instant deadline = summary.deadlineAt().atZone(com.studyagent.common.datetime.DateTimeFormats.APP_ZONE).toInstant();
@@ -656,11 +697,13 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         var reservation = paymentRecoveryService.reserveReplacement(user, id, order, params, expires);
         paymentRecoveryService.runDueAction(reservation.actionId());
         var saved = paymentRecoveryService.replacement(user, reservation.orderNo());
-        return recoveryCheckoutResult(user, id, current, plan, quote, saved, order, command.resumeToken());
+        if (saved != null && "CANCELED".equals(saved.getState()) && !hasText(saved.getCheckoutSessionId()))
+            throw new BillingDomainException("STRIPE_ERROR", "Checkout was not created. Refresh your subscription before trying again.");
+        return recoveryCheckoutResult(user, id, current, plan, saved, order, command.resumeToken());
     }
 
     private CheckoutSessionResult recoveryCheckoutResult(String user, long id, UserSubscriptionEntity current,
-            SubscriptionPlanEntity plan, BillingQuote quote,
+            SubscriptionPlanEntity plan,
             com.studyagent.infra.entity.SubscriptionRecoveryReplacementEntity replacement, RechargeOrderEntity order, String resumeToken) {
         if (replacement == null || !"OPEN".equals(replacement.getState()) || !hasText(replacement.getCheckoutSessionId()))
             throw new BillingDomainException("PAYMENT_PROCESSING", "Checkout creation is being verified");
@@ -674,9 +717,16 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 || !current.getStripeCustomerId().equals(session.getCustomer())
                 || session.getExpiresAt() == null || session.getExpiresAt() <= Instant.now().getEpochSecond() || !hasText(session.getUrl()))
             throw new BillingDomainException("PAYMENT_PROCESSING", "Checkout status must be verified");
+        // The request already confirmed the current price. Reconfirming it cannot
+        // change an existing Checkout. Keep its reservation until an explicit exit.
         if (order == null || !"subscription_replacement".equals(order.getOrderType())
+                || !replacement.getOrderNo().equals(order.getOrderNo())
+                || !replacement.getCheckoutSessionId().equals(session.getId())
+                || (hasText(order.getStripeSessionId()) && !session.getId().equals(order.getStripeSessionId()))
+                || !plan.getPlanCode().equals(metadata.get("plan_code"))
+                || !plan.getPlanCode().equals(order.getTargetPlanCode())
                 || !matchesCheckoutSnapshot(session, order, plan.getPriceCents(), plan.getCurrency(), plan.getStripePriceId()))
-            throw new com.studyagent.service.domain.billing.BillingPricingException("PRICING_QUOTE_CHANGED", quote);
+            throw new BillingDomainException("PAYMENT_PROCESSING", "Refresh the existing replacement checkout");
         try {
             paymentRecoveryService.assertReplacementEligible(user, id);
         } catch (BillingDomainException noLongerEligible) {
@@ -729,7 +779,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 if (BillingEntitlementPolicy.requiresPaymentResolution(current.getStatus())) {
                     if (isIncompleteSubscription(current)) {
                         SubscriptionPlanEntity pricedPlan = pricedPlanForSale(plan, true);
-                        if (reusableInitialCheckoutForIncomplete(user, pricedPlan, null) != null) {
+                        if (reusableInitialCheckoutForIncomplete(user, pricedPlan, null, InitialCheckoutMode.QUOTE) != null) {
                             return initialPurchaseQuote(user, pricedPlan);
                         }
                     }
@@ -743,7 +793,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 if (action == PlanChangeAction.DEFERRED_CHANGE) return deferredPurchaseQuote(user, plan, current);
                 if (action != PlanChangeAction.IMMEDIATE_UPGRADE)
                     throw new BillingDomainException("PRICING_NOT_ELIGIBLE", "This plan is not a purchasable change");
-                assertNoPaidPendingManualUpgrade(current);
+                assertMembershipPaymentSettled(rechargeOrderMapper, user, false);
                 UpgradeChargeQuote charge = manualUpgradeQuote(user, source, plan, current);
                 return upgradePurchaseQuote(user, plan, current, charge);
             }
@@ -754,7 +804,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             assertRecoveryFeatureAllowed(findByUser(user), "addon_purchase");
             if (!isPaidMember(user)) throw new BillingDomainException("PRICING_NOT_ELIGIBLE", "A paid membership is required");
             AddonPackageDefEntity addon = pricedAddonForContract(findByUser(user), requireAddon(sku), currencyForMember(user));
-            return simpleQuote(user, kind, sku, addon.getCurrency(), addon.getPriceCents(), null, null, null,
+            return simpleQuote(user, kind, addon.getAddonCode(), addon.getCurrency(), addon.getPriceCents(), null, null, null,
                     zoneQuoteContext(addon.getStripePriceId(), addon.getStripePriceId()));
         }
         if ("study_pass".equals(kind)) {
@@ -766,7 +816,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 throw new BillingDomainException("PRICING_NOT_ELIGIBLE", "Manage the existing Study Pass subscription first");
             StudyPassProductEntity pass = pricedStudyPassForSale(requireStudyPassProduct(sku), pricingService.newPurchaseCurrency());
             boolean recurring = "subscription".equals(pass.getBillingType());
-            return simpleQuote(user, kind, sku, pass.getCurrency(), pass.getPriceCents(), recurring ? "month" : null,
+            return simpleQuote(user, kind, pass.getPassCode(), pass.getCurrency(), pass.getPriceCents(), recurring ? "month" : null,
                     null, recurring ? pass.getPriceCents() : null,
                     zoneQuoteContext(pass.getStripePriceId(), pass.getStripePriceId()));
         }
@@ -813,8 +863,10 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 .build();
     }
 
+    // The user row serializes purchases, including when the order range is empty.
+    // Avoid next-key locks on other buyers' insert positions while calling Stripe.
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public CheckoutSessionResult createSubscriptionCheckout(
             String clerkUserId,
             String customerEmail,
@@ -844,6 +896,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             requireStripeConfigured();
         }
         SubscriptionPlanEntity plan = requirePlan(planCode, !mockCheckout);
+        planCode = plan.getPlanCode();
         assertSellableIntroTrialPlan(plan);
         assertProTrialAvailable(clerkUserId, plan);
         UserSubscriptionEntity userSubscription = getOrCreateUserSubscription(clerkUserId);
@@ -860,16 +913,18 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                     resumeToken);
         }
         UserSubscriptionEntity lockedSubscription = userSubscriptionMapper.selectByUserForUpdate(clerkUserId);
-        if (lockedSubscription != null) {
-            userSubscription = lockedSubscription;
-        }
+        if (lockedSubscription == null) throw initialPaymentPending();
+        userSubscription = lockedSubscription;
+        assertCurrentSubscriptionCannotBuyIntroTrial(userSubscription, plan);
         assertRecoveryMutationAllowed(userSubscription, true);
+        if (checkoutGuard != null) checkoutGuard.checkMembership(clerkUserId, null);
+        assertMembershipPaymentSettled(rechargeOrderMapper, clerkUserId, true);
         if (BillingEntitlementPolicy.requiresPaymentResolution(userSubscription.getStatus())
                 && isRealStripeReference(userSubscription.getStripeSubscriptionId())) {
             if (isIncompleteSubscription(userSubscription)) {
                 SubscriptionPlanEntity pricedPlan = pricedPlanForSale(plan, true);
                 CheckoutSessionResult reusable = reusableInitialCheckoutForIncomplete(
-                        clerkUserId, pricedPlan, resumeToken);
+                        clerkUserId, pricedPlan, resumeToken, InitialCheckoutMode.RESUME);
                 if (reusable != null) {
                     confirmInitialPurchase(clerkUserId, pricedPlan);
                     return reusable;
@@ -917,14 +972,19 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 ? IntroTrialPlans.PURCHASE_TYPE_INTRO_TRIAL
                 : "subscription";
 
+        // Do not close a valid formal Checkout when the requested trial cannot be sold.
+        if (introTrialCheckout) {
+            assertIntroTrialEligible(userSubscription, userSubscription.getStripeCustomerId());
+        }
         CheckoutSessionResult reusableCheckout = findReusableInitialCheckout(
-                clerkUserId, planCode, plan, resumeToken, orderType);
+                clerkUserId, planCode, plan, resumeToken, orderType, InitialCheckoutMode.CREATE, userSubscription.getStripeCustomerId());
         if (reusableCheckout != null) {
             return reusableCheckout;
         }
 
+        String previousCustomer = userSubscription.getStripeCustomerId();
         String customerId = ensureStripeCustomer(userSubscription, clerkUserId, customerEmail);
-        if (introTrialCheckout) {
+        if (introTrialCheckout && !Objects.equals(previousCustomer, customerId)) {
             assertIntroTrialEligible(userSubscription, customerId);
         }
         String finalSuccessUrl = resolveCheckoutSuccessUrl(requestedSuccessUrl, resumeToken);
@@ -1022,6 +1082,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             String finalSuccessUrl, String finalCancelUrl, SessionCreateParams.SubscriptionData subscriptionData,
             String purchaseType, String conversionPlanCode, Map<String, String> metadata, Long expiresAt) {
         SessionCreateParams.Builder builder = SessionCreateParams.builder()
+                .putMetadata("checkout_attempt_id", UUID.randomUUID().toString())
                 .setMode(SessionCreateParams.Mode.SUBSCRIPTION)
                 .setCurrency(plan.getCurrency())
                 .setAllowPromotionCodes(true)
@@ -1087,14 +1148,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 .build();
     }
 
-    private CheckoutSessionResult findReusableInitialCheckout(
-            String clerkUserId,
-            String planCode,
-            SubscriptionPlanEntity plan,
-            String resumeToken,
-            String orderType) {
-        return findReusableInitialCheckout(clerkUserId, planCode, plan, resumeToken, orderType, true);
-    }
+    private enum InitialCheckoutMode { QUOTE, RESUME, CREATE }
 
     private CheckoutSessionResult findReusableInitialCheckout(
             String clerkUserId,
@@ -1102,53 +1156,157 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             SubscriptionPlanEntity plan,
             String resumeToken,
             String orderType,
-            boolean expireWhenUnusable) {
-        RechargeOrderEntity pending = rechargeOrderMapper.selectOne(
-                new LambdaQueryWrapper<RechargeOrderEntity>()
-                        .eq(RechargeOrderEntity::getClerkUserId, clerkUserId)
-                        .eq(RechargeOrderEntity::getOrderType, orderType)
-                        .in(RechargeOrderEntity::getStatus,
-                                List.of("pending", "pending_checkout", "checkout_created"))
-                        .orderByDesc(RechargeOrderEntity::getCreatedAt)
-                        .last(expireWhenUnusable ? "LIMIT 1 FOR UPDATE" : "LIMIT 1"));
-        if (pending == null || !hasText(pending.getStripeSessionId())) {
-            return null;
-        }
+            InitialCheckoutMode mode, String lockedCustomer) {
+        // Resuming a real payment needs a locked read but cannot close another page.
+        boolean expireWhenUnusable = mode == InitialCheckoutMode.CREATE;
+        var pendingOrders = membershipCheckoutOrders(rechargeOrderMapper, clerkUserId, mode != InitialCheckoutMode.QUOTE);
+        Session reusable = null;
+        Map<Long, Session> toClose = new LinkedHashMap<>();
         try {
-            Session session = retrieveStripeCheckoutSession(pending.getStripeSessionId());
-            long nowEpoch = Instant.now().getEpochSecond();
-            boolean notExpired = session.getExpiresAt() == null || session.getExpiresAt() > nowEpoch;
-            boolean samePlan = planCode.equals(pending.getPlanCode());
-            if (samePlan
-                    && matchesCheckoutSnapshot(session, pending, plan.getPriceCents(), plan.getCurrency(), plan.getStripePriceId())
-                    && "open".equals(session.getStatus())
-                    && notExpired
-                    && hasText(session.getUrl())) {
-                return CheckoutSessionResult.builder()
-                        .checkoutKind("session")
-                        .sessionId(session.getId())
-                        .referenceId(session.getId())
-                        .checkoutUrl(session.getUrl())
-                        .expiresAt(session.getExpiresAt())
-                        .resumeToken(resumeToken)
-                        .quotedAmountCents(plan.getPriceCents())
-                        .build();
-            }
-            if ("complete".equals(session.getStatus()) || "paid".equals(session.getPaymentStatus())) {
-                throw new BillingDomainException(
-                        "SUBSCRIPTION_CHANGE_PENDING",
-                        "The existing subscription payment is still being applied");
-            }
-            if (expireWhenUnusable) {
-                if ("open".equals(session.getStatus())) {
-                    expireStripeCheckoutSession(session);
+            for (var order : pendingOrders) {
+                if (!clerkUserId.equals(order.getClerkUserId())) throw initialPaymentPending();
+                boolean formalPurchase = expireWhenUnusable && "subscription_initial".equals(orderType)
+                        && "subscription_initial".equals(order.getOrderType());
+                if (!hasText(order.getStripeSessionId())) {
+                    if (formalPurchase) recordInitialReviewAfterRollback(order, InitialPaymentCheck.Result.MISSING_SESSION);
+                    throw initialPaymentPending();
                 }
-                markCheckoutOrderExpired(pending.getId(), "stripe_session_not_reusable");
+                Session session;
+                if (formalPurchase) {
+                    session = inspectInitialCheckout(order, lockedCustomer);
+                    if (session == null) continue; // Confirmed terminal, never reuse or expire remotely.
+                } else {
+                    session = retrieveStripeCheckoutSession(order.getStripeSessionId());
+                    verifyUnpaidCheckout(order, session);
+                }
+                if ("expired".equals(session.getStatus())) {
+                    if (expireWhenUnusable) toClose.put(order.getId(), session);
+                    continue;
+                }
+                if (reusable == null && orderType.equals(order.getOrderType()) && planCode.equals(order.getPlanCode())
+                        && hasText(session.getUrl()) && session.getExpiresAt() != null
+                        && session.getExpiresAt() > Instant.now().getEpochSecond()
+                        && matchesCheckoutSnapshot(session, order, plan.getPriceCents(), plan.getCurrency(), plan.getStripePriceId())) {
+                    reusable = session;
+                } else if (expireWhenUnusable) {
+                    toClose.put(order.getId(), session);
+                } else {
+                    return null; // An incomplete contract can only resume its own unambiguous Checkout.
+                }
             }
-            return null;
+            for (var entry : toClose.entrySet()) {
+                Session old = entry.getValue();
+                if ("open".equals(old.getStatus())) {
+                    expireAndVerifyUnpaid(old);
+                }
+                markCheckoutOrderExpired(entry.getKey(), "stripe_session_not_reusable");
+            }
         } catch (StripeException e) {
-            throw stripeFailure("Inspect existing subscription Checkout failed", e);
+            throw stripeFailure("Inspect or close existing subscription Checkout failed", e);
         }
+        if (reusable == null) return null;
+        return CheckoutSessionResult.builder()
+                .checkoutKind("session")
+                .sessionId(reusable.getId())
+                .referenceId(reusable.getId())
+                .checkoutUrl(reusable.getUrl())
+                .expiresAt(reusable.getExpiresAt())
+                .resumeToken(resumeToken)
+                .quotedAmountCents(plan.getPriceCents())
+                .build();
+    }
+
+    InitialPaymentHistory initialPaymentHistory(String invoice) throws StripeException {
+        return InitialPaymentHistory.Reader.retrieve(invoice);
+    }
+
+    com.stripe.model.ChargeCollection initialPaymentCharges(String payment) throws StripeException {
+        return Charge.list(Map.of("payment_intent", payment, "limit", 100L));
+    }
+
+    boolean hasConflictingInitialReceipt(RechargeOrderEntity order, String subscription, String invoice, String payment) {
+        Long others = rechargeOrderMapper.selectCount(new LambdaQueryWrapper<RechargeOrderEntity>()
+                .ne(RechargeOrderEntity::getId, order.getId())
+                .and(q -> q.eq(RechargeOrderEntity::getStripeSessionId, order.getStripeSessionId())
+                        .or().eq(RechargeOrderEntity::getStripeSubscriptionId, subscription)
+                        .or().eq(RechargeOrderEntity::getStripeInvoiceId, invoice)
+                        .or().eq(RechargeOrderEntity::getStripePaymentIntentId, payment)));
+        return others == null || others != 0 || studyPaymentEvents.hasInitialPaymentEvidence(
+                order.getStripeSessionId(), invoice, payment);
+    }
+
+    // The member and candidate orders are already locked. Do not release a different row or
+    // overwrite a receipt. The release rolls back with the replacement Checkout on any error.
+    Session inspectInitialCheckout(RechargeOrderEntity order, String customer) {
+        InitialPaymentCheck.Result result;
+        try {
+            var page = retrieveStripeCheckoutSession(order.getStripeSessionId());
+            if (page == null) {
+                result = InitialPaymentCheck.Result.LOOKUP_FAILED;
+            } else if ("complete".equals(page.getStatus()) && "unpaid".equals(page.getPaymentStatus())) {
+                result = InitialPaymentCheck.verify(this, order, page, customer);
+            } else {
+                try {
+                    verifyUnpaidCheckout(order, page);
+                } catch (BillingDomainException blocked) {
+                    recordInitialReviewAfterRollback(order, InitialPaymentCheck.Result.IDENTITY);
+                    throw blocked;
+                }
+                return page;
+            }
+        } catch (StripeException | com.google.gson.JsonParseException e) {
+            log.warn("Cannot verify initial payment order={} error={}", order.getId(), e.getClass().getSimpleName());
+            result = InitialPaymentCheck.Result.LOOKUP_FAILED;
+        }
+        if (result != InitialPaymentCheck.Result.FAILED_FINAL) {
+            if (result != InitialPaymentCheck.Result.STILL_PENDING) {
+                recordInitialReviewAfterRollback(order, result);
+            }
+            throw initialPaymentPending();
+        }
+        int changed = rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getId, order.getId())
+                .eq(RechargeOrderEntity::getClerkUserId, order.getClerkUserId())
+                .eq(RechargeOrderEntity::getOrderType, "subscription_initial")
+                .eq(RechargeOrderEntity::getStripeSessionId, order.getStripeSessionId())
+                .eq(RechargeOrderEntity::getStatus, order.getStatus())
+                .isNull(RechargeOrderEntity::getPaidAt)
+                .set(RechargeOrderEntity::getStatus, "checkout_expired")
+                .set(RechargeOrderEntity::getFailureReason, InitialPaymentCheck.RELEASE_REASON)
+                .set(RechargeOrderEntity::getUpdatedAt, LocalDateTime.now()));
+        if (changed != 1) throw initialPaymentPending();
+        return null;
+    }
+
+    // The rejected purchase rolls back. Wait for its order lock to be released before
+    // storing a single review marker, without suppressing a later successful webhook.
+    private void recordInitialReviewAfterRollback(RechargeOrderEntity order, InitialPaymentCheck.Result reason) {
+        if (!TransactionSynchronizationManager.isSynchronizationActive() || transactionManager == null) {
+            log.warn("Initial checkout requires review order={} reason={}", order.getId(), reason);
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override public void afterCompletion(int status) {
+                if (status != STATUS_ROLLED_BACK) return;
+                var tx = new TransactionTemplate(transactionManager);
+                tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+                try {
+                    tx.executeWithoutResult(s -> {
+                        if (rechargeOrderMapper.flagInitialCheckoutReview(order.getId(), order.getClerkUserId(),
+                                order.getStripeSessionId(), order.getStatus(), reason.name()) == 1) {
+                            log.warn("Initial checkout requires review order={} reason={}", order.getId(), reason);
+                        }
+                    });
+                } catch (RuntimeException failure) {
+                    log.error("Initial checkout review persist failed order={} reason={}", order.getId(), reason, failure);
+                }
+            }
+        });
+    }
+
+    private BillingDomainException initialPaymentPending() {
+        return new BillingDomainException("SUBSCRIPTION_CHANGE_PENDING",
+                "The existing subscription payment must be verified first");
     }
 
     /**
@@ -1158,7 +1316,8 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     private CheckoutSessionResult reusableInitialCheckoutForIncomplete(
             String clerkUserId,
             SubscriptionPlanEntity pricedPlan,
-            String resumeToken) {
+            String resumeToken,
+            InitialCheckoutMode mode) {
         String orderType;
         if (introTrialEnabled && isOneTimeProTrialPlan(pricedPlan)) {
             orderType = IntroTrialPlans.ORDER_TYPE_PRO_TRIAL_ONCE;
@@ -1168,7 +1327,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             orderType = "subscription_initial";
         }
         return findReusableInitialCheckout(
-                clerkUserId, pricedPlan.getPlanCode(), pricedPlan, resumeToken, orderType, false);
+                clerkUserId, pricedPlan.getPlanCode(), pricedPlan, resumeToken, orderType, mode, null);
     }
 
     private boolean isIncompleteSubscription(UserSubscriptionEntity subscription) {
@@ -1292,7 +1451,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public CheckoutSessionResult createAddonCheckout(
             String clerkUserId,
             String customerEmail,
@@ -1301,16 +1460,20 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             String requestedCancelUrl,
             String resumeToken) {
         requireStripeConfigured();
-        assertRecoveryFeatureAllowed(findByUser(clerkUserId), "addon_purchase");
-        if (!isPaidMember(clerkUserId)) {
+        UserSubscriptionEntity userSubscription = userSubscriptionMapper.selectByUserForUpdate(clerkUserId);
+        assertRecoveryFeatureAllowed(userSubscription, "addon_purchase");
+        if (!isPaidMember(userSubscription)) {
             throw new BillingDomainException("ADDON_REQUIRES_PAID_MEMBER", "A paid subscription is required");
         }
         AddonPackageDefEntity addon = requireAddon(addonCode);
-        addon = pricedAddonForContract(findByUser(clerkUserId), addon, currencyForMember(clerkUserId));
+        // Catalog lookup can be case-insensitive. The purchase scope and stored SKU must agree.
+        addonCode = addon.getAddonCode();
+        addon = pricedAddonForContract(userSubscription, addon, currencyForMember(clerkUserId));
         if (pricingService.isEnabled() || BillingPricingContext.confirmation() != null) pricingService.assertConfirmed(simpleQuote(clerkUserId, "addon", addonCode,
                 addon.getCurrency(), addon.getPriceCents(), null, null, null,
                 zoneQuoteContext(addon.getStripePriceId(), addon.getStripePriceId())));
-        UserSubscriptionEntity userSubscription = getOrCreateUserSubscription(clerkUserId);
+        CheckoutSessionResult existing = reusableAddon(userSubscription, addon, resumeToken);
+        if (existing != null) return existing;
         String customerId = ensureStripeCustomer(userSubscription, clerkUserId, customerEmail);
 
         Session session;
@@ -1372,6 +1535,53 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 .build();
     }
 
+    // A fulfilled pack does not consume the next purchase. Serialize only outstanding
+    // orders for this SKU, retaining their original validity and quota snapshots.
+    private CheckoutSessionResult reusableAddon(UserSubscriptionEntity member, AddonPackageDefEntity addon,
+                                                 String resumeToken) {
+        var pending = lockCheckoutOrders(rechargeOrderMapper, new LambdaQueryWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getClerkUserId, member.getClerkUserId())
+                .eq(RechargeOrderEntity::getOrderType, "addon")
+                .eq(RechargeOrderEntity::getAddonCode, addon.getAddonCode())
+                .in(RechargeOrderEntity::getStatus, "pending", "pending_checkout", "checkout_created",
+                        "paid", "quota_failed", "review_required", "refund_pending"));
+        Session reusable = null;
+        Map<Long, Session> close = new LinkedHashMap<>();
+        try {
+            for (var order : pending) {
+                if (!OPEN_CHECKOUT_STATES.contains(order.getStatus()) || !hasText(order.getStripeSessionId())) {
+                    throw initialPaymentPending();
+                }
+                Session page = retrieveStripeCheckoutSession(order.getStripeSessionId());
+                verifyUnpaidCheckout(order, page);
+                if (!"expired".equals(page.getStatus()) && !Objects.equals(member.getStripeCustomerId(), page.getCustomer())) {
+                    throw initialPaymentPending();
+                }
+                if (reusable == null && "open".equals(page.getStatus()) && hasText(page.getUrl())
+                        && page.getExpiresAt() != null && page.getExpiresAt() > Instant.now().getEpochSecond()
+                        && Objects.equals(member.getStripeSubscriptionId(), order.getStripeSubscriptionId())
+                        && Objects.equals(addon.getValidityMonths(), order.getValidityMonthsSnapshot())
+                        && Objects.equals(addon.getFeatureCode(), order.getFeatureCode())
+                        && Objects.equals(addon.getQuotaAmount(), order.getQuotaAmount())
+                        && matchesCheckoutSnapshot(page, order, addon.getPriceCents(), addon.getCurrency(), addon.getStripePriceId())) {
+                    reusable = page;
+                } else {
+                    close.put(order.getId(), page);
+                }
+            }
+            for (var entry : close.entrySet()) {
+                if ("open".equals(entry.getValue().getStatus())) expireAndVerifyUnpaid(entry.getValue());
+                markCheckoutOrderExpired(entry.getKey(), "stripe_session_not_reusable");
+            }
+        } catch (StripeException | BillingDomainException e) {
+            throw new BillingDomainException("PAYMENT_PROCESSING", "Previous add-on checkout is unverified", e);
+        }
+        if (reusable == null) return null;
+        return CheckoutSessionResult.builder().checkoutKind("session").sessionId(reusable.getId())
+                .referenceId(reusable.getId()).checkoutUrl(reusable.getUrl()).expiresAt(reusable.getExpiresAt())
+                .resumeToken(resumeToken).build();
+    }
+
     private SessionCreateParams buildAddonCheckoutParams(
             String clerkUserId,
             String addonCode,
@@ -1401,6 +1611,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             invoiceDataBuilder.putMetadata(entry.getKey(), entry.getValue());
         }
         SessionCreateParams.Builder builder = SessionCreateParams.builder()
+                .putMetadata("checkout_attempt_id", UUID.randomUUID().toString())
                 .setMode(SessionCreateParams.Mode.PAYMENT)
                 .setCurrency(addon.getCurrency())
                 .setAllowPromotionCodes(true)
@@ -1434,7 +1645,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     // ---------------------------------------------------------------------
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public CheckoutSessionResult createStudyPassCheckout(
             String clerkUserId,
             String customerEmail,
@@ -1450,6 +1661,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         }
         // Acquire the lock before any consistent read in this transaction.
         StudyPassProductEntity product = requireStudyPassProduct(passCode);
+        passCode = product.getPassCode();
         product = pricedStudyPassForSale(product, pricingService.newPurchaseCurrency());
         if (pricingService.isEnabled() || BillingPricingContext.confirmation() != null) pricingService.assertConfirmed(simpleQuote(clerkUserId, "study_pass", passCode,
                 product.getCurrency(), product.getPriceCents(), "subscription".equals(product.getBillingType()) ? "month" : null,
@@ -1581,51 +1793,62 @@ public class BillingDomainServiceImpl implements BillingDomainService {
 
     /** Called under the user's subscription-row lock, including for first-time buyers. */
     private CheckoutSessionResult findReusableStudyPassCheckout(String clerkUserId, String resumeToken, StudyPassProductEntity product) {
-        RechargeOrderEntity pending = rechargeOrderMapper.selectOne(
-                new LambdaQueryWrapper<RechargeOrderEntity>()
-                        .eq(RechargeOrderEntity::getClerkUserId, clerkUserId)
-                        .eq(RechargeOrderEntity::getOrderType, "study_pass")
-                        .in(RechargeOrderEntity::getStatus, List.of("pending", "pending_checkout", "checkout_created"))
-                        .orderByDesc(RechargeOrderEntity::getCreatedAt)
-                        .last("LIMIT 1 FOR UPDATE"));
-        if (pending == null || !hasText(pending.getStripeSessionId())) return null;
+        var candidates = lockCheckoutOrders(rechargeOrderMapper, new LambdaQueryWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getClerkUserId, clerkUserId)
+                .eq(RechargeOrderEntity::getOrderType, "study_pass")
+                .in(RechargeOrderEntity::getStatus, "pending", "pending_checkout", "checkout_created",
+                        "paid", "quota_failed", "review_required", "refund_pending"));
+        Session reusable = null;
+        Map<RechargeOrderEntity,Session> close = new LinkedHashMap<>();
         try {
-            Session session = retrieveStripeCheckoutSession(pending.getStripeSessionId());
-            if ("complete".equals(session.getStatus()) || "paid".equals(session.getPaymentStatus())) {
-                if (hasText(session.getSubscription()) && !"paid".equals(session.getPaymentStatus())) {
-                    Subscription remote = retrieveStudySubscription(session.getSubscription());
-                    if (List.of("canceled", "incomplete_expired").contains(remote.getStatus())) {
-                        markCheckoutOrderExpired(pending.getId(), "study_pass_subscription_ended");
-                        studyPassMapper.update(null, new LambdaUpdateWrapper<StudyPassEntity>()
-                                .eq(StudyPassEntity::getStripeCheckoutSessionId, session.getId())
-                                .eq(StudyPassEntity::getStatus, "pending")
-                                .set(StudyPassEntity::getStatus, "canceled"));
-                        return null;
-                    }
+            for (var pending : candidates) {
+                if (!OPEN_CHECKOUT_STATES.contains(pending.getStatus())
+                        || !hasText(pending.getStripeSessionId()) || !clerkUserId.equals(pending.getClerkUserId())) {
+                    throw studyPaymentPending();
                 }
-                throw new BillingDomainException("STUDY_PASS_PAYMENT_PENDING", "Study Pass payment is still being applied");
+                Session page = retrieveStripeCheckoutSession(pending.getStripeSessionId());
+                if (page == null || !pending.getStripeSessionId().equals(page.getId())
+                        || !clerkUserId.equals(page.getClientReferenceId()) || !"unpaid".equals(page.getPaymentStatus())) {
+                    throw studyPaymentPending();
+                }
+                if ("complete".equals(page.getStatus()) && hasText(page.getSubscription())) {
+                    Subscription remote = retrieveStudySubscription(page.getSubscription());
+                    if (remote == null || !page.getSubscription().equals(remote.getId())
+                            || !("canceled".equals(remote.getStatus()) || "incomplete_expired".equals(remote.getStatus()))) {
+                        throw studyPaymentPending();
+                    }
+                } else if (!"open".equals(page.getStatus()) && !"expired".equals(page.getStatus())) {
+                    throw studyPaymentPending();
+                }
+                if (reusable == null && "open".equals(page.getStatus())
+                        && matchesCheckoutSnapshot(page, pending, product.getPriceCents(), product.getCurrency(), product.getStripePriceId())
+                        && page.getExpiresAt() != null && page.getExpiresAt() > Instant.now().getEpochSecond()
+                        && hasText(page.getUrl())) {
+                    reusable = page;
+                } else close.put(pending,page);
             }
-            if ("open".equals(session.getStatus())
-                    && matchesCheckoutSnapshot(session, pending, product.getPriceCents(), product.getCurrency(), product.getStripePriceId())
-                    && (session.getExpiresAt() == null || session.getExpiresAt() > Instant.now().getEpochSecond())
-                    && hasText(session.getUrl())) {
-                return CheckoutSessionResult.builder().checkoutKind("session")
-                        .sessionId(session.getId()).referenceId(session.getId())
-                        .checkoutUrl(session.getUrl()).expiresAt(session.getExpiresAt())
-                        .resumeToken(resumeToken).build();
+            for (var entry : close.entrySet()) {
+                var page = entry.getValue();
+                if ("open".equals(page.getStatus())) expireAndVerifyUnpaid(page);
+                boolean ended = "complete".equals(page.getStatus());
+                markCheckoutOrderExpired(entry.getKey().getId(), ended ? "study_pass_subscription_ended" : "stripe_session_not_reusable");
+                studyPassMapper.update(null, new LambdaUpdateWrapper<StudyPassEntity>()
+                        .eq(StudyPassEntity::getStripeCheckoutSessionId, page.getId())
+                        .eq(StudyPassEntity::getStatus, "pending")
+                        .isNull(!ended, StudyPassEntity::getStripeSubscriptionId)
+                        .set(StudyPassEntity::getStatus, "canceled"));
             }
-            if ("open".equals(session.getStatus())) expireStripeCheckoutSession(session);
-
-            markCheckoutOrderExpired(pending.getId(), "stripe_session_not_reusable");
-            studyPassMapper.update(null, new LambdaUpdateWrapper<StudyPassEntity>()
-                    .eq(StudyPassEntity::getStripeCheckoutSessionId, pending.getStripeSessionId())
-                    .eq(StudyPassEntity::getStatus, "pending")
-                    .isNull(StudyPassEntity::getStripeSubscriptionId)
-                    .set(StudyPassEntity::getStatus, "canceled"));
-            return null;
         } catch (StripeException e) {
             throw stripeFailure("Inspect existing Study Pass Checkout failed", e);
         }
+        if (reusable == null) return null;
+        return CheckoutSessionResult.builder().checkoutKind("session")
+                .sessionId(reusable.getId()).referenceId(reusable.getId()).checkoutUrl(reusable.getUrl())
+                .expiresAt(reusable.getExpiresAt()).resumeToken(resumeToken).build();
+    }
+
+    private BillingDomainException studyPaymentPending() {
+        return new BillingDomainException("STUDY_PASS_PAYMENT_PENDING", "Study Pass payment must be verified");
     }
 
     private SessionCreateParams buildStudyPassCheckoutParams(
@@ -1647,6 +1870,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 subscriptionDataBuilder.putMetadata(entry.getKey(), entry.getValue());
             }
             SessionCreateParams.Builder builder = SessionCreateParams.builder()
+                    .putMetadata("checkout_attempt_id", UUID.randomUUID().toString())
                     .setMode(SessionCreateParams.Mode.SUBSCRIPTION)
                     .setCurrency(product.getCurrency())
                     .setAllowPromotionCodes(true)
@@ -1681,6 +1905,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             invoiceDataBuilder.putMetadata(entry.getKey(), entry.getValue());
         }
         SessionCreateParams.Builder builder = SessionCreateParams.builder()
+                .putMetadata("checkout_attempt_id", UUID.randomUUID().toString())
                 .setMode(SessionCreateParams.Mode.PAYMENT)
                 .setCurrency(product.getCurrency())
                 .setAllowPromotionCodes(true)
@@ -1713,8 +1938,10 @@ public class BillingDomainServiceImpl implements BillingDomainService {
 
     Session createStudyCheckout(SessionCreateParams params, StudyPassEntity reservation) throws StripeException {
         if (reservation == null) return createStripeCheckoutSession(params);
-        return studyStripe().checkout().sessions().create(params, RequestOptions.builder()
-                .setIdempotencyKey("study-pass-checkout:" + reservation.getPurchaseKey()).build());
+        RequestOptions options = RequestOptions.builder()
+                .setIdempotencyKey("study-pass-checkout:" + reservation.getPurchaseKey() + ":"
+                        + params.getMetadata().get("checkout_attempt_id")).build();
+        return guardedCheckout(params, options, () -> studyStripe().checkout().sessions().create(params, options));
     }
 
     com.stripe.model.Price retrieveStudyPrice(String id) throws StripeException {
@@ -1756,6 +1983,50 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public boolean syncStudyPassSubscription(String subscriptionId, String paidInvoiceId) {
+        return syncStudyPassSubscription(subscriptionId, paidInvoiceId, null);
+    }
+
+    static final class StudyPaymentCheckRequired extends RuntimeException {
+        final String subscriptionId;
+        final String invoiceId;
+        final String payment;
+        StudyPaymentCheckRequired(com.stripe.model.Invoice invoice) {
+            subscriptionId = invoice.getSubscription();
+            invoiceId = invoice.getId();
+            payment = invoice.getPaymentIntent();
+        }
+    }
+
+    static final class TrialConflictReviewRequired extends RuntimeException {
+        TrialConflictReviewRequired(String sessionId) {
+            super("Pro Trial conflicts with current benefits: " + sessionId);
+        }
+    }
+
+    static final class StudyPaymentReviewRequired extends RuntimeException {
+        StudyPaymentReviewRequired(String invoiceId) {
+            super("Unverified or refunded Study Pass payment for " + invoiceId);
+        }
+    }
+
+    private void requireStudyPayment(com.stripe.model.Invoice invoice, String checkedPayment) {
+        if (!hasText(invoice.getPaymentIntent())) {
+            // Only a genuine zero-total invoice can settle without a payment.
+            if (checkedPayment == null && Long.valueOf(0L).equals(invoice.getAmountPaid())
+                    && Long.valueOf(0L).equals(invoice.getTotal())
+                    && !studyPaymentEvents.hasInvoiceRefund(invoice.getId(), null)) return;
+            throw new StudyPaymentReviewRequired(invoice.getId());
+        }
+        if (checkedPayment == null) throw new StudyPaymentCheckRequired(invoice);
+        if (!checkedPayment.equals(invoice.getPaymentIntent())
+                || !studyPaymentEvents.invoiceDisputes(checkedPayment).isEmpty()
+                || studyPaymentEvents.hasInvoiceRefund(invoice.getId(), checkedPayment))
+            throw new StudyPaymentReviewRequired(invoice.getId());
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public boolean syncStudyPassSubscription(String subscriptionId, String paidInvoiceId, String checkedPaymentIntentId) {
         try {
             Subscription probe = retrieveStudySubscription(subscriptionId);
             if (probe.getMetadata() == null || !"study_pass".equals(probe.getMetadata().get("purchase_type"))) return false;
@@ -1765,7 +2036,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             UserSubscriptionEntity member = userSubscriptionMapper.selectByUserForUpdate(user);
             if (member == null) throw new IllegalStateException("Study Pass owner lock unavailable");
             Subscription remote = retrieveStudySubscription(subscriptionId);
-            if (!user.equals(remote.getMetadata().get("clerk_user_id"))
+            if (!subscriptionId.equals(remote.getId()) || !user.equals(remote.getMetadata().get("clerk_user_id"))
                     || !remote.getCustomer().equals(member.getStripeCustomerId())) {
                 throw new IllegalStateException("Study Pass subscription owner mismatch");
             }
@@ -1779,21 +2050,33 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             pass.setStripeSubscriptionId(subscriptionId);
             pass.setCancelAtPeriodEnd(Boolean.TRUE.equals(remote.getCancelAtPeriodEnd()));
             com.stripe.model.Invoice invoice = hasText(paidInvoiceId) ? retrieveStudyInvoice(paidInvoiceId) : null;
+            if (hasText(paidInvoiceId) && (invoice == null || !paidInvoiceId.equals(invoice.getId())
+                    || (hasText(invoice.getCustomer()) && !remote.getCustomer().equals(invoice.getCustomer()))))
+                throw new StudyPaymentReviewRequired(paidInvoiceId);
             if (invoice != null && (!Boolean.TRUE.equals(invoice.getPaid()) || !subscriptionId.equals(invoice.getSubscription()))) {
                 throw new IllegalStateException("Study Pass invoice is not paid for this subscription");
             }
             // A late first payment from a replaced checkout is refunded, even if
             // subscription.created already marked its reservation superseded.
             if (List.of("superseded", "refunded").contains(pass.getStatus()) || hasStudyMembership(member)) {
+                RechargeOrderEntity receipt = invoice == null ? null : recordStudyInvoice(pass, invoice);
+                boolean refundFirst = receipt != null && pass.getLastPaidInvoiceId() == null
+                        && "completed".equals(receipt.getStatus());
+                if (refundFirst) requireStudyPayment(invoice, checkedPaymentIntentId);
                 cancelStudyStripe(subscriptionId, false);
-                if (invoice != null) {
-                    RechargeOrderEntity receipt = recordStudyInvoice(pass, invoice);
-                    if (pass.getLastPaidInvoiceId() == null && !"refunded".equals(receipt.getStatus())) {
-                        refundConflictingStudyInvoice(invoice, subscriptionId);
-                        receipt.setStatus("refunded");
-                        receipt.setFailureReason("study_pass_replaced_before_payment");
-                        rechargeOrderMapper.updateById(receipt);
+                // A fully discounted first invoice has no money to return.
+                if (refundFirst && invoice.getAmountPaid() > 0) {
+                    String review;
+                    try {
+                        var refund = refundConflictingStudyInvoice(invoice, subscriptionId);
+                        review = CheckoutRefundEvidence.reviewReason(refund, invoice.getPaymentIntent(),
+                                invoice.getAmountPaid(),invoice.getCurrency());
+                    } catch (StripeException unknown) {
+                        review = "checkout_refund_unconfirmed:" + unknown.getClass().getSimpleName();
                     }
+                    receipt.setStatus(review == null ? "refunded" : "review_required");
+                    receipt.setFailureReason(review == null ? "study_pass_replaced_before_payment" : review);
+                    rechargeOrderMapper.updateById(receipt);
                 }
                 if (!"refunded".equals(pass.getStatus())) pass.setStatus("superseded");
                 pass.setExpiresAt(LocalDateTime.now());
@@ -1824,8 +2107,9 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 LocalDateTime end = LocalDateTime.ofInstant(Instant.ofEpochSecond(paidLine.getPeriod().getEnd()), ZoneOffset.UTC);
                 LocalDateTime start = LocalDateTime.ofInstant(Instant.ofEpochSecond(paidLine.getPeriod().getStart()), ZoneOffset.UTC);
                 RechargeOrderEntity receipt = recordStudyInvoice(pass, invoice);
-                if (!List.of("refunded", "refund_pending").contains(receipt.getStatus())
+                if ("completed".equals(receipt.getStatus())
                         && !"canceled".equals(remote.getStatus()) && end.isAfter(pass.getExpiresAt())) {
+                    requireStudyPayment(invoice, checkedPaymentIntentId);
                     pass.setStartedAt(start);
                     pass.setExpiresAt(end);
                     pass.setLastPaidInvoiceId(invoice.getId());
@@ -1853,10 +2137,10 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         return BillingPricingService.amountForCurrency(price, currency);
     }
 
-    void refundConflictingStudyInvoice(com.stripe.model.Invoice invoice, String subscriptionId) throws StripeException {
+    com.stripe.model.Refund refundConflictingStudyInvoice(com.stripe.model.Invoice invoice, String subscriptionId) throws StripeException {
         if (!Boolean.TRUE.equals(invoice.getPaid()) || !subscriptionId.equals(invoice.getSubscription())
                 || !hasText(invoice.getPaymentIntent())) throw new IllegalStateException("Cannot refund conflicting Study Pass invoice");
-        studyStripe().refunds().create(com.stripe.param.RefundCreateParams.builder()
+        return studyStripe().refunds().create(com.stripe.param.RefundCreateParams.builder()
                 .setPaymentIntent(invoice.getPaymentIntent()).build(), RequestOptions.builder()
                 .setIdempotencyKey("study-pass-conflict:" + invoice.getId()).build());
     }
@@ -1864,12 +2148,32 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     private RechargeOrderEntity recordStudyInvoice(StudyPassEntity pass, com.stripe.model.Invoice invoice) {
         RechargeOrderEntity receipt = rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
                 .eq(RechargeOrderEntity::getStripeInvoiceId, invoice.getId()).last("LIMIT 1 FOR UPDATE"));
-        if (receipt != null) return receipt;
+        if (receipt != null) {
+            if (!"study_pass".equals(receipt.getOrderType()) || !pass.getClerkUserId().equals(receipt.getClerkUserId())
+                    || !pass.getStripeSubscriptionId().equals(receipt.getStripeSubscriptionId())
+                    || (hasText(receipt.getStripePaymentIntentId()) && hasText(invoice.getPaymentIntent())
+                        && !receipt.getStripePaymentIntentId().equals(invoice.getPaymentIntent())))
+                throw new IllegalStateException("Study Pass invoice receipt mismatch");
+            if (!hasText(receipt.getStripePaymentIntentId()) && hasText(invoice.getPaymentIntent())) {
+                receipt.setStripePaymentIntentId(invoice.getPaymentIntent());
+                rechargeOrderMapper.updateById(receipt);
+            }
+            return receipt;
+        }
         if (pass.getLastPaidInvoiceId() == null && pass.getOrderId() != null) {
-            receipt = rechargeOrderMapper.selectById(pass.getOrderId());
+            receipt = rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                    .eq(RechargeOrderEntity::getId, pass.getOrderId()).last("LIMIT 1 FOR UPDATE"));
             if (receipt != null && hasText(receipt.getStripeInvoiceId()) && !invoice.getId().equals(receipt.getStripeInvoiceId())) receipt = null;
         }
-        if (receipt != null && List.of("refunded", "refund_pending").contains(receipt.getStatus())) return receipt;
+        if (receipt != null) {
+            if (!"study_pass".equals(receipt.getOrderType()) || !pass.getClerkUserId().equals(receipt.getClerkUserId())
+                    || !pass.getPassCode().equals(receipt.getPackageCode())
+                    || (hasText(receipt.getStripeSubscriptionId()) && !pass.getStripeSubscriptionId().equals(receipt.getStripeSubscriptionId()))
+                    || (hasText(receipt.getStripePaymentIntentId()) && !receipt.getStripePaymentIntentId().equals(invoice.getPaymentIntent())))
+                throw new IllegalStateException("Study Pass order binding mismatch");
+            if (!OPEN_CHECKOUT_STATES.contains(receipt.getStatus()) && !"failed".equals(receipt.getStatus())
+                    && !"checkout_expired".equals(receipt.getStatus())) return receipt;
+        }
         boolean fresh = receipt == null;
         if (fresh) { receipt = new RechargeOrderEntity(); receipt.setOrderNo("SP" + UUID.randomUUID().toString().replace("-", "")); }
         receipt.setClerkUserId(pass.getClerkUserId());
@@ -2004,8 +2308,13 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         boolean recurring = hasText(pass.getPurchaseKey()) || hasText(pass.getStripeSubscriptionId());
         boolean managed = hasText(pass.getStripeSubscriptionId())
                 && !List.of("canceled", "superseded", "refunded").contains(pass.getStatus());
+        // Paid subscription periods are stored as UTC by syncStudyPassSubscription.
+        // The API serializer expects application time. Replaced/refunded passes have local cutoffs.
+        String periodZone = hasText(pass.getStripeSubscriptionId()) && hasText(pass.getLastPaidInvoiceId())
+                && ("active".equals(pass.getStatus()) || "canceled".equals(pass.getStatus())) ? "UTC" : null;
         StudyPassAccount account = StudyPassAccount.builder().active(active != null)
-                .startedAt(pass.getStartedAt()).expiresAt(pass.getExpiresAt())
+                .startedAt(subscriptionApiTime(pass.getStartedAt(), periodZone))
+                .expiresAt(subscriptionApiTime(pass.getExpiresAt(), periodZone))
                 .upgradeCreditAvailable(false).purchasable(active == null && !managed)
                 .billingType(recurring ? "subscription" : "one_time")
                 .cancelAtPeriodEnd(Boolean.TRUE.equals(pass.getCancelAtPeriodEnd()))
@@ -2133,7 +2442,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 planCode,
                 plan,
                 resumeToken,
-                IntroTrialPlans.ORDER_TYPE_PRO_TRIAL_ONCE);
+                IntroTrialPlans.ORDER_TYPE_PRO_TRIAL_ONCE, InitialCheckoutMode.CREATE, userSubscription.getStripeCustomerId());
         if (reusableCheckout != null) {
             return reusableCheckout;
         }
@@ -2229,6 +2538,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             invoiceDataBuilder.putMetadata(entry.getKey(), entry.getValue());
         }
         SessionCreateParams.Builder builder = SessionCreateParams.builder()
+                .putMetadata("checkout_attempt_id", UUID.randomUUID().toString())
                 .setMode(SessionCreateParams.Mode.PAYMENT)
                 .setCurrency(plan.getCurrency())
                 .setAllowPromotionCodes(true)
@@ -2383,8 +2693,12 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 ? encodeBillingRecordCursor(pageOrders.get(pageOrders.size() - 1))
                 : null;
 
+        var candidates = pageOrders.stream()
+                .filter(o -> "subscription_replacement".equals(o.getOrderType()) && "pending".equals(o.getStatus()))
+                .map(RechargeOrderEntity::getId).filter(Objects::nonNull).toList();
+        Set<Long> expired = candidates.isEmpty() ? Set.of() : rechargeOrderMapper.expiredReplacementIds(clerkUserId, candidates);
         return BillingRecordPageResult.builder()
-                .items(pageOrders.stream().map(this::toBillingRecord).toList())
+                .items(pageOrders.stream().map(o -> toBillingRecord(o, o.getId() != null && expired.contains(o.getId()))).toList())
                 .nextCursor(nextCursor)
                 .build();
     }
@@ -2484,15 +2798,17 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         }
     }
 
-    private BillingRecordResult toBillingRecord(RechargeOrderEntity order) {
+    private BillingRecordResult toBillingRecord(RechargeOrderEntity order, boolean expired) {
         return BillingRecordResult.builder()
                 .id(hasText(order.getOrderNo())
                         ? order.getOrderNo()
                         : String.valueOf(order.getId()))
-                .paidAt(firstNonNull(order.getPaidAt(), order.getCreatedAt(), order.getUpdatedAt()))
+                // Ingestion can be months after a missing renewal. Never display it as paid today.
+                .paidAt(StripeBillingWebhookService.HISTORICAL_RENEWAL_REVIEW.equals(order.getFailureReason())
+                        ? order.getPaidAt() : firstNonNull(order.getPaidAt(), order.getCreatedAt(), order.getUpdatedAt()))
                 .amountCents(order.getPriceCents() == null ? 0 : order.getPriceCents())
                 .currency(normalizeCurrency(order.getCurrency()))
-                .status(order.getStatus())
+                .status(expired ? "replacement_expired" : order.getStatus())
                 .orderType(order.getOrderType())
                 .hostedInvoiceAvailable(isHostedInvoiceCandidate(order))
                 .build();
@@ -2655,17 +2971,30 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         if (action != PlanChangeAction.IMMEDIATE_UPGRADE) {
             throw new BillingDomainException("INVALID_DOWNGRADE_TARGET", "Target plan is not an upgrade");
         }
-        assertNoPaidPendingManualUpgrade(current);
 
         UpgradeChargeQuote quote = manualUpgradeQuote(clerkUserId, currentPlan, targetPlan, current);
         pricingService.assertConfirmed(upgradePurchaseQuote(clerkUserId, targetPlan, current, quote));
-        clearPendingUpgradeStateForRetry(current);
-        String customerId = ensureStripeCustomer(current, clerkUserId, customerEmail);
-        String orderNo = generateOrderNo();
-
         try {
-            // Checkout is not consent to renew. Remember only the cancellation that predates it.
             Subscription source = retrieveStripeSubscription(current.getStripeSubscriptionId());
+            ZoneId zone = BillingPeriodTimes.zoneOrNull(quote.getOldPeriodTimeZone());
+            if (source == null || !current.getStripeSubscriptionId().equals(source.getId()) || zone == null
+                    || !BillingEntitlementPolicy.allowsPlanRefresh(source.getStatus())
+                    || !hasText(current.getStripeCustomerId()) || !current.getStripeCustomerId().equals(source.getCustomer())
+                    || !Objects.equals(source.getCurrentPeriodStart(), BillingPeriodTimes.epoch(quote.getOldPeriodStart(), zone))
+                    || !Objects.equals(source.getCurrentPeriodEnd(), BillingPeriodTimes.epoch(quote.getOldPeriodEnd(), zone))) {
+                throw initialPaymentPending();
+            }
+            var item = requireSingleSubscriptionItem(source);
+            String price = item.getPrice().getId();
+            if (!Long.valueOf(1L).equals(item.getQuantity()) || (!price.equals(currentPlan.getStripePriceId())
+                    && !zonePricing.skuCodeForPriceId(price).filter(current.getPlanCode()::equals).isPresent())) {
+                throw initialPaymentPending();
+            }
+            upgradeExpiry(quote.getOldPeriodEnd(), zone, Instant.now());
+            clearPendingUpgradeStateForRetry(current);
+            String customerId = ensureStripeCustomer(current, clerkUserId, customerEmail);
+            String orderNo = generateOrderNo();
+            // Checkout is not consent to renew. Remember only the cancellation that predates it.
             Long canceledAt = Boolean.TRUE.equals(source.getCancelAtPeriodEnd()) ? source.getCanceledAt() : null;
             SessionCreateParams.PaymentIntentData.Builder paymentIntentDataBuilder =
                     SessionCreateParams.PaymentIntentData.builder()
@@ -2775,6 +3104,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 || !current.getCurrentPeriodStart().isBefore(current.getCurrentPeriodEnd())) {
             throw new BillingDomainException("UPGRADE_QUOTE_UNAVAILABLE", "Cannot verify subscription period");
         }
+        upgradeExpiry(current.getCurrentPeriodEnd(), zone, Instant.now());
         LocalDateTime quotaStart = BillingPeriodTimes.utcQuotaStart(current, zone);
         if (nonCreditType == null && (quotaStart == null || !quotaStart.isBefore(basis.periodEnd()))) {
             throw new BillingDomainException("UPGRADE_QUOTE_UNAVAILABLE", "Cannot verify quota period");
@@ -2782,7 +3112,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         UpgradeChargeQuote quote = UpgradeChargeCalculator.quoteFromUtc(currentPlan, targetPlan,
                 quotaStart, LocalDateTime.ofInstant(current.getCurrentPeriodEnd().atZone(zone).toInstant(), ZoneOffset.UTC),
                 LocalDateTime.now(ZoneOffset.UTC), basis.netPaidCents(), basis.sourceInvoiceId(), basis.carriedCreditCents(),
-                BillingPeriodTimes.quotaZone(current, zone));
+                AnnualQuotaWindow.calendar(current, BillingPeriodTimes.quotaZone(current, zone)));
         return quote.toBuilder()
                 .sourceType(basis.sourceType())
                 .sourceOrderNo(basis.sourceOrderNo())
@@ -2828,37 +3158,28 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         };
     }
 
-    private void assertNoPaidPendingManualUpgrade(UserSubscriptionEntity current) {
-        if (current == null
-                || !hasText(current.getClerkUserId())
-                || !hasText(current.getStripeSubscriptionId())) {
-            return;
-        }
-        Long count = rechargeOrderMapper.selectCount(new LambdaQueryWrapper<RechargeOrderEntity>()
-                .eq(RechargeOrderEntity::getClerkUserId, current.getClerkUserId())
-                .eq(RechargeOrderEntity::getOrderType, "subscription_upgrade_manual")
-                .eq(RechargeOrderEntity::getStripeSubscriptionId, current.getStripeSubscriptionId())
-                .in(RechargeOrderEntity::getStatus, PAID_PENDING_MANUAL_UPGRADE_STATUSES));
-        if (count != null && count > 0) {
-            throw new BillingDomainException(
-                    "SUBSCRIPTION_CHANGE_PENDING",
-                    "The previous upgrade payment is still being applied");
-        }
+    // A past contract can still have a captured payment awaiting fulfillment.
+    // Under the account lock use a current read even if pricing opened a MySQL snapshot earlier.
+    static void assertMembershipPaymentSettled(RechargeOrderMapper orders, String user, boolean locked) {
+        var query = new LambdaQueryWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getClerkUserId, user)
+                .in(RechargeOrderEntity::getOrderType, MEMBERSHIP_PAYMENT_TYPES)
+                .in(RechargeOrderEntity::getStatus, UNSETTLED_PAYMENT_STATES)
+                .last(locked ? "LIMIT 1 FOR UPDATE" : "LIMIT 1");
+        if (orders.selectOne(query) != null) throw unsettledMembershipPayment();
+    }
+
+    private static BillingDomainException unsettledMembershipPayment() {
+        return new BillingDomainException("SUBSCRIPTION_CHANGE_PENDING",
+                "The previous membership payment is still being applied");
     }
 
     void clearPendingUpgradeStateForRetry(UserSubscriptionEntity current) {
         if (current == null || !hasText(current.getClerkUserId())) {
             return;
         }
-        expirePendingUpgradeCheckoutSessions(current.getClerkUserId());
+        expirePendingMembershipCheckouts(current.getClerkUserId());
         LocalDateTime now = LocalDateTime.now();
-        rechargeOrderMapper.update(null, new LambdaUpdateWrapper<RechargeOrderEntity>()
-                .eq(RechargeOrderEntity::getClerkUserId, current.getClerkUserId())
-                .in(RechargeOrderEntity::getOrderType, List.of("subscription_upgrade", "subscription_upgrade_manual"))
-                .in(RechargeOrderEntity::getStatus, List.of("pending", "pending_checkout", "checkout_created"))
-                .set(RechargeOrderEntity::getStatus, "checkout_expired")
-                .set(RechargeOrderEntity::getFailureReason, "superseded_by_new_upgrade")
-                .set(RechargeOrderEntity::getUpdatedAt, now));
         // 待切换的套餐变更（deferred change）与升级 Checkout 是两件事：这里只重置 Checkout 记账，
         // 不能清 pending_plan_code/effective_at——否则用户放弃支付会丢掉已排期的变更。
         if (hasText(current.getPendingUpgradeOrderNo()) || current.getPendingUpgradeExpiresAt() != null) {
@@ -2873,32 +3194,81 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         }
     }
 
-    private void expirePendingUpgradeCheckoutSessions(String clerkUserId) {
-        List<RechargeOrderEntity> pendingOrders = rechargeOrderMapper.selectList(
-                new LambdaQueryWrapper<RechargeOrderEntity>()
-                        .eq(RechargeOrderEntity::getClerkUserId, clerkUserId)
-                        .in(RechargeOrderEntity::getOrderType,
-                                List.of("subscription_upgrade", "subscription_upgrade_manual"))
-                        .in(RechargeOrderEntity::getStatus,
-                                List.of("pending", "pending_checkout", "checkout_created"))
-                        .isNotNull(RechargeOrderEntity::getStripeSessionId));
-        for (RechargeOrderEntity order : pendingOrders) {
-            if (!hasText(order.getStripeSessionId())) {
-                continue;
+    // InnoDB's backward scan can wait on the preceding buyer's uncommitted index record,
+    // even under READ COMMITTED. Lock forwards, then keep the newest-page-first policy.
+    private static List<RechargeOrderEntity> lockCheckoutOrders(RechargeOrderMapper orders,
+                                                               LambdaQueryWrapper<RechargeOrderEntity> query) {
+        var rows = orders.selectList(query.orderByAsc(RechargeOrderEntity::getId).last("FOR UPDATE"));
+        if (rows.size() < 2) return rows;
+        var newestFirst = new ArrayList<>(rows);
+        java.util.Collections.reverse(newestFirst);
+        return newestFirst;
+    }
+
+    static List<RechargeOrderEntity> membershipCheckoutOrders(RechargeOrderMapper orders, String clerkUserId, boolean lock) {
+        var query = new LambdaQueryWrapper<RechargeOrderEntity>()
+                .eq(RechargeOrderEntity::getClerkUserId, clerkUserId)
+                .and(paths -> paths.nested(first -> first
+                        .in(RechargeOrderEntity::getOrderType, "subscription_initial",
+                                IntroTrialPlans.ORDER_TYPE_INTRO_TRIAL, IntroTrialPlans.ORDER_TYPE_PRO_TRIAL_ONCE)
+                        .in(RechargeOrderEntity::getStatus, "pending", "pending_checkout", "checkout_created",
+                                "failed", "payment_failed"))
+                        .or(upgrade -> upgrade.in(RechargeOrderEntity::getOrderType,
+                                "subscription_upgrade", "subscription_upgrade_manual")
+                                .and(state -> state.in(RechargeOrderEntity::getStatus, OPEN_CHECKOUT_STATES)
+                                        .or(failed -> failed.in(RechargeOrderEntity::getStatus, "failed", "payment_failed")
+                                                .isNotNull(RechargeOrderEntity::getPaidAt))))
+                        // An invoice adjustment may move a pending order into review
+                        // between the initial eligibility check and this locking read.
+                        .or(lock, unsettled -> unsettled.in(RechargeOrderEntity::getOrderType, MEMBERSHIP_PAYMENT_TYPES)
+                                .in(RechargeOrderEntity::getStatus, UNSETTLED_PAYMENT_STATES)));
+        var rows = lock ? lockCheckoutOrders(orders, query)
+                : orders.selectList(query.orderByDesc(RechargeOrderEntity::getId));
+        // A failed or open order with payment evidence needs reconciliation even if
+        // Checkout reports unpaid. Never resume, expire or replace it on that basis.
+        for (var order : rows) {
+            if (order.getPaidAt() != null || (lock && UNSETTLED_PAYMENT_STATES.stream()
+                    .anyMatch(status -> status.equalsIgnoreCase(order.getStatus())))) {
+                throw unsettledMembershipPayment();
             }
-            try {
+        }
+        return rows;
+    }
+
+    private void expirePendingMembershipCheckouts(String clerkUserId) {
+        var pendingOrders = membershipCheckoutOrders(rechargeOrderMapper, clerkUserId, true);
+        try {
+            List<Session> open = new ArrayList<>();
+            for (RechargeOrderEntity order : pendingOrders) {
+                if (!hasText(order.getStripeSessionId()) || !clerkUserId.equals(order.getClerkUserId())) {
+                    throw initialPaymentPending();
+                }
                 Session session = retrieveStripeCheckoutSession(order.getStripeSessionId());
-                if ("complete".equals(session.getStatus()) || "paid".equals(session.getPaymentStatus())) {
-                    throw new BillingDomainException(
-                            "SUBSCRIPTION_CHANGE_PENDING",
-                            "The previous upgrade payment is still being applied");
-                }
-                if ("open".equals(session.getStatus())) {
-                    expireStripeCheckoutSession(session);
-                }
-            } catch (StripeException e) {
-                throw stripeFailure("Expire previous upgrade Checkout failed", e);
+                verifyUnpaidCheckout(order, session);
+                if ("open".equals(session.getStatus())) open.add(session);
             }
+            for (Session session : open) expireAndVerifyUnpaid(session);
+            for (var order : pendingOrders) markCheckoutOrderExpired(order.getId(), "superseded_by_new_upgrade");
+        } catch (StripeException e) {
+            throw stripeFailure("Expire previous upgrade Checkout failed", e);
+        }
+    }
+
+    private void verifyUnpaidCheckout(RechargeOrderEntity order, Session session) {
+        if (session == null || !order.getStripeSessionId().equals(session.getId())
+                || !order.getClerkUserId().equals(session.getClientReferenceId())
+                || !"unpaid".equals(session.getPaymentStatus())
+                || !("open".equals(session.getStatus()) || "expired".equals(session.getStatus()))) {
+            throw initialPaymentPending();
+        }
+    }
+
+    private void expireAndVerifyUnpaid(Session session) throws StripeException {
+        String expected = session.getId();
+        Session expired = expireStripeCheckoutSession(session);
+        if (expired == null || !expected.equals(expired.getId())
+                || !"expired".equals(expired.getStatus()) || !"unpaid".equals(expired.getPaymentStatus())) {
+            throw initialPaymentPending();
         }
     }
 
@@ -2934,42 +3304,76 @@ public class BillingDomainServiceImpl implements BillingDomainService {
 
     @Override
     public SubscriptionResult cancelAtPeriodEnd(String clerkUserId) {
-        return setCancellationPreference(clerkUserId, true);
+        return setCancellationPreference(clerkUserId, true, null);
     }
 
     @Override
-    public SubscriptionResult resumeSubscription(String clerkUserId) {
-        return setCancellationPreference(clerkUserId, false);
+    public SubscriptionResult cancelAtPeriodEnd(String user, String expectedSubscriptionId) {
+        if (!hasText(expectedSubscriptionId)) throw changedSubscription();
+        return setCancellationPreference(user, true, expectedSubscriptionId);
     }
 
-    private SubscriptionResult setCancellationPreference(String user, boolean cancel) {
+    private static BillingDomainException changedSubscription() {
+        return new BillingDomainException("PAYMENT_PROCESSING", "Subscription changed; refresh before continuing");
+    }
+
+    @Override
+    public SubscriptionResult resumeSubscription(String clerkUserId, String expectedSubscriptionId) {
+        // The contract shown when the user opted in cannot be inferred from today's binding.
+        if (!hasText(expectedSubscriptionId)) throw changedSubscription();
+        var result = setCancellationPreference(clerkUserId, false, expectedSubscriptionId);
+        if (result == null || !expectedSubscriptionId.equals(result.getStripeSubscriptionId())
+                || !Boolean.FALSE.equals(result.getCancelAtPeriodEnd())
+                || (result.getPaymentRecovery() != null && result.getPaymentRecovery().cancellationPending()))
+            throw changedSubscription();
+        return result;
+    }
+
+    private static void verifyResumeTarget(boolean cancel, String expected, Subscription remote) {
+        if (!cancel && (remote == null || !expected.equals(remote.getId()))) throw changedSubscription();
+    }
+
+    private SubscriptionResult setCancellationPreference(String user, boolean cancel, String expected) {
         requireStripeConfigured();
         UserSubscriptionEntity current = findByUser(user);
+        if (expected != null && (current == null || !expected.equals(current.getStripeSubscriptionId()))) {
+            throw changedSubscription();
+        }
         if (current != null && hasText(current.getStripeSubscriptionId()) && current.getPaymentRecoveryId() != null) {
             Long recoveryId = current.getPaymentRecoveryId();
             var next = paymentRecoveryService.followingRenewal(user, recoveryId);
             if (next != null) {
+                verifyResumeTarget(cancel, expected, next.subscription());
                 SubscriptionResult ended = cancelAfterPaidRecovery(user, recoveryId, next, cancel, null);
                 if (ended != null) return ended;
             }
             // A failed or unsettled bill remains under Recovery's durable cancellation preference.
-            paymentRecoveryService.setCancellationPreference(user, recoveryId, cancel);
-            return getCurrentSubscription(user);
+            if (cancel) paymentRecoveryService.setCancellationPreference(user, recoveryId, true);
+            else paymentRecoveryService.resumeRenewal(user, recoveryId, expected);
+            var result = getCurrentSubscription(user);
+            if (expected != null && result.getStripeSubscriptionId() != null
+                    && !expected.equals(result.getStripeSubscriptionId())) throw changedSubscription();
+            if (cancel && result.getPaymentRecovery() != null && result.getPaymentRecovery().cancellationPending())
+                throw new BillingDomainException("PAYMENT_PROCESSING", "Cancellation requires confirmation");
+            return result;
         }
-        if (transactionManager == null) return setCancelAtPeriodEnd(user, cancel);
+        if (transactionManager == null) return setCancelAtPeriodEnd(user, cancel, expected);
         return new org.springframework.transaction.support.TransactionTemplate(transactionManager)
-                .execute(status -> setCancelAtPeriodEnd(user, cancel));
+                .execute(status -> setCancelAtPeriodEnd(user, cancel, expected));
     }
 
     SubscriptionResult cancelAfterPaidRecovery(String user, Long recoveryId,
             SubscriptionRecoveryStripeGateway.Snapshot next, boolean cancel, String actionKey) {
         return new org.springframework.transaction.support.TransactionTemplate(transactionManager).execute(tx -> {
             UserSubscriptionEntity current = requireCurrentSubscription(user);
+            if (!cancel && !current.getStripeSubscriptionId().equals(next.subscription().getId()))
+                throw changedSubscription();
             if (!recoveryId.equals(current.getPaymentRecoveryId()))
                 throw new BillingDomainException("PAYMENT_PROCESSING", "Refresh the current recovery");
             assertRecoveryMutationAllowed(current, true);
             try {
                 Subscription live = retrieveStripeSubscription(current.getStripeSubscriptionId());
+                if (!cancel) verifyResumeTarget(false, current.getStripeSubscriptionId(), live);
                 if (!next.invoice().getId().equals(live.getLatestInvoice()))
                     throw new BillingDomainException("PAYMENT_PROCESSING", "Renewal invoice changed");
                 if (actionKey != null) paymentRecoveryService.requireCurrentCancellation(recoveryId, actionKey);
@@ -3109,7 +3513,10 @@ public class BillingDomainServiceImpl implements BillingDomainService {
 
     @Override
     public boolean isPaidMember(String clerkUserId) {
-        UserSubscriptionEntity entity = findByUser(clerkUserId);
+        return isPaidMember(findByUser(clerkUserId));
+    }
+
+    private boolean isPaidMember(UserSubscriptionEntity entity) {
         if (entity == null) {
             return false;
         }
@@ -3188,6 +3595,14 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             markIntroTrialUsed(current, stripeCustomerId);
             return;
         }
+        // This retired product can only be delivered late. Never cancel a newer
+        // Pass remotely in a transaction that may still roll back for a dispute.
+        if (hasBlockingStripeSubscription(current) || current.getPaymentRecoveryId() != null
+                || (BillingEntitlementPolicy.allowsPlanRefresh(current.getStatus()) && !"free".equals(current.getTier()))
+                || !studyPassMapper.selectList(new LambdaQueryWrapper<StudyPassEntity>()
+                .eq(StudyPassEntity::getClerkUserId, clerkUserId)
+                .in(StudyPassEntity::getStatus, List.of("active", "pending")).last("FOR UPDATE")).isEmpty())
+            throw new TrialConflictReviewRequired(stripeSessionId);
         var grantedAt = java.time.ZonedDateTime.now();
         LocalDateTime now = grantedAt.toLocalDateTime();
         String periodTimeZone = grantedAt.getOffset().getId();
@@ -3226,7 +3641,6 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 periodEnd.toInstant(ZoneOffset.UTC),
                 firstNonBlank(stripeSessionId, quotaSourceId),
                 IntroTrialPlans.ORDER_TYPE_PRO_TRIAL_ONCE);
-        supersedeStudyPasses(clerkUserId);
     }
 
     private void assertLapsedCheckoutAllowed(
@@ -3572,21 +3986,29 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         return start.plusMonths(1);
     }
 
-    private SubscriptionResult setCancelAtPeriodEnd(String clerkUserId, boolean cancel) {
+    private SubscriptionResult setCancelAtPeriodEnd(String clerkUserId, boolean cancel, String expected) {
         requireStripeConfigured();
         UserSubscriptionEntity current = requireCurrentSubscription(clerkUserId);
+        if (expected != null && !expected.equals(current.getStripeSubscriptionId())) throw changedSubscription();
         if (current.getPaymentRecoveryId() != null)
             throw new BillingDomainException("PAYMENT_PROCESSING", "Refresh the current recovery before changing its cancellation preference");
         assertRecoveryMutationAllowed(current, true);
         try {
             Subscription subscription = retrieveStripeSubscription(current.getStripeSubscriptionId());
+            verifyResumeTarget(cancel, expected, subscription);
             String checkedInvoice = subscription.getLatestInvoice();
-            if (UnattemptedRenewal.cancelIfDue(this, current, subscription, cancel)) return toResult(current);
+            var renewal = UnattemptedRenewal.inspect(this, current, subscription, cancel, null);
+            if (renewal.ended()) return toResult(current);
             if (!cancel && IntroTrialPlans.isIntroTrialPlanCode(current.getPlanCode())
                     && !IntroTrialPlans.isOneTimeProTrialPlanCode(current.getPlanCode())) {
                 return resumeIntroTrial(current, subscription);
             }
             if (!cancel) {
+                // Consent to resume the displayed contract never authorizes dropping
+                // a newer plan reservation, even on that very same subscription.
+                if (hasText(current.getStripeScheduleId()) || hasText(subscription.getSchedule())
+                        || hasText(current.getPendingPlanCode()) || current.getPendingEffectiveAt() != null)
+                    throw changedSubscription();
                 requireStandardRenewalPrice(subscription);
                 // Even an already-renewing subscription can have an interrupted cancellation.
                 if (renewalTasks != null && checkedInvoice != null)
@@ -3595,18 +4017,19 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             String scheduleId = firstNonBlank(current.getStripeScheduleId(), subscription.getSchedule());
             boolean shouldClearPendingScheduleState =
                     shouldClearPendingScheduleStateBeforeCancellation(cancel, scheduleId, current);
-            if (scheduleId != null) {
-                if (cancel && hasText(subscription.getSchedule()) && isWeeklyPrice(subscription)) {
+            if (cancel && scheduleId != null) {
+                if (hasText(subscription.getSchedule()) && isWeeklyPrice(subscription)) {
                     secureTrialEndBeforeRelease(current, subscription);
                 } else {
-                    if (cancel && hasText(subscription.getSchedule())) requireStandardRenewalPrice(subscription);
-                    releasePendingScheduleIfPresent(current, subscription);
+                    if (hasText(subscription.getSchedule())) requireStandardRenewalPrice(subscription);
+                    releaseScheduleIfReusable(scheduleId);
                 }
                 subscription = retrieveStripeSubscription(current.getStripeSubscriptionId());
-                if (!Objects.equals(checkedInvoice, subscription.getLatestInvoice())
-                        && UnattemptedRenewal.cancelIfDue(this, current, subscription, cancel)) return toResult(current);
+                if (!Objects.equals(checkedInvoice, subscription.getLatestInvoice())) {
+                    renewal = UnattemptedRenewal.inspect(this, current, subscription, true, null);
+                    if (renewal.ended()) return toResult(current);
+                }
                 checkedInvoice = subscription.getLatestInvoice();
-                if (!cancel) requireStandardRenewalPrice(subscription);
             }
             if (canSkipCancellationUpdate(subscription.getCancelAtPeriodEnd(), cancel,
                     shouldClearPendingScheduleState ? null : current.getStripeScheduleId(), subscription.getSchedule())) {
@@ -3614,7 +4037,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                     clearPendingScheduleState(current, awaitingPlanSettlement(current, subscription));
                 }
                 if (!Boolean.valueOf(cancel).equals(current.getCancelAtPeriodEnd())) {
-                    syncCancellationFields(current, subscription);
+                    syncCancellationFields(current, subscription, renewal.invoice());
                 }
                 if (cancel) finishConfirmedCancellation(current, subscription);
                 return toResult(current);
@@ -3622,16 +4045,19 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             Subscription updated = updateStripeSubscription(subscription, SubscriptionUpdateParams.builder()
                     .setCancelAtPeriodEnd(cancel)
                     .build());
+            verifyResumeTarget(cancel, expected, updated);
             if (updated == null || !Boolean.valueOf(cancel).equals(updated.getCancelAtPeriodEnd())) {
                 throw new BillingDomainException("STRIPE_ERROR", "Stripe did not confirm the cancellation preference");
             }
             // Stripe can cross the renewal boundary while the cancellation is in progress.
-            if (cancel && !Objects.equals(checkedInvoice, updated.getLatestInvoice())
-                    && UnattemptedRenewal.cancelIfDue(this, current, updated, true)) return toResult(current);
+            if (!Objects.equals(checkedInvoice, updated.getLatestInvoice())) {
+                renewal = UnattemptedRenewal.inspect(this, current, updated, cancel, null);
+                if (renewal.ended()) return toResult(current);
+            }
             if (shouldClearPendingScheduleState) {
                 clearPendingScheduleState(current, awaitingPlanSettlement(current, updated));
             }
-            syncCancellationFields(current, updated);
+            syncCancellationFields(current, updated, renewal.invoice());
             if (cancel) finishConfirmedCancellation(current, updated);
             return toResult(current);
         } catch (StripeException e) {
@@ -3661,13 +4087,28 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     private void secureTrialEndBeforeRelease(UserSubscriptionEntity current, Subscription sub) throws StripeException {
         String id = sub.getSchedule();
         SubscriptionSchedule schedule = retrieveStripeSubscriptionSchedule(id);
+        var params = trialStopParams(current, sub, schedule, resolveBusinessNowEpoch(sub), null);
+        if (params != null) {
+            schedule = updateStripeSubscriptionSchedule(schedule, params, RequestOptions.builder()
+                    .setIdempotencyKey("intro-cancel:" + id + ":" + sub.getCurrentPeriodEnd()).build());
+        }
+        verifyTrialStop(sub, schedule, retrieveStripeSubscription(sub.getId()));
+        releaseStripeSubscriptionSchedule(schedule, SubscriptionScheduleReleaseParams.builder()
+                .setPreserveCancelDate(true).build());
+    }
+
+    static final String UPGRADE_TRIAL_STOP = "upgrade_trial_stop";
+
+    static SubscriptionScheduleUpdateParams trialStopParams(UserSubscriptionEntity current, Subscription sub,
+            SubscriptionSchedule schedule, long now, String upgradeMarker) {
+        String id = sub.getSchedule();
         var item = requireSingleSubscriptionItem(sub);
         Long start = sub.getCurrentPeriodStart();
         Long end = sub.getCurrentPeriodEnd();
         var metadata = schedule == null ? null : schedule.getMetadata();
         if (schedule == null || !id.equals(schedule.getId()) || !"active".equals(schedule.getStatus())
                 || !current.getStripeSubscriptionId().equals(sub.getId()) || !sub.getId().equals(schedule.getSubscription())
-                || start == null || end == null || start >= end || end <= resolveBusinessNowEpoch(sub)
+                || start == null || end == null || start >= end || end <= now
                 || metadata == null || !current.getClerkUserId().equals(metadata.get("clerk_user_id"))
                 || !IntroTrialPlans.SCHEDULE_CHANGE_TYPE_INTRO_CONVERSION.equals(metadata.get("change_type"))
                 || schedule.getPhases() == null || schedule.getPhases().isEmpty()
@@ -3683,21 +4124,32 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 throw new BillingDomainException("STRIPE_ERROR", "Cannot confirm current trial phase");
             }
             validateCurrentPhaseShape(phase, expected.priceId(), 1L, currency);
+            var phaseParams = SubscriptionScheduleUpdateParams.Phase.builder()
+                    .setStartDate(start).setEndDate(end).setCurrency(currency)
+                    .setProrationBehavior(SubscriptionScheduleUpdateParams.Phase.ProrationBehavior.NONE)
+                    .addItem(SubscriptionScheduleUpdateParams.Phase.Item.builder()
+                            .setPrice(expected.priceId()).setQuantity(1L).build());
             var params = SubscriptionScheduleUpdateParams.builder()
                     .setEndBehavior(SubscriptionScheduleUpdateParams.EndBehavior.CANCEL)
-                    .putMetadata(INTRO_CANCEL_SCHEDULE, id)
                     .putMetadata("clerk_user_id", current.getClerkUserId())
                     .putMetadata("change_type", IntroTrialPlans.SCHEDULE_CHANGE_TYPE_INTRO_CONVERSION)
-                    .setProrationBehavior(SubscriptionScheduleUpdateParams.ProrationBehavior.NONE)
-                    .addPhase(SubscriptionScheduleUpdateParams.Phase.builder()
-                            .setStartDate(start).setEndDate(end).setCurrency(currency)
-                            .setProrationBehavior(SubscriptionScheduleUpdateParams.Phase.ProrationBehavior.NONE)
-                            .addItem(SubscriptionScheduleUpdateParams.Phase.Item.builder()
-                                    .setPrice(expected.priceId()).setQuantity(1L).build()).build()).build();
-            schedule = updateStripeSubscriptionSchedule(schedule, params, RequestOptions.builder()
-                    .setIdempotencyKey("intro-cancel:" + id + ":" + end).build());
+                    .setProrationBehavior(SubscriptionScheduleUpdateParams.ProrationBehavior.NONE);
+            if (upgradeMarker == null) {
+                params.putMetadata(INTRO_CANCEL_SCHEDULE, id);
+            } else {
+                params.putMetadata(UPGRADE_TRIAL_STOP, upgradeMarker);
+                phaseParams.putMetadata(UPGRADE_TRIAL_STOP, upgradeMarker);
+            }
+            return params.addPhase(phaseParams.build()).build();
         }
-        Subscription confirmed = retrieveStripeSubscription(sub.getId());
+        return null;
+    }
+
+    static void verifyTrialStop(Subscription sub, SubscriptionSchedule schedule, Subscription confirmed) {
+        String id = sub.getSchedule();
+        Long end = sub.getCurrentPeriodEnd();
+        var expected = new DowngradeSource(sub.getCurrentPeriodStart(), end, null,
+                BillingPricingService.subscriptionCurrency(sub), requireSingleSubscriptionItem(sub).getPrice().getId(), 1L, schedule);
         if (schedule == null || !id.equals(schedule.getId()) || !sub.getId().equals(schedule.getSubscription())
                 || !"active".equals(schedule.getStatus()) || !"cancel".equals(schedule.getEndBehavior())
                 || !isUnconfiguredTrialPhase(schedule, expected) || confirmed == null
@@ -3706,8 +4158,6 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 || !expected.priceId().equals(requireSingleSubscriptionItem(confirmed).getPrice().getId())) {
             throw new BillingDomainException("STRIPE_ERROR", "Trial cancellation date not confirmed");
         }
-        releaseStripeSubscriptionSchedule(schedule, SubscriptionScheduleReleaseParams.builder()
-                .setPreserveCancelDate(true).build());
     }
 
     private static void requireStandardRenewalPrice(Subscription subscription) {
@@ -3807,7 +4257,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 "intro_resume_end", source.getCurrentPeriodEnd().toString());
     }
 
-    private boolean isUnconfiguredTrialPhase(SubscriptionSchedule schedule, DowngradeSource expected) {
+    private static boolean isUnconfiguredTrialPhase(SubscriptionSchedule schedule, DowngradeSource expected) {
         if (schedule.getPhases() == null || schedule.getPhases().size() != 1) return false;
         var phase = schedule.getPhases().get(0);
         return Objects.equals(expected.phaseStart(), phase.getStartDate()) && Objects.equals(expected.phaseEnd(), phase.getEndDate())
@@ -3875,7 +4325,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             throw new BillingDomainException("STRIPE_ERROR", "Trial conversion schedule not confirmed");
         }
         saveIntroSchedule(current, remote, schedule, plan.getPlanCode());
-        syncCancellationFields(current, remote);
+        syncCancellationFields(current, remote, null);
         return toResult(current);
     }
 
@@ -3953,7 +4403,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         return TestClock.retrieve(testClockId).getFrozenTime();
     }
 
-    private BillingDomainException downgradeConflict(String reason) {
+    private static BillingDomainException downgradeConflict(String reason) {
         return new BillingDomainException(
                 "SUBSCRIPTION_STATE_INVALID",
                 "Subscription downgrade requires review: " + reason);
@@ -4055,7 +4505,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 phaseStart, phaseEnd, preservedTrialEnd, currency, priceId, quantity, existingSchedule);
     }
 
-    private SubscriptionSchedule.Phase findSchedulePhase(
+    private static SubscriptionSchedule.Phase findSchedulePhase(
             List<SubscriptionSchedule.Phase> phases, Long start, Long end) {
         for (SubscriptionSchedule.Phase phase : phases) {
             if (Objects.equals(phase.getStartDate(), start) && Objects.equals(phase.getEndDate(), end)) {
@@ -4065,7 +4515,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         return null;
     }
 
-    private void validateCurrentPhaseShape(
+    private static void validateCurrentPhaseShape(
             SubscriptionSchedule.Phase phase, String priceId, long quantity, String currency) {
         if (phase.getItems() == null || phase.getItems().size() != 1) {
             throw downgradeConflict("current_phase_items_invalid");
@@ -4547,17 +4997,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 .build());
     }
 
-    private void releasePendingScheduleIfPresent(
-            UserSubscriptionEntity current,
-            Subscription stripeSubscription) throws StripeException {
-        String scheduleId = firstNonBlank(current.getStripeScheduleId(), stripeSubscription.getSchedule());
-        if (scheduleId == null) {
-            return;
-        }
-        releaseScheduleIfReusable(scheduleId);
-    }
-
-    private SubscriptionItem requireSingleSubscriptionItem(Subscription stripeSubscription) {
+    private static SubscriptionItem requireSingleSubscriptionItem(Subscription stripeSubscription) {
         if (stripeSubscription.getItems() == null
                 || stripeSubscription.getItems().getData() == null
                 || stripeSubscription.getItems().getData().size() != 1) {
@@ -4606,20 +5046,61 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         return second != null && !second.isBlank() ? second : null;
     }
 
-    private void syncCancellationFields(UserSubscriptionEntity current, Subscription updated) {
+    // A preference response confirms renewal intent. Only an unambiguous paid
+    // renewal of the same plan may extend access before the invoice webhook.
+    private boolean confirmedPaidRenewal(UserSubscriptionEntity current, Subscription updated, Invoice invoice) {
+        if (invoice == null || !"paid".equals(invoice.getStatus()) || Boolean.TRUE.equals(invoice.getPaidOutOfBand())
+                || !"subscription_cycle".equals(invoice.getBillingReason()) || !hasText(invoice.getPaymentIntent())
+                || !hasText(current.getPlanCode()) || current.getPendingEffectiveAt() != null) return false;
+        try {
+            UnattemptedRenewal.verifyPaidSuccessor(current, updated, invoice, resolveBusinessNowEpoch(updated));
+            var plan = requireRuntimePlan(current.getPlanCode());
+            var price = updated.getItems().getData().get(0).getPrice();
+            if (!Objects.equals(plan.getBillingInterval(), price.getRecurring().getInterval())
+                    || !price.getId().equals(plan.getStripePriceId())
+                        && zonePricing.skuCodeForPriceId(price.getId()).filter(current.getPlanCode()::equals).isEmpty())
+                return false;
+            var order = rechargeOrderMapper.selectOne(new LambdaQueryWrapper<RechargeOrderEntity>()
+                    .eq(RechargeOrderEntity::getStripeInvoiceId, invoice.getId()).last("LIMIT 1"));
+            if (order != null && (!"completed".equals(order.getStatus())
+                    || !current.getClerkUserId().equals(order.getClerkUserId())
+                    || !updated.getId().equals(order.getStripeSubscriptionId())
+                    || !invoice.getPaymentIntent().equals(order.getStripePaymentIntentId()))) return false;
+            if (studyPaymentEvents.hasInvoiceRefund(invoice.getId(), invoice.getPaymentIntent())
+                    || studyPaymentEvents.hasPaymentDispute(invoice.getPaymentIntent())) return false;
+            var payment = retrieveStripePaymentIntent(invoice.getPaymentIntent());
+            return payment != null && invoice.getPaymentIntent().equals(payment.getId())
+                    && "succeeded".equals(payment.getStatus())
+                    && invoice.getAmountPaid().equals(payment.getAmountReceived())
+                    && invoice.getCurrency().equals(payment.getCurrency())
+                    && invoice.getCustomer().equals(payment.getCustomer());
+        } catch (BillingDomainException | StripeException unverified) {
+            // Missing or conflicting evidence defers the period to normal settlement.
+            return false;
+        }
+    }
+
+    private void syncCancellationFields(UserSubscriptionEntity current, Subscription updated, Invoice invoice) {
         LocalDateTime now = LocalDateTime.now();
-        boolean updatePeriod = !awaitingPlanSettlement(current, updated);
+        // A past_due webhook may already have mirrored an unpaid period. Matching
+        // dates alone cannot make that restricted row active again.
+        boolean grantsAccess = BillingEntitlementPolicy.allowsPlanRefresh(updated.getStatus());
+        boolean samePaidPeriod = BillingEntitlementPolicy.allowsPlanRefresh(current.getStatus())
+                && BillingPeriodTimes.verifiedZone(current, updated.getCurrentPeriodStart(), updated.getCurrentPeriodEnd()) != null;
+        boolean updatePeriod = grantsAccess && !awaitingPlanSettlement(current, updated)
+                && (samePaidPeriod || confirmedPaidRenewal(current, updated, invoice));
+        boolean updateStatus = !grantsAccess || updatePeriod;
         userSubscriptionMapper.update(null, new LambdaUpdateWrapper<UserSubscriptionEntity>()
                 .eq(UserSubscriptionEntity::getId, current.getId())
                 .set(UserSubscriptionEntity::getCancelAtPeriodEnd, updated.getCancelAtPeriodEnd())
-                .set(UserSubscriptionEntity::getStatus, updated.getStatus())
+                .set(updateStatus, UserSubscriptionEntity::getStatus, updated.getStatus())
                 .set(updatePeriod, UserSubscriptionEntity::getCurrentPeriodStart, fromEpoch(updated.getCurrentPeriodStart()))
                 .set(updatePeriod, UserSubscriptionEntity::getCurrentPeriodEnd, fromEpoch(updated.getCurrentPeriodEnd()))
                 .set(updatePeriod, UserSubscriptionEntity::getCurrentPeriodTimeZone, "UTC")
                 .set(UserSubscriptionEntity::getLastSyncedAt, now)
                 .set(UserSubscriptionEntity::getUpdatedAt, now));
         current.setCancelAtPeriodEnd(Boolean.TRUE.equals(updated.getCancelAtPeriodEnd()));
-        current.setStatus(updated.getStatus());
+        if (updateStatus) current.setStatus(updated.getStatus());
         if (updatePeriod) {
             current.setCurrentPeriodStart(fromEpoch(updated.getCurrentPeriodStart()));
             current.setCurrentPeriodEnd(fromEpoch(updated.getCurrentPeriodEnd()));
@@ -4696,11 +5177,37 @@ public class BillingDomainServiceImpl implements BillingDomainService {
     }
 
     Session createStripeCheckoutSession(SessionCreateParams params) throws StripeException {
-        return Session.create(params);
+        RequestOptions options = RequestOptions.builder()
+                .setIdempotencyKey("checkout:" + params.getMetadata().get("checkout_attempt_id")).build();
+        return guardedCheckout(params, options, () -> Session.create(params, options));
     }
 
     Session createStripeCheckoutSession(SessionCreateParams params, RequestOptions options) throws StripeException {
-        return Session.create(params, options);
+        return guardedCheckout(params, options, () -> Session.create(params, options));
+    }
+
+    Session guardedCheckout(SessionCreateParams params, RequestOptions options,
+                                    CheckoutCreationGuard.Create create) throws StripeException {
+        var metadata = params.getMetadata();
+        String scope = switch (metadata.get("purchase_type")) {
+            case "study_pass" -> "study_pass";
+            case "addon" -> "addon:" + metadata.get("addon_code");
+            default -> "membership";
+        };
+        return checkoutGuard.create(params.getClientReferenceId(), scope, params.getCustomer(),
+                metadata.get("checkout_attempt_id"), options.getIdempotencyKey(), create,
+                BillingDomainServiceImpl::findUnconfirmedCheckout);
+    }
+
+    static Session findUnconfirmedCheckout(String customer, String attempt, String sessionId) throws StripeException {
+        if (sessionId != null) return Session.retrieve(sessionId);
+        Session match = null;
+        for (var page : Session.list(Map.of("customer", customer, "limit", 100L)).autoPagingIterable()) {
+            if (page.getMetadata() == null || !attempt.equals(page.getMetadata().get("checkout_attempt_id"))) continue;
+            if (match != null) return null;
+            match = page;
+        }
+        return match;
     }
 
     Customer createStripeCustomer(CustomerCreateParams params) throws StripeException {
@@ -5174,7 +5681,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         order.setStatus("pending");
         order.setCreatedAt(now);
         order.setUpdatedAt(now);
-        rechargeOrderMapper.insert(order);
+        if (rechargeOrderMapper.insert(order) != 1) throw new IllegalStateException("Checkout order not persisted");
         return order;
     }
 
@@ -5279,7 +5786,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         order.setBizContext(GSON.toJson(snapshot));
         order.setCreatedAt(now);
         order.setUpdatedAt(now);
-        rechargeOrderMapper.insert(order);
+        if (rechargeOrderMapper.insert(order) != 1) throw new IllegalStateException("Upgrade order not persisted");
     }
 
     private void markPendingUpgradeCheckout(UserSubscriptionEntity current, String orderNo, Session session) {
@@ -5299,6 +5806,15 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         return "manual-upgrade-checkout:" + orderNo;
     }
 
+    static Long upgradeExpiry(LocalDateTime end, ZoneId zone, Instant now) {
+        if (end == null || zone == null || !end.atZone(zone).toInstant().isAfter(now.plusSeconds(3600))) {
+            throw new BillingDomainException("SUBSCRIPTION_CHANGE_PENDING",
+                    "Upgrades are paused during the final hour of the subscription period");
+        }
+        long cutoff = BillingPeriodTimes.epoch(end, zone) - 900;
+        return cutoff > now.getEpochSecond() + 86400 ? null : cutoff;
+    }
+
     SessionCreateParams buildManualUpgradeCheckoutParams(
             String customerId,
             String clerkUserId,
@@ -5312,6 +5828,7 @@ public class BillingDomainServiceImpl implements BillingDomainService {
             String resumeToken,
             SessionCreateParams.PaymentIntentData paymentIntentData) {
         SessionCreateParams.Builder builder = SessionCreateParams.builder()
+                .putMetadata("checkout_attempt_id", UUID.randomUUID().toString())
                 .setMode(SessionCreateParams.Mode.PAYMENT)
                 .setCurrency(targetPlan.getCurrency())
                 .setAllowPromotionCodes(true)
@@ -5351,6 +5868,9 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 .putMetadata("target_plan_code", targetPlan.getPlanCode())
                 .putMetadata("current_subscription_id", current.getStripeSubscriptionId())
                 .setPaymentIntentData(paymentIntentData);
+        Long expiry = upgradeExpiry(quote.getOldPeriodEnd(),
+                BillingPeriodTimes.zoneOrNull(quote.getOldPeriodTimeZone()), Instant.now());
+        if (expiry != null) builder.setExpiresAt(expiry);
         putAllMetadata(builder, zoneMetadata(targetPlan.getStripePriceId()));
         applyCheckoutProductDescription(builder, targetPlan.getStripeProductId(), targetPlan.getPlanCode(), targetPlan.getCurrency());
         return builder.build();
@@ -5567,6 +6087,12 @@ public class BillingDomainServiceImpl implements BillingDomainService {
         }
         BasicTrialAccount basicTrial = recoveryControlsAccess ? null
                 : resolveBasicTrialAccount(entity, canConsume, onIntroTrial, introTrialUsed);
+        var available = resolveAvailableActions(accessState, canPurchaseAddon, introTrialUsed);
+        if (recovery.locked() && summary != null && hasText(entity.getStripeSubscriptionId())
+                && !Boolean.TRUE.equals(entity.getCancelAtPeriodEnd()) && !"canceled".equalsIgnoreCase(status)
+                && Set.of("OPEN_AUTO", "OPEN_MANUAL", "REVIEW").contains(summary.state())) {
+            available = List.of("resolve_payment", "cancel_subscription");
+        }
         return SubscriptionResult.builder()
                 .paymentRecovery(summary)
                 .tier(tier)
@@ -5577,14 +6103,18 @@ public class BillingDomainServiceImpl implements BillingDomainService {
                 .canConsumePaidEntitlements(canConsume)
                 .canRefreshPlan(canRefresh)
                 .canPurchaseAddon(canPurchaseAddon)
-                .availableActions(resolveAvailableActions(accessState, canPurchaseAddon, introTrialUsed))
+                .availableActions(available)
                 .stripeCustomerId(entity.getStripeCustomerId())
                 .stripeSubscriptionId(entity.getStripeSubscriptionId())
                 .stripeScheduleId(entity.getStripeScheduleId())
                 .currentPeriodStart(recovery.paidCycleValid() ? com.studyagent.common.datetime.DateTimeFormats.fromInstant(recovery.paidPeriodStart()) : subscriptionApiTime(entity.getCurrentPeriodStart(), entity.getCurrentPeriodTimeZone()))
                 .currentPeriodEnd(recovery.paidCycleValid() ? com.studyagent.common.datetime.DateTimeFormats.fromInstant(recovery.paidPeriodEnd()) : subscriptionApiTime(entity.getCurrentPeriodEnd(), entity.getCurrentPeriodTimeZone()))
-                .quotaPeriodStart(subscriptionApiTime(entity.getQuotaPeriodStart(), entity.getQuotaPeriodTimeZone()))
-                .quotaPeriodEnd(subscriptionApiTime(entity.getQuotaPeriodEnd(), entity.getQuotaPeriodTimeZone()))
+                .quotaCalendarZone(AnnualQuotaWindow.calendar(entity, BillingPeriodTimes.quotaZone(entity,
+                        BillingPeriodTimes.zoneOrNull(entity.getCurrentPeriodTimeZone()))))
+                .quotaPeriodStart(subscriptionApiTime(entity.getQuotaPeriodStart(),
+                        firstNonBlank(entity.getQuotaPeriodTimeZone(), entity.getCurrentPeriodTimeZone())))
+                .quotaPeriodEnd(subscriptionApiTime(entity.getQuotaPeriodEnd(),
+                        firstNonBlank(entity.getQuotaPeriodTimeZone(), entity.getCurrentPeriodTimeZone())))
                 .cancelAtPeriodEnd(Boolean.TRUE.equals(entity.getCancelAtPeriodEnd()))
                 .pendingPlanCode(entity.getPendingPlanCode())
                 .pendingEffectiveAt(entity.getPendingEffectiveAt())

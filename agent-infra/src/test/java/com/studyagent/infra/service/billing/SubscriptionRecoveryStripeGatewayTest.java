@@ -9,6 +9,132 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.*;
 
 class SubscriptionRecoveryStripeGatewayTest {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"VOID_INVOICE","FINALIZE_INVOICE"})
+    void settledInvoiceIsNotModifiedAtDispatch(String type) throws Exception {
+        var action = new SubscriptionRecoveryActionEntity();
+        action.setActionType(type);
+        action.setTargetId("in_paid");
+        action.setStatus("DISPATCHING");
+        action.setPayloadJson("{}");
+        action.setProviderIdempotencyKey("close-once");
+        var invoice = org.mockito.Mockito.mock(com.stripe.model.Invoice.class);
+        org.mockito.Mockito.when(invoice.getId()).thenReturn("in_paid");
+        org.mockito.Mockito.when(invoice.getStatus()).thenReturn("paid");
+        org.mockito.Mockito.when(invoice.getAmountPaid()).thenReturn(2299L);
+        org.mockito.Mockito.when(invoice.getAmountRemaining()).thenReturn(0L);
+        try (var invoices = org.mockito.Mockito.mockStatic(com.stripe.model.Invoice.class)) {
+            invoices.when(() -> com.stripe.model.Invoice.retrieve("in_paid")).thenReturn(invoice);
+            assertEquals("SKIPPED", new SubscriptionRecoveryStripeGateway().execute(action).state());
+            org.mockito.Mockito.verify(invoice,org.mockito.Mockito.never()).voidInvoice(org.mockito.Mockito.anyMap(),org.mockito.Mockito.any());
+            org.mockito.Mockito.verify(invoice,org.mockito.Mockito.never()).finalizeInvoice(org.mockito.Mockito.anyMap(),org.mockito.Mockito.any());
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"VOID_INVOICE,processing,READY","VOID_INVOICE,requires_capture,READY",
+            "VOID_INVOICE,cash_ahead,READY","VOID_INVOICE,charge,READY","VOID_INVOICE,partial,READY",
+            "VOID_INVOICE,void,SKIPPED","FINALIZE_INVOICE,open,SKIPPED","FINALIZE_INVOICE,void,SKIPPED",
+            "FINALIZE_INVOICE,processing,READY","VOID_INVOICE,read_failure,READY"})
+    void invoiceCloseChecksAgainImmediatelyBeforeWriting(String type, String change, String expected) {
+        var action = new SubscriptionRecoveryActionEntity();
+        action.setActionType(type);
+        action.setTargetId("in_race");
+        action.setStatus("DISPATCHING");
+        action.setPayloadJson("{}");
+        action.setProviderIdempotencyKey("close-race");
+        var invoice = org.mockito.Mockito.mock(com.stripe.model.Invoice.class);
+        org.mockito.Mockito.when(invoice.getId()).thenReturn("in_race");
+        org.mockito.Mockito.when(invoice.getStatus()).thenReturn(switch (change) {
+            case "void", "open" -> change;
+            default -> "VOID_INVOICE".equals(type) ? "open" : "draft";
+        });
+        org.mockito.Mockito.when(invoice.getAmountPaid()).thenReturn("partial".equals(change) ? 1L : 0L);
+        org.mockito.Mockito.when(invoice.getPaymentIntent()).thenReturn("pi_close");
+        var pi = new com.stripe.model.PaymentIntent();
+        pi.setStatus("cash_ahead".equals(change) ? "succeeded" : change);
+        pi.setAmountReceived("cash_ahead".equals(change) ? 2299L : 0L);
+        pi.setLatestCharge("ch_close");
+        var charge = new com.stripe.model.Charge();
+        charge.setPaid("charge".equals(change));
+        try (var invoices = org.mockito.Mockito.mockStatic(com.stripe.model.Invoice.class);
+             var intents = org.mockito.Mockito.mockStatic(com.stripe.model.PaymentIntent.class);
+             var charges = org.mockito.Mockito.mockStatic(com.stripe.model.Charge.class)) {
+            invoices.when(() -> com.stripe.model.Invoice.retrieve("in_race")).thenReturn(invoice);
+            if ("read_failure".equals(change))
+                intents.when(() -> com.stripe.model.PaymentIntent.retrieve("pi_close")).thenThrow(new IllegalStateException("timeout"));
+            else intents.when(() -> com.stripe.model.PaymentIntent.retrieve("pi_close")).thenReturn(pi);
+            charges.when(() -> com.stripe.model.Charge.retrieve("ch_close")).thenReturn(charge);
+            var result = new SubscriptionRecoveryStripeGateway().execute(action);
+            assertEquals(expected, result.state());
+            org.mockito.Mockito.verify(invoice, org.mockito.Mockito.never()).voidInvoice(org.mockito.Mockito.anyMap(),org.mockito.Mockito.any());
+            org.mockito.Mockito.verify(invoice, org.mockito.Mockito.never()).finalizeInvoice(org.mockito.Mockito.anyMap(),org.mockito.Mockito.any());
+        } catch (com.stripe.exception.StripeException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"VOID_INVOICE","FINALIZE_INVOICE"})
+    void closeAllowsAConfirmedFailedAttemptWithNoCash(String type) throws Exception {
+        var action = new SubscriptionRecoveryActionEntity();
+        action.setActionType(type);
+        action.setTargetId("in_failed");
+        action.setStatus("DISPATCHING");
+        action.setPayloadJson("VOID_INVOICE".equals(type) ? "{}" : "{\"auto_advance\":false}");
+        action.setProviderIdempotencyKey("close-key");
+        var invoice = org.mockito.Mockito.mock(com.stripe.model.Invoice.class);
+        org.mockito.Mockito.when(invoice.getId()).thenReturn("in_failed");
+        org.mockito.Mockito.when(invoice.getAmountPaid()).thenReturn(0L);
+        org.mockito.Mockito.when(invoice.getPaymentIntent()).thenReturn("pi_failed");
+        org.mockito.Mockito.when(invoice.getStatus()).thenReturn("VOID_INVOICE".equals(type) ? "open" : "draft");
+        var pi = new com.stripe.model.PaymentIntent();
+        pi.setStatus("requires_payment_method");
+        pi.setAmountReceived(0L);
+        pi.setLatestCharge("ch_failed");
+        var charge = new com.stripe.model.Charge();
+        charge.setStatus("failed");
+        charge.setPaid(false);
+        charge.setCaptured(true);
+        charge.setAmountCaptured(2299L);
+        var updated = new com.stripe.model.Invoice();
+        try (var invoices = org.mockito.Mockito.mockStatic(com.stripe.model.Invoice.class);
+             var intents = org.mockito.Mockito.mockStatic(com.stripe.model.PaymentIntent.class);
+             var charges = org.mockito.Mockito.mockStatic(com.stripe.model.Charge.class)) {
+            invoices.when(() -> com.stripe.model.Invoice.retrieve("in_failed")).thenReturn(invoice);
+            intents.when(() -> com.stripe.model.PaymentIntent.retrieve("pi_failed")).thenReturn(pi);
+            charges.when(() -> com.stripe.model.Charge.retrieve("ch_failed")).thenReturn(charge);
+            if ("VOID_INVOICE".equals(type))
+                org.mockito.Mockito.when(invoice.voidInvoice(org.mockito.Mockito.eq(Map.of()),org.mockito.Mockito.any())).thenReturn(updated);
+            else org.mockito.Mockito.when(invoice.finalizeInvoice(org.mockito.Mockito.eq(Map.of("auto_advance",false)),org.mockito.Mockito.any())).thenReturn(updated);
+            assertSame(updated,new SubscriptionRecoveryStripeGateway().execute(action).object());
+        }
+    }
+
+    @Test void expiryUsesTheVerifiedOpenPageAndExistingIdempotencyKey() throws Exception {
+        var action = new SubscriptionRecoveryActionEntity();
+        action.setActionType("EXPIRE_CHECKOUT");
+        action.setTargetId("cs_replace");
+        action.setStatus("DISPATCHING");
+        action.setPayloadJson("{}");
+        action.setProviderIdempotencyKey("expiry-once");
+        var page = org.mockito.Mockito.mock(com.stripe.model.checkout.Session.class);
+        org.mockito.Mockito.when(page.getId()).thenReturn("cs_replace");
+        org.mockito.Mockito.when(page.getPaymentStatus()).thenReturn("unpaid");
+        org.mockito.Mockito.when(page.getStatus()).thenReturn("open");
+        var expired = new com.stripe.model.checkout.Session();
+        expired.setId("cs_replace");
+        expired.setStatus("expired");
+        org.mockito.Mockito.when(page.expire(org.mockito.Mockito.anyMap(),org.mockito.Mockito.any()))
+                .thenReturn(expired);
+        var gateway = new SubscriptionRecoveryStripeGateway();
+        assertSame(expired,gateway.expireReplacement(action,page).object());
+        action.setTargetId("cs_other");
+        assertThrows(IllegalArgumentException.class,() -> gateway.expireReplacement(action,page));
+        org.mockito.Mockito.verify(page).expire(org.mockito.Mockito.anyMap(),
+                org.mockito.Mockito.argThat(options -> "expiry-once".equals(options.getIdempotencyKey())));
+    }
+
     @Test void aMissingUpcomingInvoiceRetainsItsProviderErrorInsteadOfClaimingATimeout() {
         var provider=new com.stripe.exception.InvalidRequestException("No upcoming invoices","subscription","req_preview_none","invoice_upcoming_none",404,null);
         try(var invoices=org.mockito.Mockito.mockStatic(com.stripe.model.Invoice.class)){
@@ -90,5 +216,32 @@ class SubscriptionRecoveryStripeGatewayTest {
         TransactionSynchronizationManager.setActualTransactionActive(true);
         try{assertThrows(IllegalStateException.class,()->gateway.execute(action));}
         finally{TransactionSynchronizationManager.setActualTransactionActive(false);}
+    }
+
+    @Test void paymentDisputesScopesByIntentAndRejectsIncompleteHistory() throws Exception {
+        var gateway = new SubscriptionRecoveryStripeGateway();
+        var page = new com.stripe.model.DisputeCollection();
+        var dispute = new com.stripe.model.Dispute();
+        page.setData(java.util.List.of(dispute));
+        page.setHasMore(false);
+        try (var sdk = org.mockito.Mockito.mockStatic(com.stripe.model.Dispute.class)) {
+            sdk.when(() -> com.stripe.model.Dispute.list(org.mockito.ArgumentMatchers.any(com.stripe.param.DisputeListParams.class)))
+                    .thenAnswer(invocation -> {
+                        com.stripe.param.DisputeListParams query = invocation.getArgument(0);
+                        assertEquals("pi_due", query.getPaymentIntent());
+                        assertEquals(2L, query.getLimit());
+                        return page;
+                    });
+            assertEquals(java.util.List.of(dispute), gateway.paymentDisputes("pi_due"));
+            page.setHasMore(true);
+            assertThrows(IllegalStateException.class, () -> gateway.paymentDisputes("pi_due"));
+            page.setHasMore(false);
+            TransactionSynchronizationManager.setActualTransactionActive(true);
+            try {
+                assertThrows(IllegalStateException.class, () -> gateway.paymentDisputes("pi_due"));
+            } finally {
+                TransactionSynchronizationManager.setActualTransactionActive(false);
+            }
+        }
     }
 }

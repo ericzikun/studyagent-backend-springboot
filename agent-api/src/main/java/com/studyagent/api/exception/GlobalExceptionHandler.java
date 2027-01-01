@@ -274,6 +274,13 @@ public class GlobalExceptionHandler {
         throw new RuntimeException("IO 异常: " + ex.getMessage(), ex);
     }
     
+    @ExceptionHandler({org.springframework.dao.DataAccessException.class, org.springframework.transaction.TransactionException.class})
+    @ResponseStatus(HttpStatus.INTERNAL_SERVER_ERROR)
+    public Result<Void> handleDatabaseException(RuntimeException ex) {
+        log.error("数据库访问或事务失败", ex);
+        return Result.error(ApiCode.UNKNOWN_ERROR);
+    }
+
     /**
      * 运行时异常
      */

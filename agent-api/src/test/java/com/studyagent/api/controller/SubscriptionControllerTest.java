@@ -33,14 +33,29 @@ class SubscriptionControllerTest {
     void recoveryCancellationProcessingUses1018InsteadOfInternalError() {
         when(billingDomainService.cancelAtPeriodEnd("user_1"))
                 .thenThrow(new BillingDomainException("PAYMENT_PROCESSING", "Preference is being verified"));
-        assertThat(controller.cancel("user_1").getMeta().getStatusCode()).isEqualTo(1018);
+        assertThat(controller.cancel("user_1", null).getMeta().getStatusCode()).isEqualTo(1018);
+        when(billingDomainService.cancelAtPeriodEnd("user_1", "sub_old"))
+                .thenThrow(new BillingDomainException("PAYMENT_PROCESSING", "Subscription changed"));
+        assertThat(controller.cancel("user_1", new SubscriptionController.CancelRequest("sub_old"))
+                .getMeta().getStatusCode()).isEqualTo(1018);
+    }
+
+    @Test
+    void legacyResumeRequiresRefresh() {
+        when(billingDomainService.resumeSubscription("user_1", null))
+                .thenThrow(new BillingDomainException("PAYMENT_PROCESSING", "Refresh before resuming"));
+        var legacy = controller.resume("user_1", null);
+        assertThat(legacy.getMeta().getStatusCode()).isEqualTo(1018);
+        assertThat(legacy.getMeta().getStatusMsg()).contains("Refresh");
+        assertThat(controller.resume("user_1", new SubscriptionController.ResumeRequest(null))
+                .getMeta().getStatusCode()).isEqualTo(1018);
     }
 
     @Test
     void recoveryResumeOwnershipFailureUses1026InsteadOfInternalError() {
-        when(billingDomainService.resumeSubscription("user_1"))
+        when(billingDomainService.resumeSubscription("user_1", "sub_old"))
                 .thenThrow(new BillingDomainException("BILLING_RECORD_NOT_FOUND", "Recovery record not found"));
-        assertThat(controller.resume("user_1").getMeta().getStatusCode()).isEqualTo(1026);
+        assertThat(controller.resume("user_1", new SubscriptionController.ResumeRequest("sub_old")).getMeta().getStatusCode()).isEqualTo(1026);
     }
 
     @Test

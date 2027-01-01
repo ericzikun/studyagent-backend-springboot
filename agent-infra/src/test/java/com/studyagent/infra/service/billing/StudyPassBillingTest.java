@@ -1,5 +1,18 @@
 package com.studyagent.infra.service.billing;
 
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.studyagent.infra.entity.StripeWebhookEventEntity;
+import com.studyagent.infra.entity.SubscriptionPlanEntity;
+import com.studyagent.infra.mapper.StripeWebhookEventMapper;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionStatus;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.springframework.test.util.ReflectionTestUtils.setField;
 import com.baomidou.mybatisplus.core.conditions.Wrapper;
 import com.studyagent.infra.entity.RechargeOrderEntity;
 import com.studyagent.infra.entity.StudyPassEntity;
@@ -58,6 +71,11 @@ import static org.mockito.Mockito.when;
 class StudyPassBillingTest {
     private static final String PASS_CODE = "study_pass_30d";
     private static final String USER = "user_study_pass";
+
+    @org.junit.jupiter.api.BeforeEach
+    void successfulOrderInsert() {
+        org.mockito.Mockito.lenient().when(rechargeOrderMapper.insert(any(RechargeOrderEntity.class))).thenReturn(1);
+    }
 
     @BeforeAll
     static void initTableInfo() {
@@ -321,6 +339,79 @@ class StudyPassBillingTest {
     // ---------------- account entitlement ----------------
 
     @Test
+    void paidMonthlyPassAccountReturnsInvoiceInstantsAcrossMidnight() {
+        stubFreeAccount();
+        var pass = recurringPass();
+        pass.setBillingIntervalDays(null);
+        pass.setLastPaidInvoiceId("in_month");
+        var start = LocalDateTime.of(2027, 6, 30, 18, 15);
+        pass.setStartedAt(start);
+        pass.setExpiresAt(start.plusMonths(1));
+        when(studyPassMapper.selectOne(any(Wrapper.class))).thenReturn(pass);
+        var result = service().getCurrentSubscription(USER);
+        assertTrue(result.getCanReadStudyLibrary());
+        var account = result.getStudyPass();
+        assertFalse(account.getPurchasable());
+        assertInvoiceInstant(start, account.getStartedAt());
+        assertInvoiceInstant(start.plusMonths(1), account.getExpiresAt());
+        assertEquals(start, pass.getStartedAt());
+        assertEquals(start.plusMonths(1), pass.getExpiresAt());
+    }
+
+    private void assertInvoiceInstant(LocalDateTime storedUtc, LocalDateTime apiValue) {
+        var encoded = com.studyagent.common.datetime.DateTimeFormats.formatApi(apiValue);
+        assertEquals(storedUtc.toInstant(java.time.ZoneOffset.UTC), java.time.OffsetDateTime.parse(encoded).toInstant());
+    }
+
+    @Test
+    void cancelThirtyDayPassKeepsPaidInvoiceInstants() throws Exception {
+        var pass = recurringPass();
+        pass.setLastPaidInvoiceId("in_30");
+        var service = recurringService(pass);
+        var canceled = recurringSubscription();
+        canceled.setCancelAtPeriodEnd(true);
+        doReturn(canceled).when(service).cancelStudyStripe("sub_pass", true);
+        var account = service.cancelStudyPassAtPeriodEnd(USER);
+        assertTrue(account.getCancelAtPeriodEnd());
+        assertTrue(account.getActive());
+        assertInvoiceInstant(pass.getStartedAt(), account.getStartedAt());
+        assertInvoiceInstant(pass.getExpiresAt(), account.getExpiresAt());
+    }
+
+    @Test
+    void canceledInvoicePeriodRetainsExactTimesWithoutRestoringAccess() {
+        stubFreeAccount();
+        var pass = recurringPass();
+        pass.setLastPaidInvoiceId("in_ended");
+        pass.setStatus("canceled");
+        when(studyPassMapper.selectOne(any(Wrapper.class))).thenReturn(null, pass);
+        var result = service().getCurrentSubscription(USER);
+        assertFalse(result.getCanReadStudyLibrary());
+        var view = result.getStudyPass();
+        assertFalse(view.getActive());
+        assertTrue(view.getPurchasable());
+        assertInvoiceInstant(pass.getStartedAt(), view.getStartedAt());
+        assertInvoiceInstant(pass.getExpiresAt(), view.getExpiresAt());
+    }
+
+    @Test
+    void localOrUnprovenPassTimesAreNotReinterpretedAsInvoicePeriods() {
+        stubFreeAccount();
+        var replaced = recurringPass();
+        replaced.setStatus("superseded");
+        replaced.setLastPaidInvoiceId("in_conflict");
+        var refunded = recurringPass();
+        refunded.setStatus("refunded");
+        refunded.setLastPaidInvoiceId("in_refund");
+        for (var pass : List.of(passExpiringIn(1), recurringPass(), replaced, refunded)) {
+            when(studyPassMapper.selectOne(any(Wrapper.class))).thenReturn(null, pass);
+            var view = service().getCurrentSubscription(USER).getStudyPass();
+            assertEquals(pass.getStartedAt(), view.getStartedAt());
+            assertEquals(pass.getExpiresAt(), view.getExpiresAt());
+        }
+    }
+
+    @Test
     void activePassGrantsReadingWithoutPaidEntitlements() {
         stubFreeAccount();
         when(studyPassMapper.selectOne(any(Wrapper.class))).thenReturn(passExpiringIn(10));
@@ -447,13 +538,60 @@ class StudyPassBillingTest {
     }
 
     @Test
+    void studyPassRetriesOnlyShareTheProviderKeyWithinOneAttempt() throws Exception {
+        var service = service();
+        var guard = org.mockito.Mockito.mock(CheckoutCreationGuard.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"checkoutGuard",guard);
+        var reservation = new StudyPassEntity();
+        reservation.setPurchaseKey("stable");
+        for (String id : List.of("first","first","next")) {
+            service.createStudyCheckout(SessionCreateParams.builder().setCustomer("cus_study").setClientReferenceId(USER)
+                    .putMetadata("checkout_attempt_id",id).putMetadata("purchase_type","study_pass").build(),reservation);
+        }
+        var keys = ArgumentCaptor.forClass(String.class);
+        verify(guard,org.mockito.Mockito.times(3)).create(any(),any(),any(),any(),keys.capture(),any(),any());
+        assertEquals(keys.getAllValues().get(0), keys.getAllValues().get(1));
+        org.junit.jupiter.api.Assertions.assertNotEquals(keys.getAllValues().get(0),keys.getAllValues().get(2));
+    }
+
+    @Test
+    void expiredLatestPassCannotHideEarlierPaidPage() throws Exception {
+        stubUserLock();
+        when(studyPassProductMapper.selectOne(any(Wrapper.class))).thenReturn(sellableProduct(99,30));
+        var store = new CheckoutOrderTestStore();
+        var service = spy(service());
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"rechargeOrderMapper",store.orders);
+        setStripeSecretKey(service,"sk_test_study");
+        for (int i=1; i<=2; i++) {
+            String id = "cs_pass" + i;
+            store.db.update("""
+                    INSERT INTO recharge_orders(clerk_user_id,order_type,status,stripe_session_id,created_at)
+                    VALUES(?,'study_pass','pending',?,?)
+                    """,USER,id, LocalDateTime.of(2026,12,i,0,0));
+            var page = new Session();
+            page.setId(id);
+            page.setClientReferenceId(USER);
+            page.setStatus(i==1 ? "complete" : "expired");
+            page.setPaymentStatus(i==1 ? "paid" : "unpaid");
+            org.mockito.Mockito.lenient().doReturn(page).when(service).retrieveStripeCheckoutSession(id);
+        }
+        org.mockito.Mockito.lenient().doThrow(new AssertionError("a new page must not be created"))
+                .when(service).createStripeCheckoutSession(any(SessionCreateParams.class));
+        assertEquals("STUDY_PASS_PAYMENT_PENDING", assertThrows(BillingDomainException.class,
+                () -> service.createStudyPassCheckout(USER,"user@example.com",PASS_CODE,"http://localhost:3001/payment-success","http://localhost:3001/payment-canceled",null)).getCode());
+        assertEquals(2,store.db.queryForObject("SELECT COUNT(*) FROM recharge_orders WHERE status='pending'",Integer.class));
+        verify(service,never()).createStripeCheckoutSession(any(SessionCreateParams.class));
+    }
+
+    @Test
     void repeatCheckoutReusesOpenSessionUnderUserLock() throws Exception {
         stubUserLock();
         when(studyPassProductMapper.selectOne(any(Wrapper.class))).thenReturn(sellableProduct(99, 30));
         RechargeOrderEntity order = new RechargeOrderEntity();
         order.setStripeSessionId("cs_pending");
         order.setClerkUserId(USER); order.setCurrency("usd"); order.setPriceCents(99);
-        when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(order);
+        order.setStatus("pending");
+        when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of(order));
         Session session = new Session();
         session.setId("cs_pending");
         session.setClientReferenceId(USER); session.setCurrency("usd"); session.setAmountSubtotal(99L);
@@ -461,6 +599,7 @@ class StudyPassBillingTest {
         var line = new com.stripe.model.LineItem(); line.setPrice(price); line.setQuantity(1L);
         var lines = new com.stripe.model.LineItemCollection(); lines.setData(List.of(line)); session.setLineItems(lines);
         session.setStatus("open");
+        session.setPaymentStatus("unpaid");
         session.setUrl("https://checkout.stripe.com/c/pay/cs_pending");
         session.setExpiresAt(Instant.now().plusSeconds(1800).getEpochSecond());
         BillingDomainServiceImpl service = spy(service());
@@ -469,7 +608,22 @@ class StudyPassBillingTest {
         assertEquals("cs_pending", service.createStudyPassCheckout(USER, "user@example.com", PASS_CODE, null, null, null).getSessionId());
         org.mockito.InOrder calls = org.mockito.Mockito.inOrder(userSubscriptionMapper, rechargeOrderMapper);
         calls.verify(userSubscriptionMapper).selectByUserForUpdate(USER);
-        calls.verify(rechargeOrderMapper).selectOne(any(Wrapper.class));
+        calls.verify(rechargeOrderMapper).selectList(any(Wrapper.class));
+        verify(service, never()).createStripeCheckoutSession(any(SessionCreateParams.class));
+    }
+
+    @Test
+    void studyPassWithMissingSessionDoesNotCreateAnotherCheckout() throws Exception {
+        stubUserLock();
+        when(studyPassProductMapper.selectOne(any(Wrapper.class))).thenReturn(sellableProduct(99, 30));
+        var order = new RechargeOrderEntity();
+        order.setClerkUserId(USER);
+        order.setStatus("pending");
+        when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of(order));
+        var service = spy(service());
+        setStripeSecretKey(service, "sk_test_study");
+        assertEquals("STUDY_PASS_PAYMENT_PENDING", assertThrows(BillingDomainException.class,
+                () -> service.createStudyPassCheckout(USER, "user@example.com", PASS_CODE, null, null, null)).getCode());
         verify(service, never()).createStripeCheckoutSession(any(SessionCreateParams.class));
     }
 
@@ -479,8 +633,13 @@ class StudyPassBillingTest {
         when(studyPassProductMapper.selectOne(any(Wrapper.class))).thenReturn(sellableProduct(99, 30));
         RechargeOrderEntity order = new RechargeOrderEntity();
         order.setStripeSessionId("cs_paid");
-        when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(order);
+        order.setClerkUserId(USER);
+        order.setStatus("pending");
+        when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of(order));
         Session session = new Session();
+        session.setId("cs_paid");
+        session.setClientReferenceId(USER);
+        session.setPaymentStatus("paid");
         session.setStatus("complete");
         BillingDomainServiceImpl service = spy(service());
         setStripeSecretKey(service, "sk_test_study");
@@ -533,6 +692,8 @@ class StudyPassBillingTest {
 
     private BillingDomainServiceImpl recurringService(StudyPassEntity pass) throws Exception {
         var service = spy(service());
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "studyPaymentEvents",
+                org.mockito.Mockito.mock(com.studyagent.infra.mapper.StripeWebhookEventMapper.class));
         var owner = new UserSubscriptionEntity(); owner.setClerkUserId(USER); owner.setTier("free"); owner.setStripeCustomerId("cus_pass");
         when(userSubscriptionMapper.selectByUserForUpdate(USER)).thenReturn(owner);
         when(studyPassMapper.selectOne(any(Wrapper.class))).thenReturn(pass);
@@ -558,7 +719,7 @@ class StudyPassBillingTest {
         doReturn(expanded).when(service).retrieveStudyPrice("price_pass");
         doReturn(invoice).when(service).retrieveStudyInvoice("in_brl");
 
-        assertTrue(service.syncStudyPassSubscription("sub_pass", "in_brl"));
+        assertTrue(service.syncStudyPassSubscription("sub_pass", "in_brl", "pi_in_brl"));
 
         assertEquals("active", pass.getStatus());
         assertEquals("in_brl", pass.getLastPaidInvoiceId());
@@ -608,10 +769,10 @@ class StudyPassBillingTest {
         org.mockito.Mockito.doAnswer(call -> {
             RechargeOrderEntity receipt = call.getArgument(0); receipts.put(receipt.getStripeInvoiceId(), receipt); return 1;
         }).when(rechargeOrderMapper).insert(any(RechargeOrderEntity.class));
-        service.syncStudyPassSubscription("sub_pass", "in_new");
+        service.syncStudyPassSubscription("sub_pass", "in_new", "pi_in_new");
         LocalDateTime paidEnd = pass.getExpiresAt();
         when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(receipts.get("in_new"));
-        service.syncStudyPassSubscription("sub_pass", "in_new");
+        service.syncStudyPassSubscription("sub_pass", "in_new", "pi_in_new");
         when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(null);
         service.syncStudyPassSubscription("sub_pass", "in_old");
         assertEquals(paidEnd, pass.getExpiresAt()); assertEquals("in_new", pass.getLastPaidInvoiceId());
@@ -633,11 +794,62 @@ class StudyPassBillingTest {
         var invoice = paidInvoice("in_late", 30);
         doReturn(invoice).when(service).retrieveStudyInvoice("in_late");
         doReturn(recurringSubscription()).when(service).cancelStudyStripe("sub_pass", false);
-        org.mockito.Mockito.doNothing().when(service).refundConflictingStudyInvoice(invoice, "sub_pass");
-        service.syncStudyPassSubscription("sub_pass", "in_late");
+        var refund = new com.stripe.model.Refund();
+        refund.setId("re_pass"); refund.setAmount(99L); refund.setCurrency("usd");
+        refund.setPaymentIntent(invoice.getPaymentIntent()); refund.setStatus("succeeded");
+        doReturn(refund).when(service).refundConflictingStudyInvoice(invoice, "sub_pass");
+        service.syncStudyPassSubscription("sub_pass", "in_late", "pi_in_late");
         assertEquals("superseded", pass.getStatus());
         verify(service).refundConflictingStudyInvoice(invoice, "sub_pass");
         verify(rechargeOrderMapper).updateById(org.mockito.ArgumentMatchers.argThat((RechargeOrderEntity o) -> "refunded".equals(o.getStatus())));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"pending","failed","mismatch","timeout"})
+    void supersededPassWithUnknownRefundNeverReissuesIt(String result) throws Exception {
+        var pass=recurringPass();
+        pass.setStatus("superseded");
+        var service=recurringService(pass);
+        var invoice=paidInvoice("in_late",30);
+        doReturn(invoice).when(service).retrieveStudyInvoice("in_late");
+        doReturn(recurringSubscription()).when(service).cancelStudyStripe("sub_pass",false);
+        var refund=new com.stripe.model.Refund();
+        refund.setId("re_pending"); refund.setPaymentIntent(invoice.getPaymentIntent()); refund.setCurrency("usd");
+        refund.setAmount("mismatch".equals(result) ? 1L : 99L);
+        refund.setStatus("mismatch".equals(result) ? "succeeded" : result);
+        if ("timeout".equals(result))
+            org.mockito.Mockito.doThrow(new com.stripe.exception.ApiConnectionException("timeout"))
+                    .when(service).refundConflictingStudyInvoice(invoice,"sub_pass");
+        else doReturn(refund).when(service).refundConflictingStudyInvoice(invoice,"sub_pass");
+        service.syncStudyPassSubscription("sub_pass", "in_late", "pi_in_late");
+        var receipt=ArgumentCaptor.forClass(RechargeOrderEntity.class);
+        verify(rechargeOrderMapper).updateById(receipt.capture());
+        assertEquals("review_required",receipt.getValue().getStatus());
+        String review=receipt.getValue().getFailureReason();
+        assertTrue(review.startsWith("checkout_refund_"));
+        when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(receipt.getValue());
+        service.syncStudyPassSubscription("sub_pass", "in_late", "pi_in_late");
+        verify(service).refundConflictingStudyInvoice(invoice,"sub_pass");
+        assertEquals(review,receipt.getValue().getFailureReason());
+        assertEquals("superseded",pass.getStatus());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"review_required","refund_pending","quota_failed","paid"})
+    void unresolvedPassReceiptBlocksRepurchase(String state) throws Exception {
+        stubUserLock();
+        when(studyPassProductMapper.selectOne(any(Wrapper.class))).thenReturn(sellableProduct(99,30));
+        var order = new RechargeOrderEntity();
+        order.setClerkUserId(USER);
+        order.setStatus(state);
+        order.setStripeSessionId("cs_pending");
+        when(rechargeOrderMapper.selectList(any(Wrapper.class))).thenReturn(List.of(order));
+        var service = spy(service());
+        setStripeSecretKey(service,"sk_test_study");
+        assertEquals("STUDY_PASS_PAYMENT_PENDING",assertThrows(BillingDomainException.class,
+                () -> service.createStudyPassCheckout(USER,"user@example.com",PASS_CODE,null,null,null)).getCode());
+        verify(service, never()).retrieveStripeCheckoutSession(any());
+        verify(service, never()).createStripeCheckoutSession(any(SessionCreateParams.class));
     }
 
     @Test
@@ -687,12 +899,14 @@ class StudyPassBillingTest {
         doReturn(price).when(service).retrieveStudyPrice(product.getStripePriceId());
         var session = new Session(); session.setId("cs_recurring"); session.setUrl("https://checkout.stripe.com/c/pay/test");
         doReturn(session).when(service).createStudyCheckout(any(SessionCreateParams.class), any(StudyPassEntity.class));
-        service.createStudyPassCheckout(USER, "user@example.com", PASS_CODE, "http://localhost:3001/payment-success", "http://localhost:3001/payment-canceled", null);
+        service.createStudyPassCheckout(USER, "user@example.com", PASS_CODE.toUpperCase(java.util.Locale.ROOT), "http://localhost:3001/payment-success", "http://localhost:3001/payment-canceled", null);
         var params = ArgumentCaptor.forClass(SessionCreateParams.class);
         var pass = ArgumentCaptor.forClass(StudyPassEntity.class);
         verify(service).createStudyCheckout(params.capture(), pass.capture());
         assertEquals(SessionCreateParams.Mode.SUBSCRIPTION, params.getValue().getMode());
         assertEquals(pass.getValue().getPurchaseKey(), params.getValue().getSubscriptionData().getMetadata().get("purchase_key"));
+        assertEquals(PASS_CODE,pass.getValue().getPassCode());
+        assertEquals(PASS_CODE,params.getValue().getMetadata().get("pass_code"));
         assertEquals("pending", pass.getValue().getStatus());
         assertEquals(99, pass.getValue().getRenewalPriceCents());
         assertNull(pass.getValue().getBillingIntervalDays());
@@ -720,7 +934,7 @@ class StudyPassBillingTest {
         paidPeriod.setStart(Instant.ofEpochSecond(paidPeriod.getEnd()).atZone(java.time.ZoneOffset.UTC)
                 .minusMonths(1).toEpochSecond());
         doReturn(monthly).when(service).retrieveStudyInvoice("in_month");
-        service.syncStudyPassSubscription("sub_pass", "in_month");
+        service.syncStudyPassSubscription("sub_pass", "in_month", "pi_in_month");
         assertEquals("in_month", pass.getLastPaidInvoiceId());
         assertEquals(LocalDateTime.ofInstant(Instant.ofEpochSecond(paidPeriod.getEnd()), java.time.ZoneOffset.UTC), pass.getExpiresAt());
         var wrong = paidInvoice("in_day", 70);
@@ -746,4 +960,175 @@ class StudyPassBillingTest {
         assertThrows(IllegalStateException.class, () -> service.cancelStudyPassAtPeriodEnd(USER));
         verify(service, never()).cancelStudyStripe(anyString(), org.mockito.ArgumentMatchers.anyBoolean());
     }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "study_pass,checkout.session.completed,local",
+            "study_pass,checkout.session.async_payment_succeeded,local",
+            "pro_trial_once,checkout.session.completed,local",
+            "pro_trial_once,checkout.session.async_payment_succeeded,local",
+            "study_pass,checkout.session.completed,clean",
+            "pro_trial_once,checkout.session.completed,clean",
+            "study_pass,checkout.session.completed,won",
+            "study_pass,checkout.session.completed,lost",
+            "pro_trial_once,checkout.session.completed,won",
+            "pro_trial_once,checkout.session.completed,lost",
+            "pro_trial_once,checkout.session.completed,existing_pass",
+            "pro_trial_once,checkout.session.completed,existing_member",
+            "study_pass,checkout.session.completed,during",
+            "pro_trial_once,checkout.session.completed,during",
+            "study_pass,invoice.paid,local",
+            "study_pass,invoice.payment_succeeded,local",
+            "study_pass,invoice_payment.paid,local"
+    })
+    void b63DisputeBeforeCheckout(String product, String type, String scenario) throws Exception {
+        boolean disputed = !"clean".equals(scenario);
+        boolean during = "during".equals(scenario);
+        MybatisPlusTableInfoTestHelper.initTableInfo(StripeWebhookEventEntity.class);
+        MybatisPlusTableInfoTestHelper.initTableInfo(SubscriptionPlanEntity.class);
+        MybatisPlusTableInfoTestHelper.initTableInfo(UserSubscriptionEntity.class);
+        var inbox = mock(StripeWebhookEventMapper.class);
+        var gateway = mock(SubscriptionRecoveryStripeGateway.class);
+        var tx = mock(PlatformTransactionManager.class);
+        var status = mock(TransactionStatus.class);
+        var provider = mock(ObjectProvider.class);
+        var handler = new StripeBillingWebhookService(inbox, userSubscriptionMapper, subscriptionPlanMapper,
+                addonPackageDefMapper, rechargeOrderMapper, mock(com.studyagent.common.analytics.AnalyticsService.class),
+                mock(ObjectProvider.class), mock(ObjectProvider.class), provider, tx,
+                mock(BillingPricingService.class), zonePricing);
+        setField(handler, "refundGateway", gateway);
+        setField(handler, "paymentRecoveryService", mock(SubscriptionPaymentRecoveryService.class));
+
+        boolean study = "study_pass".equals(product);
+        boolean checkout = type.startsWith("checkout.");
+        long amount = study ? 99 : 299;
+        var invoice = paidInvoice("in_b63", 30);
+        invoice.setCustomer("cus_pass"); invoice.setStatus("paid"); invoice.setAmountRemaining(0L);
+        var pass = recurringPass();
+        pass.setStatus("pending"); pass.setExpiresAt(LocalDateTime.now().minusDays(1)); pass.setOrderId(63L);
+        var order = new RechargeOrderEntity();
+        order.setId(63L); order.setStatus("pending"); order.setClerkUserId(USER);
+        order.setOrderType(product); order.setStripeSessionId("cs_b63"); order.setPriceCents((int)amount);
+        order.setCurrency("usd"); order.setPackageCode(study ? PASS_CODE : product);
+        if (checkout) {
+            var domain = study ? recurringService(pass) : spy(service());
+            lenient().when(provider.getIfAvailable()).thenReturn(domain);
+            lenient().when(tx.getTransaction(any())).thenReturn(status);
+            setField(domain, "studyPaymentEvents", inbox);
+            if (study) {
+                doReturn(invoice).when(domain).retrieveStudyInvoice("in_b63");
+                lenient().when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(null, order, null, order);
+            } else {
+                setField(domain, "introTrialEnabled", true);
+                var owner = new UserSubscriptionEntity(); owner.setId(63L); owner.setTier("free");
+                owner.setClerkUserId(USER); owner.setStripeCustomerId("cus_pass");
+                if ("existing_member".equals(scenario)) {
+                    owner.setPlanCode("basic_monthly"); owner.setTier("basic"); owner.setStatus("active");
+                    owner.setStripeSubscriptionId("sub_active");
+                }
+                lenient().when(userSubscriptionMapper.selectByUserForUpdate(USER)).thenReturn(owner);
+                var plan = new SubscriptionPlanEntity(); plan.setTier("pro"); plan.setPlanCode(product); plan.setTrialDays(7);
+                lenient().when(subscriptionPlanMapper.selectOne(any(Wrapper.class))).thenReturn(plan);
+                lenient().when(rechargeOrderMapper.selectOne(any(Wrapper.class))).thenReturn(order);
+                lenient().when(rechargeOrderMapper.update(isNull(), any())).thenReturn(1);
+                if ("existing_pass".equals(scenario)) when(studyPassMapper.selectList(any())).thenReturn(List.of(pass));
+                if (!disputed || during) doReturn(new com.stripe.model.Customer()).when(domain).updateStripeCustomer(any(),any());
+            }
+        }
+        if (disputed && !scenario.startsWith("existing_")) {
+            var row = new StripeWebhookEventEntity(); row.setEventId("evt_dispute_b63");
+            row.setEventType("charge.dispute.created"); row.setStatus("received"); row.setObjectId("dp_b63");
+            row.setPayloadJson("""
+                    {"id":"evt_dispute_b63","type":"charge.dispute.created","data":{"object":{"id":"dp_b63",
+                    "object":"dispute","status":"needs_response","charge":"ch_b63","payment_intent":"pi_in_b63",
+                    "currency":"usd","amount":%d}}}
+                    """.formatted(amount));
+            var dispute = com.stripe.net.ApiResource.GSON.fromJson(com.google.gson.JsonParser.parseString(row.getPayloadJson())
+                    .getAsJsonObject().getAsJsonObject("data").get("object"), com.stripe.model.Dispute.class);
+            var charge = new com.stripe.model.Charge(); charge.setId("ch_b63"); charge.setStatus("succeeded");
+            charge.setCustomer("cus_pass"); charge.setCurrency("usd"); charge.setAmount(amount); charge.setAmountCaptured(amount);
+            charge.setPaid(true); charge.setCaptured(true); charge.setRefunded(false); charge.setAmountRefunded(0L);
+            charge.setPaymentIntent("pi_in_b63"); charge.setDisputed(true); if (study) charge.setInvoice("in_b63");
+            if (during) {
+                var calls = new java.util.concurrent.atomic.AtomicInteger();
+                when(inbox.invoiceDisputes("pi_in_b63")).thenAnswer(invocation ->
+                        calls.incrementAndGet() >= (study ? 4 : 3) ? List.of(row) : List.of());
+            } else if ("local".equals(scenario)) {
+                when(inbox.invoiceDisputes("pi_in_b63")).thenReturn(List.of(row));
+            } else {
+                dispute.setStatus(scenario);
+                when(gateway.paymentDisputes("pi_in_b63")).thenReturn(List.of(dispute));
+            }
+            lenient().when(gateway.readDispute("dp_b63")).thenReturn(dispute);
+            lenient().when(gateway.readCharge("ch_b63")).thenReturn(charge);
+            if (study) lenient().when(gateway.readInvoiceHeader("in_b63")).thenReturn(invoice);
+        }
+        String obj = checkout ? """
+            {"object":"checkout.session","id":"cs_b63","customer":"cus_pass","status":"complete",
+             "client_reference_id":"%s","payment_status":"paid","amount_total":%d,"currency":"usd",%s
+             "metadata":{"purchase_type":"%s","clerk_user_id":"%s","pass_code":"%s","plan_code":"%s"}}
+            """.formatted(USER,amount,study ? """
+                "mode":"subscription","subscription":"sub_pass","invoice":"in_b63",
+                """ : """
+                "mode":"payment","payment_intent":"pi_in_b63",
+                """,product,USER,PASS_CODE,product) : "invoice_payment.paid".equals(type) ? """
+            {"object":"invoice_payment","id":"ip_b63","invoice":"in_b63","status":"paid","amount_paid":99,
+             "currency":"usd","payment":{"type":"payment_intent","payment_intent":"pi_in_b63"}}
+            """ : """
+            {"object":"invoice","id":"in_b63","customer":"cus_pass","subscription":"sub_pass","status":"paid",
+             "amount_paid":99,"currency":"usd","payment_intent":"pi_in_b63","paid":true}
+            """;
+        String json = """
+            {"id":"evt_paid_b63","object":"event","api_version":"2023-10-16","type":"%s","data":{"object":%s}}
+            """.formatted(type,obj);
+        var event = com.stripe.net.ApiResource.GSON.fromJson(json, com.stripe.model.Event.class);
+        var received = new StripeWebhookEventEntity(); received.setEventId(event.getId()); received.setEventType(type);
+        received.setAttemptCount(0); received.setStatus("received"); received.setPayloadJson(json);
+        var processing = new StripeWebhookEventEntity(); processing.setEventId(event.getId()); processing.setEventType(type);
+        processing.setAttemptCount(1); processing.setStatus("processing"); processing.setPayloadJson(json);
+        lenient().when(inbox.selectById(event.getId())).thenReturn(null,received,processing);
+        var states = new java.util.ArrayList<Object>();
+        lenient().when(inbox.update(isNull(), any())).thenAnswer(call -> {
+            LambdaUpdateWrapper<?> w=call.getArgument(1); states.addAll(w.getParamNameValuePairs().values()); return 1;
+        });
+        assertTrue(handler.supports(event));
+        assertEquals(!disputed, handler.process(event), states.toString());
+        if (!checkout) {
+            assertTrue(states.contains("review_required"));
+            assertTrue(states.toString().contains("Invoice held for dispute: in_b63/pi_in_b63/dp_b63"), states.toString());
+            verifyNoInteractions(studyPassMapper, planQuotaService);
+            return;
+        }
+        if (disputed) {
+            assertTrue(states.contains("review_required"), states.toString());
+            verify(tx, never()).commit(any());
+            if (during) {
+                verify(tx, org.mockito.Mockito.atLeastOnce()).rollback(status);
+                if (study) verify(studyPassMapper).updateById(pass);
+                else verify(planQuotaService).resetFromPaidInvoice(eq(USER),eq("pi_in_b63"),eq(product),any(),any(),
+                        eq("cs_b63"),eq(product));
+            } else {
+                verifyNoInteractions(planQuotaService);
+                assertEquals("pending", pass.getStatus());
+            }
+            return;
+        }
+        assertTrue(states.contains("succeeded"));
+        verify(tx).commit(status);
+        verify(gateway).paymentDisputes("pi_in_b63");
+        if (study) {
+            verify(tx).rollback(status);
+            verify(gateway).hasPaymentRefund("pi_in_b63");
+            assertEquals("completed",order.getStatus()); assertEquals("pi_in_b63",order.getStripePaymentIntentId());
+            verify(studyPassMapper).updateById(pass);
+            assertEquals("active",pass.getStatus()); assertEquals("in_b63",pass.getLastPaidInvoiceId());
+            assertTrue(pass.getExpiresAt().isAfter(LocalDateTime.now().plusDays(28)));
+        } else {
+            verify(planQuotaService).resetFromPaidInvoice(eq(USER),eq("pi_in_b63"),eq(product),any(),any(),
+                    eq("cs_b63"),eq(product));
+            var update = ArgumentCaptor.forClass(LambdaUpdateWrapper.class);
+            verify(rechargeOrderMapper).update(isNull(),update.capture());
+            assertTrue(update.getValue().getParamNameValuePairs().containsValue("completed"));
+        }
+    }
+
 }

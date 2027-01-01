@@ -142,7 +142,67 @@ class SubscriptionPaymentRecoveryServiceTest {
         verify(recoveries,never()).updateById(any(SubscriptionPaymentRecoveryEntity.class));
     }
 
-    @org.junit.jupiter.api.BeforeAll static void userMapping(){com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper.initTableInfo(UserSubscriptionEntity.class);com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper.initTableInfo(SubscriptionPlanEntity.class);com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper.initTableInfo(SubscriptionPaymentRecoveryEntity.class);}
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"updated","released","aborted","completed","canceled"})
+    void releasedPaidRecoveryDoesNotConsumeLaterScheduleEvents(String kind) {
+        var paid = paidSnapshot();
+        var root = confirmedPaidRoot(paid);
+        root.setAnchorSyncState("CONFIRMED");
+        ownedFixture(root, paid);
+        var current = users.selectByUserForUpdate("user");
+        current.setPaymentRecoveryId(null);
+        current.setStripeCustomerId("cus_old");
+        when(recoveries.selectBySubscription("sub_old", 0L, 100)).thenReturn(List.of(root));
+        var event = ApiResource.GSON.fromJson("""
+                {"id":"evt_new_schedule","type":"subscription_schedule.%s","data":{"object":{
+                 "id":"sched_new","object":"subscription_schedule","customer":"cus_old","%s":"sub_old"}}}
+                """.formatted(kind, "released".equals(kind) ? "released_subscription" : "subscription"), Event.class);
+
+        assertFalse(service.tryProcessEvent(event));
+        verify(stripe, never()).readInvoice(anyString());
+        verify(recoveries, never()).updateById(any(SubscriptionPaymentRecoveryEntity.class));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"newContract","newRecovery","wrongOwner","wrongCustomer",
+            "eventCustomer","ambiguous","noBinding","missingOwner","current"})
+    void historicalScheduleRequiresAnUnambiguousReleasedBinding(String scenario) {
+        var paid = paidSnapshot();
+        var root = confirmedPaidRoot(paid);
+        root.setAnchorSyncState("CONFIRMED");
+        ownedFixture(root, paid);
+        var current = users.selectByUserForUpdate("user");
+        current.setStripeCustomerId("wrongCustomer".equals(scenario) ? "cus_new" : "cus_old");
+        current.setPaymentRecoveryId(null);
+        if ("newContract".equals(scenario)) current.setStripeSubscriptionId("sub_new");
+        if ("newRecovery".equals(scenario)) current.setPaymentRecoveryId(9L);
+        if ("current".equals(scenario)) current.setPaymentRecoveryId(1L);
+        if ("wrongOwner".equals(scenario)) current.setClerkUserId("someone_else");
+        if ("missingOwner".equals(scenario)) when(users.selectByUser("user")).thenReturn(null);
+        when(recoveries.selectBySubscription("sub_old", 0L, 100)).thenReturn(List.of(root));
+        var target = new SubscriptionRecoveryActionEntity();
+        target.setRecoveryId(1L);
+        when(actions.selectByTarget("sched_test")).thenReturn(List.of(target));
+        var event = ApiResource.GSON.fromJson("""
+                {"id":"evt_old_schedule","type":"subscription_schedule.released","data":{"object":{
+                 "id":"sched_test","object":"subscription_schedule","customer":"%s","subscription":%s,"released_subscription":%s}}}
+                """.formatted("eventCustomer".equals(scenario) ? "cus_new" : "cus_old",
+                        "ambiguous".equals(scenario) ? "\"sub_new\"" : "null",
+                        "noBinding".equals(scenario) ? "null" : "\"sub_old\""), Event.class);
+        var router = spy(service);
+        doNothing().when(router).reconcile(anyLong());
+        if (Set.of("missingOwner", "wrongCustomer", "wrongOwner", "eventCustomer", "ambiguous").contains(scenario)) {
+            assertThrows(IllegalStateException.class, () -> router.tryProcessEvent(event));
+        } else {
+            assertTrue(router.tryProcessEvent(event));
+        }
+        verify(router, times("current".equals(scenario) ? 1 : 0)).reconcile(1L);
+        verify(users, never()).update(any(UserSubscriptionEntity.class), any());
+    }
+
+    @org.junit.jupiter.api.BeforeAll static void userMapping(){com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper.initTableInfo(UserSubscriptionEntity.class);com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper.initTableInfo(SubscriptionPlanEntity.class);com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper.initTableInfo(SubscriptionPaymentRecoveryEntity.class);
+        com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper.initTableInfo(RechargeOrderEntity.class);
+    }
     @org.junit.jupiter.api.BeforeEach void userWriteResult(){when(users.update(any(UserSubscriptionEntity.class),any())).thenReturn(1);}
 
     @Test void testOperatorPreflightUsesExactProductionAdmissionAndDoesNotWrite() {
@@ -383,6 +443,31 @@ class SubscriptionPaymentRecoveryServiceTest {
         verify(stripe,never()).execute(any());verifyNoInteractions(orders);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"paid","open","unknown","expired","changed","differentUser"})
+    void recoveryVerifiesOrdinaryMembershipPagesBeforeAllowingCheckout(String scenario) {
+        retryGuardFixture();
+        var store = new CheckoutOrderTestStore();
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"orders",store.orders);
+        String sql = "INSERT INTO recharge_orders(clerk_user_id,order_type,status,stripe_session_id) VALUES(?,?,?,?)";
+        store.db.update(sql,"user","subscription_upgrade_manual","checkout_created","cs_previous");
+        store.db.update(sql,"user","subscription_replacement","pending","cs_same_recovery");
+        var page = new com.stripe.model.checkout.Session();
+        page.setId("cs_previous");
+        page.setCustomer("cus_old");
+        page.setClientReferenceId("differentUser".equals(scenario) ? "other" : "user");
+        page.setStatus("paid".equals(scenario) ? "complete" : "open".equals(scenario) ? "open" : "expired");
+        page.setPaymentStatus("unknown".equals(scenario) ? null : "paid".equals(scenario) ? "paid" : "unpaid");
+        when(stripe.readCheckout("cs_previous")).thenAnswer(call -> {
+            if ("changed".equals(scenario)) store.db.update(sql,"user","subscription_intro_trial","pending","cs_late");
+            return page;
+        });
+        if ("expired".equals(scenario)) assertDoesNotThrow(() -> service.assertReplacementEligible("user",1L));
+        else assertEquals("PAYMENT_PROCESSING", assertThrows(BillingDomainException.class,
+                () -> service.assertReplacementEligible("user",1L)).getCode());
+        verify(stripe,never()).execute(any());
+    }
+
     @Test void failedLinkCaptureMetadataAllowsTheOwnedHostedInvoice() {
         var f=retryGuardFixture();failedLinkCaptureMetadata(f.snapshot(),true);
         f.snapshot().invoice().setHostedInvoiceUrl("https://invoice.stripe.com/owned_test_invoice");
@@ -561,16 +646,40 @@ class SubscriptionPaymentRecoveryServiceTest {
         assertTrue(service.tryProcessEvent(replacementPaidEvent()));
         assertLocalAddonTime(quota,"resumeEligibleAddonsAt",stripe.readInvoice("in_new").businessNow());
     }
+    private Dispute verifiedDisputeFixture(SubscriptionPaymentRecoveryEntity root,
+                                           SubscriptionRecoveryStripeGateway.Snapshot snap, String id, String status) {
+        var dispute=new Dispute();
+        dispute.setId(id); dispute.setStatus(status); dispute.setAmount(2900L); dispute.setCurrency("usd");
+        dispute.setCharge("ch_old"); dispute.setPaymentIntent("pi_old"); snap.charge().setAmountRefunded(0L);
+        var user=users.selectByUserForUpdate("user");
+        user.setStripeCustomerId("cus_old"); user.setCurrentPeriodStart(root.getEntitlementStartAt());
+        user.setCurrentPeriodEnd(root.getEntitlementEndAt());
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"upgradeEvents",mock(StripeWebhookEventMapper.class));
+        if (root.getEntitlementInvoiceId()!=null) {
+            root.setPaymentEvidence("""
+                    {"invoice_id":"in_old","charge_id":"ch_old","payment_intent_id":"pi_old","amount_paid":2900,"paid_at":%d}
+                    """.formatted(now.getEpochSecond()));
+            var order=new RechargeOrderEntity();
+            order.setOrderType("subscription"); order.setPlanCode("pro_monthly");
+            order.setStripeInvoiceId("in_old"); order.setStripeSubscriptionId("sub_old");
+            order.setStripePaymentIntentId("pi_old"); order.setClerkUserId("user"); order.setCurrency("usd"); order.setPriceCents(2900);
+            order.setStatus("won".equals(status)?"disputed":"completed");
+            if ("won".equals(status)) order.setFailureReason("recovery_dispute:"+id);
+            when(orders.selectOne(any())).thenReturn(order);
+        }
+        when(stripe.readDispute(id)).thenReturn(dispute); when(stripe.readCharge("ch_old")).thenReturn(snap.charge());
+        return dispute;
+    }
     @Test void recoveryDisputeHoldPassesVerifiedBusinessTimeToLocalAddonPause() {
         var snap=paidSnapshot();var root=confirmedPaidRoot(snap);ownedFixture(root,snap);var quota=injectQuota();
-        var dispute=new Dispute();dispute.setId("dp_time");dispute.setStatus("needs_response");when(stripe.readDispute("dp_time")).thenReturn(dispute);when(stripe.readCharge("ch_old")).thenReturn(snap.charge());
-        assertTrue(service.tryProcessEvent(ApiResource.GSON.fromJson("{\"id\":\"evt_time\",\"type\":\"charge.dispute.created\",\"data\":{\"object\":{\"id\":\"dp_time\",\"invoice\":\"in_old\",\"charge\":\"ch_old\"}}}",Event.class)));
+        verifiedDisputeFixture(root,snap,"dp_time","needs_response");
+        assertTrue(service.tryProcessEvent(ApiResource.GSON.fromJson("{\"id\":\"evt_time\",\"type\":\"charge.dispute.created\",\"data\":{\"object\":{\"id\":\"dp_time\",\"invoice\":\"in_old\",\"charge\":\"ch_old\",\"amount\":2900,\"currency\":\"usd\",\"payment_intent\":\"pi_old\",\"status\":\"needs_response\"}}}",Event.class)));
         assertLocalAddonTime(quota,"pauseAddonsAt",snap.businessNow());
     }
     @Test void recoveryDisputeWonPassesVerifiedBusinessTimeToLocalAddonResume() {
         var snap=paidSnapshot();var root=confirmedPaidRoot(snap);root.setGrantState("HELD");root.setDisputeState("OPEN");root.setLastDisputeId("dp_time");ownedFixture(root,snap);var quota=injectQuota();
-        var dispute=new Dispute();dispute.setId("dp_time");dispute.setStatus("won");when(stripe.readDispute("dp_time")).thenReturn(dispute);when(stripe.readCharge("ch_old")).thenReturn(snap.charge());
-        assertTrue(service.tryProcessEvent(ApiResource.GSON.fromJson("{\"id\":\"evt_time\",\"type\":\"charge.dispute.closed\",\"data\":{\"object\":{\"id\":\"dp_time\",\"invoice\":\"in_old\",\"charge\":\"ch_old\"}}}",Event.class)));
+        verifiedDisputeFixture(root,snap,"dp_time","won");
+        assertTrue(service.tryProcessEvent(ApiResource.GSON.fromJson("{\"id\":\"evt_time\",\"type\":\"charge.dispute.closed\",\"data\":{\"object\":{\"id\":\"dp_time\",\"invoice\":\"in_old\",\"charge\":\"ch_old\",\"amount\":2900,\"currency\":\"usd\",\"payment_intent\":\"pi_old\",\"status\":\"won\"}}}",Event.class)));
         assertLocalAddonTime(quota,"resumeEligibleAddonsAt",snap.businessNow());
     }
     @Test void recoveryGrantRejectsMissingGatewayBusinessTimeInsteadOfUsingTheHostClock() {
@@ -1020,6 +1129,408 @@ class SubscriptionPaymentRecoveryServiceTest {
         assertTrue(capture.getAllValues().stream().anyMatch(a->"EXPIRE_CHECKOUT".equals(a.getActionType())));
         assertTrue(capture.getAllValues().stream().noneMatch(a->"CANCEL_SUBSCRIPTION".equals(a.getActionType())));assertNull(root.getAccountClosedAt());
     }
+    private SubscriptionRecoveryActionEntity expiryFixture(String state) {
+        enable();
+        var root = existingRoot();
+        root.setStatus("PAID");
+        root.setReviewReason("OLD_PAYMENT_AFTER_REPLACEMENT");
+        ownedFixture(root, paidSnapshot());
+        var replacement = new SubscriptionRecoveryReplacementEntity();
+        replacement.setState(state);
+        replacement.setRecoveryId(root.getId());
+        replacement.setClerkUserId("user");
+        replacement.setOldSubscriptionId("sub_old");
+        replacement.setCheckoutSessionId("cs_replace");
+        replacement.setOrderNo("order_replace");
+        when(replacements.selectBySession("cs_replace")).thenReturn(replacement);
+        var action = readyAction("EXPIRE_CHECKOUT", "cs_replace");
+        action.setActionKey("recovery:1:expire:cs_replace");
+        when(stripe.expireReplacement(eq(action),any())).thenReturn(new SubscriptionRecoveryStripeGateway.WriteResult(
+                "FAILED","req_unexpected","invalid_request",null));
+        return action;
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"PAID", "EXPIRED"})
+    void replacementExpirySkipsTerminalPageBeforeClaim(String state) {
+        var action = expiryFixture(state);
+        service.runDueAction(10L);
+        service.runDueAction(10L);
+        assertEquals("SKIPPED", action.getStatus());
+        assertEquals("SKIPPED_SUPERSEDED", action.getSkipReason());
+        verify(actions, never()).claim(anyLong(), anyInt(), anyString(), any(), any());
+        verify(stripe, never()).expireReplacement(any(),any());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT", recoveries.selectById(1L).getReviewReason());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "VOID_INVOICE,READY", "FINALIZE_INVOICE,READY", "VOID_INVOICE,UNKNOWN",
+            "FINALIZE_INVOICE,UNKNOWN", "VOID_INVOICE,DISPATCHING", "FINALIZE_INVOICE,DISPATCHING"})
+    void settledInvoiceCloseRetiresWithoutReplacingDoublePaymentReview(String type, String state) {
+        var root = existingRoot();
+        root.setStatus("SWITCHED");
+        root.setAccountClosedAt(com.studyagent.common.datetime.DateTimeFormats.now());
+        root.setReviewState("IN_PROGRESS");
+        root.setReviewReason("OLD_PAYMENT_AFTER_REPLACEMENT");
+        ownedFixture(root, snapshot());
+        var paid = paidSnapshot();
+        paid.invoice().setId("in_child");
+        when(stripe.readInvoice("in_child")).thenReturn(paid);
+        var action = readyAction(type, "in_child");
+        action.setStatus(state);
+        action.setFirstDispatchedAt(root.getAccountClosedAt().minusDays(2));
+        if ("DISPATCHING".equals(state)) {
+            action.setLeaseUntil(root.getAccountClosedAt().minusMinutes(1));
+            action.setLeaseToken("stale");
+        }
+        service.runDueAction(10L);
+        service.runDueAction(10L);
+        assertEquals("SKIPPED", action.getStatus());
+        assertEquals("SKIPPED_TERMINAL", action.getSkipReason());
+        assertNull(action.getLeaseToken());
+        assertNull(action.getLeaseUntil());
+        assertEquals("IN_PROGRESS", root.getReviewState());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT", root.getReviewReason());
+        verify(stripe, never()).execute(any());
+        verify(orders, never()).insert(any(RechargeOrderEntity.class));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"paid","wrong_owner","wrong_id","processing","partial","live"})
+    void invoiceCloseRechecksExactTargetBeforeDispatch(String change) {
+        var f = trialCloseFixture("VOID_INVOICE");
+        f.root().setReviewState("OPEN");
+        f.root().setReviewReason("OLD_PAYMENT_AFTER_REPLACEMENT");
+        var child = existingRoot();
+        child.setId(2L);
+        child.setOwnerRecoveryId(1L);
+        child.setStripeInvoiceId("in_trial_extra");
+        when(recoveries.selectByInvoice("in_trial_extra")).thenReturn(child);
+        var target = f.target();
+        switch (change) {
+            case "paid" -> {
+                child.setStripeInvoiceStatus("paid");
+                child.setAmountRemainingMinor(0L);
+            }
+            case "wrong_owner" -> child.setOwnerRecoveryId(3L);
+            case "wrong_id" -> target.invoice().setId("in_different");
+            case "partial" -> target.invoice().setAmountPaid(1L);
+            case "processing" -> {
+                var pi = new PaymentIntent();
+                pi.setStatus("processing");
+                when(stripe.readInvoice("in_trial_extra")).thenReturn(new SubscriptionRecoveryStripeGateway.Snapshot(
+                        target.invoice(),target.subscription(),null,target.lines(),pi,null,now));
+            }
+            case "live" -> {
+                f.action().setStatus("DISPATCHING");
+                f.action().setLeaseToken("live");
+                f.action().setLeaseUntil(com.studyagent.common.datetime.DateTimeFormats.now().plusMinutes(1));
+            }
+        }
+        service.runDueAction(10L);
+        assertEquals(switch (change) {
+            case "partial", "processing" -> "READY";
+            case "live" -> "DISPATCHING";
+            default -> "SKIPPED";
+        }, f.action().getStatus());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT", f.root().getReviewReason());
+        verify(actions, never()).claim(anyLong(),anyInt(),anyString(),any(),any());
+        verify(stripe, never()).execute(any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"FAILED","UNKNOWN","rejected"})
+    void invoiceCloseKeepsEvidenceWhenCashBeatsTheWrite(String outcome) {
+        var f = trialCloseFixture("VOID_INVOICE");
+        f.root().setReviewState("OPEN");
+        f.root().setReviewReason("OLD_PAYMENT_AFTER_REPLACEMENT");
+        when(stripe.execute(any())).thenAnswer(call -> {
+            if (!"rejected".equals(outcome)) {
+                var child = existingRoot();
+                child.setId(2L);
+                child.setStripeInvoiceId("in_trial_extra");
+                child.setStripeInvoiceStatus("paid");
+                child.setAmountRemainingMinor(0L);
+                child.setOwnerRecoveryId(1L);
+                when(recoveries.selectByInvoice("in_trial_extra")).thenReturn(child);
+            }
+            return new SubscriptionRecoveryStripeGateway.WriteResult(
+                    "rejected".equals(outcome) ? "FAILED" : outcome, "req_close", "test_error", null);
+        });
+        var worker = spy(service);
+        doNothing().when(worker).reconcile(1L);
+        worker.runDueAction(10L);
+        verify(actions).complete(eq(10L),anyInt(),anyString(),
+                eq("rejected".equals(outcome) ? "FAILED" : "SKIPPED"),contains("req_close"),any());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT", f.root().getReviewReason());
+    }
+
+
+    @Test void unknownInvoiceCloseDoesNotApplyAnotherInvoiceOfTheSameSubscription() {
+        var root = existingRoot();
+        root.setReviewState("IN_PROGRESS");
+        root.setReviewReason("OLD_PAYMENT_AFTER_REPLACEMENT");
+        var other = paidSnapshot();
+        other.invoice().setId("in_other");
+        ownedFixture(root, other);
+        var action = readyAction("VOID_INVOICE", "in_old");
+        action.setStatus("UNKNOWN");
+        service.runDueAction(10L);
+        assertEquals("REVIEW",action.getStatus());
+        assertEquals("in_old",root.getStripeInvoiceId());
+        assertNull(root.getPaymentEvidence());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT",root.getReviewReason());
+        verify(orders, never()).insert(any(RechargeOrderEntity.class));
+        verify(stripe, never()).execute(any());
+    }
+
+    @Test void mixedCloseTargetDoesNotReplaceDoublePaymentReview() {
+        var f = trialCloseFixture("FINALIZE_INVOICE");
+        f.root().setReviewState("OPEN");
+        f.root().setReviewReason("OLD_PAYMENT_AFTER_REPLACEMENT");
+        f.target().lines().get(0).getPrice().setId("other_price");
+        service.runDueAction(10L);
+        assertEquals("SKIPPED_UNVERIFIED_TARGET", f.action().getSkipReason());
+        assertEquals("REVIEW", f.root().getAnchorSyncState());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT", f.root().getReviewReason());
+        verify(stripe, never()).execute(any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"paid","unavailable","different"})
+    void failedInvoiceCloseReadsBackOnlyItsOwnReceipt(String after) {
+        var f = trialCloseFixture("VOID_INVOICE");
+        f.root().setReviewState("OPEN");
+        f.root().setReviewReason("OLD_PAYMENT_AFTER_REPLACEMENT");
+        when(stripe.execute(any())).thenAnswer(call -> {
+            var readback = paidSnapshot();
+            readback.invoice().setId("different".equals(after) ? "in_other" : "in_trial_extra");
+            if ("unavailable".equals(after)) doThrow(new IllegalStateException("timeout")).when(stripe).readInvoice("in_trial_extra");
+            else doReturn(readback).when(stripe).readInvoice("in_trial_extra");
+            return new SubscriptionRecoveryStripeGateway.WriteResult("FAILED","req_race","invalid_request",null);
+        });
+        var worker = spy(service);
+        doNothing().when(worker).reconcile(1L);
+        worker.runDueAction(10L);
+        verify(actions).complete(eq(10L),anyInt(),anyString(),
+                eq("paid".equals(after) ? "SKIPPED" : "FAILED"),contains("req_race"),any());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT", f.root().getReviewReason());
+        verify(stripe).execute(any());
+    }
+
+    private com.stripe.model.checkout.Session replacementPage(String status, String payment) {
+        var page = new com.stripe.model.checkout.Session();
+        page.setId("cs_replace");
+        page.setMode("subscription");
+        page.setCustomer("cus_old");
+        page.setStatus(status);
+        page.setPaymentStatus(payment);
+        page.setMetadata(Map.of("order_no","order_replace","purchase_type","subscription_replacement",
+                "recovery_id","1","clerk_user_id","user","old_subscription_id","sub_old"));
+        return page;
+    }
+
+    private void dispatchExpiry() {
+        when(actions.claim(eq(10L),anyInt(),anyString(),any(),any())).thenReturn(1);
+        when(actions.markDispatched(eq(10L),anyInt(),anyString(),any(),anyString())).thenReturn(1);
+        when(actions.complete(eq(10L),anyInt(),anyString(),anyString(),anyString(),any())).thenReturn(1);
+        var worker = spy(service);
+        doNothing().when(worker).reconcile(1L);
+        worker.runDueAction(10L);
+    }
+
+    @Test void replacementExpiryStillClosesOpenUnpaidPageAfterOldInvoicePaid() {
+        var action = expiryFixture("OPEN");
+        when(stripe.readCheckout("cs_replace")).thenReturn(replacementPage("open","unpaid"));
+        when(stripe.expireReplacement(eq(action),any())).thenReturn(new SubscriptionRecoveryStripeGateway.WriteResult(
+                "SUCCEEDED","req_close",null,replacementPage("expired","unpaid")));
+        dispatchExpiry();
+        verify(stripe).expireReplacement(eq(action),any());
+        verify(actions).complete(eq(10L),anyInt(),anyString(),eq("SUCCEEDED"),anyString(),any());
+    }
+
+    @Test void replacementExpiryPaymentWinsBetweenReadAndExpire() {
+        var action = expiryFixture("OPEN");
+        when(stripe.readCheckout("cs_replace")).thenReturn(replacementPage("open","unpaid"),replacementPage("complete","paid"));
+        when(stripe.expireReplacement(eq(action),any())).thenReturn(new SubscriptionRecoveryStripeGateway.WriteResult(
+                "FAILED","req_late","invalid_request",null));
+        dispatchExpiry();
+        verify(stripe).expireReplacement(eq(action),any());
+        verify(actions).complete(eq(10L),anyInt(),anyString(),eq("SKIPPED"),contains("req_late"),any());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT", recoveries.selectById(1L).getReviewReason());
+        assertEquals("OPEN", replacements.selectBySession("cs_replace").getState());
+    }
+
+    @Test void replacementExpiryDoesNotHideActualProviderRejection() {
+        var action = expiryFixture("OPEN");
+        when(stripe.readCheckout("cs_replace")).thenReturn(replacementPage("open","unpaid"));
+        when(stripe.expireReplacement(eq(action),any())).thenReturn(new SubscriptionRecoveryStripeGateway.WriteResult(
+                "FAILED","req_fail","invalid_request",null));
+        dispatchExpiry();
+        verify(actions).complete(eq(10L),anyInt(),anyString(),eq("FAILED"),contains("invalid_request"),any());
+    }
+
+    @Test void replacementExpiryDoesNotCloseAnotherCustomerPage() {
+        var action = expiryFixture("OPEN");
+        var wrong = replacementPage("open","unpaid");
+        wrong.setCustomer("cus_other");
+        when(stripe.readCheckout("cs_replace")).thenReturn(wrong);
+        dispatchExpiry();
+        verify(stripe,never()).expireReplacement(any(),any());
+        assertEquals("REVIEW", action.getStatus());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"complete,paid,SKIPPED","complete,unpaid,REVIEW","expired,unpaid,SUCCEEDED"})
+    void replacementExpiryChecksRemoteStatusBeforeWriting(String status, String payment, String expected) {
+        var action = expiryFixture("OPEN");
+        when(stripe.readCheckout("cs_replace")).thenReturn(replacementPage(status,payment));
+        dispatchExpiry();
+        verify(stripe,never()).expireReplacement(any(),any());
+        assertEquals(expected, action.getStatus());
+        verify(actions,never()).claim(anyLong(),anyInt(),anyString(),any(),any());
+    }
+
+    @Test void replacementExpiryLeavesStudyPassCleanupIndependent() {
+        var action = expiryFixture("PAID");
+        action.setActionKey("recovery:1:end-pass:2:expire:cs_replace");
+        when(stripe.execute(action)).thenReturn(new SubscriptionRecoveryStripeGateway.WriteResult(
+                "SUCCEEDED","req_pass",null,replacementPage("expired","unpaid")));
+        dispatchExpiry();
+        verify(stripe).execute(action);
+        verify(actions).complete(eq(10L),anyInt(),anyString(),eq("SUCCEEDED"),anyString(),any());
+    }
+
+    @Test void replacementExpiryUnknownReadsPaidTargetWithoutResending() {
+        var action = expiryFixture("OPEN");
+        action.setStatus("UNKNOWN");
+        when(stripe.readCheckout("cs_replace")).thenReturn(replacementPage("complete","paid"));
+        var root = recoveries.selectById(1L);
+        root.setStatus("SWITCHED");
+        root.setCloseReason("REPLACEMENT_PAID");
+        root.setAccountClosedAt(com.studyagent.common.datetime.DateTimeFormats.now());
+        service.runDueAction(10L);
+        verify(stripe).readCheckout("cs_replace");
+        assertEquals("SKIPPED", action.getStatus());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT",root.getReviewReason());
+        verify(stripe,never()).expireReplacement(any(),any());
+    }
+
+    @Test void replacementExpiryReadTimeoutLeavesReadyThenClosesOnlyOnce() {
+        var action = expiryFixture("OPEN");
+        var open = replacementPage("open","unpaid");
+        when(stripe.readCheckout("cs_replace")).thenThrow(new IllegalStateException("timeout")).thenReturn(open);
+        assertThrows(IllegalStateException.class, () -> dispatchExpiry());
+        assertEquals("READY", action.getStatus());
+        verify(actions,never()).claim(anyLong(),anyInt(),anyString(),any(),any());
+        when(stripe.expireReplacement(eq(action),any())).thenReturn(new SubscriptionRecoveryStripeGateway.WriteResult(
+                "SUCCEEDED","req_once",null,replacementPage("expired","unpaid")));
+        dispatchExpiry();
+        verify(stripe).expireReplacement(eq(action),any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"PROCESSING","reference","subscription","order_no","recovery_id","clerk_user_id","old_subscription_id"})
+    void replacementExpiryRejectsStaleOrConflictingPage(String conflict) {
+        expiryFixture("OPEN");
+        var replacement = replacements.selectBySession("cs_replace");
+        var page = replacementPage("open","unpaid");
+        when(stripe.readCheckout("cs_replace")).thenAnswer(call -> {
+            switch (conflict) {
+                case "PROCESSING" -> replacement.setState("PROCESSING");
+                case "reference" -> page.setClientReferenceId("other");
+                case "subscription" -> {
+                    replacement.setNewSubscriptionId("sub_expected");
+                    page.setSubscription("sub_different");
+                }
+                default -> {
+                    var metadata = new HashMap<>(page.getMetadata());
+                    metadata.put(conflict,"other");
+                    page.setMetadata(metadata);
+                }
+            }
+            return page;
+        });
+        dispatchExpiry();
+        verify(stripe,never()).expireReplacement(any(),any());
+        assertNotEquals("PAID",replacement.getState());
+    }
+
+    @Test void replacementExpiryReadbackTimeoutRetainsRequestEvidence() {
+        var action = expiryFixture("OPEN");
+        when(stripe.readCheckout("cs_replace")).thenReturn(replacementPage("open","unpaid"))
+                .thenThrow(new IllegalStateException("readback timeout"));
+        when(stripe.expireReplacement(eq(action),any())).thenReturn(new SubscriptionRecoveryStripeGateway.WriteResult(
+                "FAILED","req_late","invalid_request",null));
+        dispatchExpiry();
+        verify(actions).complete(eq(10L),anyInt(),anyString(),eq("UNKNOWN"),
+                argThat(json -> json.contains("req_late") && json.contains("invalid_request")),any());
+    }
+
+    @Test void replacementExpiryPaidDuringCompletionPreservesReviewReason() {
+        var action = expiryFixture("OPEN");
+        var replacement = replacements.selectBySession("cs_replace");
+        when(stripe.readCheckout("cs_replace")).thenReturn(replacementPage("open","unpaid"));
+        when(stripe.expireReplacement(eq(action),any())).thenAnswer(call -> {
+            replacement.setState("PAID");
+            return new SubscriptionRecoveryStripeGateway.WriteResult("FAILED","req_race","invalid_request",null);
+        });
+        dispatchExpiry();
+        verify(actions).complete(eq(10L),anyInt(),anyString(),eq("SKIPPED"),contains("req_race"),any());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT",recoveries.selectById(1L).getReviewReason());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"UNKNOWN","DISPATCHING"})
+    void replacementExpirySettledLocallySurvivesStaleLeaseAndUnavailableStripe(String status) {
+        var action = expiryFixture("PAID");
+        action.setStatus(status);
+        var now = com.studyagent.common.datetime.DateTimeFormats.now();
+        action.setFirstDispatchedAt(now.minusDays(2));
+        action.setLeaseUntil(now.minusMinutes(1));
+        action.setLeaseToken("expired");
+        when(stripe.readCheckout("cs_replace")).thenThrow(new IllegalStateException("timeout"));
+        service.runDueAction(10L);
+        assertEquals("SKIPPED",action.getStatus());
+        assertNull(action.getLeaseToken());
+        assertNull(action.getLeaseUntil());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT",recoveries.selectById(1L).getReviewReason());
+        verify(stripe,never()).expireReplacement(any(),any());
+    }
+
+    @Test void replacementExpiryDoesNotStealALiveLease() {
+        var action = expiryFixture("PAID");
+        action.setStatus("DISPATCHING");
+        action.setLeaseUntil(com.studyagent.common.datetime.DateTimeFormats.now().plusMinutes(3));
+        action.setLeaseToken("live");
+        service.runDueAction(10L);
+        assertEquals("DISPATCHING",action.getStatus());
+        assertEquals("live",action.getLeaseToken());
+        verify(stripe,never()).expireReplacement(any(),any());
+    }
+
+    @Test void replacementExpiryPreservesBusinessReviewWhenUnverifiedAfterDeadline() {
+        var action = expiryFixture("OPEN");
+        action.setStatus("UNKNOWN");
+        action.setFirstDispatchedAt(com.studyagent.common.datetime.DateTimeFormats.now().minusDays(2));
+        var root = recoveries.selectById(1L);
+        root.setReviewState("IN_PROGRESS");
+        root.setStatus("SWITCHED");
+        root.setCloseReason("REPLACEMENT_PAID");
+        root.setAccountClosedAt(com.studyagent.common.datetime.DateTimeFormats.now());
+        // A paid child funded the old plan. Re-reading the unpaid primary cannot recreate the review.
+        root.setEntitlementInvoiceId("in_child");
+        ownedFixture(root, snapshot());
+        var page = replacementPage("expired","unpaid");
+        page.setCustomer("cus_other");
+        when(stripe.readCheckout("cs_replace")).thenReturn(page);
+        service.runDueAction(10L);
+        assertEquals("REVIEW",action.getStatus());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT",root.getReviewReason());
+        verify(stripe,never()).expireReplacement(any(),any());
+    }
+
     @Test void payingOldInvoiceMustExpireAnUnpaidReplacementWithoutGrantingAgain() {
         enable();var snap=paidSnapshot();var root=existingRoot();root.setStatus("PAID");root.setGrantState("GRANTED");root.setEntitlementInvoiceId("in_old");root.setContractSnapshot("{\"price_id\":\"price_old\",\"quantity\":1}");ownedFixture(root,snap);
         var replacement=new SubscriptionRecoveryReplacementEntity();replacement.setState("OPEN");replacement.setCheckoutSessionId("cs_open");when(replacements.selectActive("sub_old")).thenReturn(replacement);
@@ -1126,10 +1637,14 @@ class SubscriptionPaymentRecoveryServiceTest {
         assertTrue(service.tryProcessEvent(paid));verify(stripe).readCheckout("cs_new");
     }
     @Test void wonSelectedDisputeRestoresExistingPeriodWithoutAnotherQuotaGrant() {
-        var root=existingRoot();root.setContractSnapshot("{\"price_id\":\"price_old\",\"quantity\":1}");root.setStatus("PAID");root.setGrantState("HELD");root.setEntitlementInvoiceId("in_old");root.setEntitlementEndAt(com.studyagent.common.datetime.DateTimeFormats.fromInstant(now.plusSeconds(3600)));root.setEntitlementStartAt(com.studyagent.common.datetime.DateTimeFormats.fromInstant(now.minusSeconds(3600)));ownedFixture(root,paidSnapshot());var quota=injectQuota();
-        var charge=new Charge();charge.setId("ch_fin");charge.setAmount(2900L);charge.setAmountRefunded(0L);var dispute=new Dispute();dispute.setId("dp_fin");dispute.setStatus("won");
-        when(stripe.invoiceForPayment("pi_old","ch_fin")).thenReturn(paidSnapshot().invoice());when(stripe.readCharge("ch_fin")).thenReturn(charge);when(stripe.readDispute("dp_fin")).thenReturn(dispute);
-        Event won=ApiResource.GSON.fromJson("{\"id\":\"evt_won\",\"type\":\"charge.dispute.closed\",\"data\":{\"object\":{\"id\":\"dp_fin\",\"object\":\"dispute\",\"charge\":\"ch_fin\",\"payment_intent\":\"pi_old\"}}}",Event.class);
+        var snap=paidSnapshot();var root=confirmedPaidRoot(snap);
+        root.setGrantState("HELD");root.setLastDisputeId("dp_fin");root.setDisputeState("OPEN");
+        ownedFixture(root,snap);var quota=injectQuota();
+        verifiedDisputeFixture(root,snap,"dp_fin","won");
+        when(stripe.invoiceForPayment("pi_old","ch_old")).thenReturn(snap.invoice());
+        Event won=ApiResource.GSON.fromJson("""
+                {"id":"evt_won","type":"charge.dispute.closed","data":{"object":{"id":"dp_fin","object":"dispute","charge":"ch_old","payment_intent":"pi_old","amount":2900,"currency":"usd","status":"won"}}}
+                """,Event.class);
         assertTrue(service.tryProcessEvent(won));assertEquals("GRANTED",root.getGrantState());verify(quota,never()).resetFromPaidInvoiceAt(anyString(),anyString(),anyString(),any(),any(),anyString(),any());
     }
     private void stubGrantedChildSource(SubscriptionPaymentRecoveryEntity root){
@@ -1701,9 +2216,11 @@ class SubscriptionPaymentRecoveryServiceTest {
             when(replacements.insert(any(SubscriptionRecoveryReplacementEntity.class))).thenAnswer(call->{
                 SubscriptionRecoveryReplacementEntity row=call.getArgument(0);row.setId(71L);active.set(row);return 1;
             });
-            var order=new RechargeOrderEntity();order.setOrderNo("order_mail_hold");order.setClerkUserId("user");order.setOrderType("subscription_replacement");order.setTargetPlanCode("pro_monthly");
+            snap.subscription().setCurrency("usd");
+            users.selectByUserForUpdate("user").setStripeCustomerId("cus_old");
+            var order=new RechargeOrderEntity();order.setOrderNo("order_mail_hold");order.setCurrency("usd");order.setClerkUserId("user");order.setOrderType("subscription_replacement");order.setTargetPlanCode("pro_monthly");
             var params=com.stripe.param.checkout.SessionCreateParams.builder().setCustomer("cus_old")
-                    .setMode(com.stripe.param.checkout.SessionCreateParams.Mode.SUBSCRIPTION).putMetadata("order_no","order_mail_hold").build();
+                    .setMode(com.stripe.param.checkout.SessionCreateParams.Mode.SUBSCRIPTION).setCurrency("usd").putMetadata("order_no","order_mail_hold").build();
             var reservation=service.reserveReplacement("user",1L,order,params,Instant.now().plusSeconds(1860));
             assertEquals(71L,reservation.replacementId());assertEquals("CREATING",active.get().getState());assertEquals("sub_old",active.get().getActiveSubscriptionKey());
             assertEquals("READY",actions.selectById(reservation.actionId()).getStatus());
@@ -1770,15 +2287,30 @@ class SubscriptionPaymentRecoveryServiceTest {
         var action=readyAction("FINALIZE_INVOICE","in_mixed");action.setPayloadJson("{\"auto_advance\":false}");when(actions.claim(eq(10L),anyInt(),anyString(),any(),any())).thenReturn(1);when(actions.markDispatched(eq(10L),anyInt(),anyString(),any(),anyString())).thenReturn(1);when(stripe.execute(any())).thenReturn(new SubscriptionRecoveryStripeGateway.WriteResult("UNKNOWN",null,null,null));
         service.runDueAction(10L);verify(stripe,never()).execute(any());assertEquals("SKIPPED",action.getStatus());
     }
-    @Test void supersededPassLatePaymentRecordsCashWithoutGrantingPassOrRefundingItAutomatically() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"pending","refunded","review_required","refund_pending","async"})
+    void supersededPassLatePaymentRecordsCashWithoutGrantingPassOrRefundingItAutomatically(String state) {
         var root=existingRoot();ownedFixture(root,snapshot());var quota=injectQuota();var end=passCleanupIntent();end.setPayloadJson("{\"study_pass_id\":7,\"subscription_id\":\"sub_pass\",\"checkout_id\":\"cs_pass\"}");when(actions.selectStudyPassTargets("cs_pass")).thenReturn(List.of(end));
         var passSub=new Subscription();passSub.setId("sub_pass");passSub.setCustomer("cus_old");passSub.setStatus("canceled");when(stripe.readSubscription("sub_pass")).thenReturn(passSub);
         var session=new com.stripe.model.checkout.Session();session.setId("cs_pass");session.setCustomer("cus_old");session.setSubscription("sub_pass");session.setInvoice("in_pass");session.setStatus("complete");session.setPaymentStatus("paid");when(stripe.readCheckout("cs_pass")).thenReturn(session);
         var paid=paidSnapshot();paid.invoice().setId("in_pass");paid.invoice().setSubscription("sub_pass");paid.subscription().setId("sub_pass");paid.charge().setInvoice("in_pass");when(stripe.readInvoice("in_pass")).thenReturn(paid);
         var pass=new StudyPassEntity();pass.setId(7L);pass.setClerkUserId("user");pass.setStatus("superseded");pass.setOrderId(5L);pass.setPassCode("pass_reading");pass.setStripeSubscriptionId("sub_pass");var mapper=mock(StudyPassMapper.class);when(mapper.selectById(7L)).thenReturn(pass);org.springframework.test.util.ReflectionTestUtils.setField(service,"passes",mapper);
-        var order=new RechargeOrderEntity();order.setId(5L);order.setClerkUserId("user");order.setOrderType("study_pass");order.setStatus("pending");order.setPriceCents(2900);when(orders.selectById(5L)).thenReturn(order);
+        var order=new RechargeOrderEntity();order.setId(5L);order.setClerkUserId("user");order.setOrderType("study_pass");order.setStatus(state);order.setFailureReason("checkout_refund_pending:re_old");order.setPriceCents(2900);when(orders.selectById(5L)).thenReturn(order);
+        if ("async".equals(state)) {
+            order.setStatus("pending"); paid.charge().setAmountRefunded(2900L); paid.charge().setRefunded(true);
+            attachRefund(paid.charge(),"pending",2900L);
+        }
         var event=ApiResource.GSON.fromJson("{\"id\":\"evt_pass_paid_late\",\"type\":\"checkout.session.completed\",\"data\":{\"object\":{\"id\":\"cs_pass\"}}}",Event.class);
-        assertTrue(service.tryProcessEvent(event));assertEquals("completed",order.getStatus());assertEquals("in_pass",order.getStripeInvoiceId());assertEquals("superseded",pass.getStatus());assertTrue(root.getReviewReason().contains("SUPERSEDED_STUDY_PASS_PAYMENT"));verifyNoInteractions(quota);verify(stripe,never()).execute(any());
+        assertTrue(service.tryProcessEvent(event));
+        if ("async".equals(state)) {
+            assertEquals("review_required",order.getStatus());
+        } else if ("pending".equals(state)) {
+            assertEquals("completed",order.getStatus());assertEquals("in_pass",order.getStripeInvoiceId());
+        } else {
+            assertEquals(state,order.getStatus());
+            assertEquals("checkout_refund_pending:re_old",order.getFailureReason());
+        }
+        assertEquals("superseded",pass.getStatus());assertTrue(root.getReviewReason().contains("SUPERSEDED_STUDY_PASS_PAYMENT"));verifyNoInteractions(quota);verify(stripe,never()).execute(any());
     }
     @Test void supersededPassSubscriptionEventIsOwnedWithoutCallingTheLegacyPassHandler() {
         var root=existingRoot();ownedFixture(root,snapshot());var end=passCleanupIntent();when(actions.selectStudyPassTargets("sub_pass")).thenReturn(List.of(end));
@@ -1814,9 +2346,10 @@ class SubscriptionPaymentRecoveryServiceTest {
         assertTrue(service.tryProcessEvent(event()));assertEquals("paid",root.getStripeInvoiceStatus());assertEquals(2900L,root.getAmountPaidMinor());assertEquals("GRANTED",root.getGrantState());
     }
     @Test void aStaleOpenDisputeCannotUndoTheSameDisputesConfirmedWin() {
-        var root=confirmedPaidRoot(paidSnapshot());root.setLastDisputeId("dp_same");root.setDisputeState("WON");ownedFixture(root,paidSnapshot());injectQuota();
-        var dispute=new Dispute();dispute.setId("dp_same");dispute.setStatus("needs_response");when(stripe.readDispute("dp_same")).thenReturn(dispute);when(stripe.readCharge("ch_old")).thenReturn(paidSnapshot().charge());
-        var event=ApiResource.GSON.fromJson("{\"id\":\"evt_old_dispute\",\"type\":\"charge.dispute.created\",\"data\":{\"object\":{\"id\":\"dp_same\",\"invoice\":\"in_old\",\"charge\":\"ch_old\"}}}",Event.class);
+        var snap=paidSnapshot();var root=confirmedPaidRoot(snap);root.setLastDisputeId("dp_same");
+        root.setDisputeState("WON");ownedFixture(root,snap);injectQuota();
+        verifiedDisputeFixture(root,snap,"dp_same","needs_response");
+        var event=ApiResource.GSON.fromJson("{\"id\":\"evt_old_dispute\",\"type\":\"charge.dispute.created\",\"data\":{\"object\":{\"id\":\"dp_same\",\"invoice\":\"in_old\",\"charge\":\"ch_old\",\"amount\":2900,\"currency\":\"usd\",\"payment_intent\":\"pi_old\",\"status\":\"needs_response\"}}}",Event.class);
         assertTrue(service.tryProcessEvent(event));assertEquals("WON",root.getDisputeState());assertEquals("GRANTED",root.getGrantState());
     }
     @Test void selectedHeldChildIsRereadWhenItsMissingPaidTimeBecomesAvailable() {
@@ -1827,7 +2360,14 @@ class SubscriptionPaymentRecoveryServiceTest {
     }
     @Test void olderPartialRefundReadCannotEraseAnAlreadyConfirmedFullRefund() {
         var snap=paidSnapshot();var root=confirmedPaidRoot(snap);root.setStatus("CLOSING");root.setCloseReason("PAYMENT_REFUNDED");root.setGrantState("HELD");root.setRefundedAmountMinor(2900L);root.setRefundState("FULL");ownedFixture(root,snap);injectQuota();
-        var oldCharge=new Charge();oldCharge.setId("ch_old");oldCharge.setAmount(2900L);oldCharge.setAmountRefunded(100L);when(stripe.readCharge("ch_old")).thenReturn(oldCharge);
+        var sale = new RechargeOrderEntity();
+        sale.setId(1L); sale.setClerkUserId(root.getClerkUserId()); sale.setOrderType("subscription");
+        sale.setStripeSubscriptionId(root.getStripeSubscriptionId()); sale.setStripeInvoiceId("in_old");
+        sale.setStripePaymentIntentId("pi_old"); sale.setCurrency("usd"); sale.setPriceCents(2900); sale.setStatus("refunded");
+        when(orders.selectOne(any())).thenReturn(sale);
+        snap.charge().setAmountRefunded(100L);
+        attachRefund(snap.charge(),"succeeded",100L);
+        when(stripe.readCharge("ch_old")).thenReturn(snap.charge());
         var event=ApiResource.GSON.fromJson("{\"id\":\"evt_old_refund\",\"type\":\"charge.refunded\",\"data\":{\"object\":{\"id\":\"ch_old\",\"invoice\":\"in_old\"}}}",Event.class);
         assertTrue(service.tryProcessEvent(event));assertEquals(2900L,root.getRefundedAmountMinor());assertEquals("HELD",root.getGrantState());assertEquals("CLOSING",root.getStatus());
     }
@@ -1934,18 +2474,27 @@ class SubscriptionPaymentRecoveryServiceTest {
         var snap=paidSnapshot();snap.invoice().setPaidOutOfBand(true);var root=existingRoot();root.setStatus("PAID");root.setGrantState("GRANTED");root.setEntitlementInvoiceId("in_child");ownedFixture(root,snap);stubGrantedChildSource(root);
         assertTrue(service.tryProcessEvent(event()));assertEquals("GRANTED",root.getGrantState());assertEquals("in_child",root.getEntitlementInvoiceId());
     }
+    private void paidReplacementRefundReceipt() {
+        var charge = stripe.readInvoice("in_new").charge();
+        var receipt = new com.stripe.model.Refund();
+        receipt.setId("re_replacement"); receipt.setCharge(charge.getId());
+        receipt.setPaymentIntent(charge.getPaymentIntent()); receipt.setCurrency(charge.getCurrency());
+        receipt.setStatus("succeeded"); receipt.setAmount(charge.getAmountCaptured());
+        when(stripe.listChargeRefunds(charge.getId())).thenReturn(List.of(receipt));
+    }
     @Test void fullyRefundedReplacementCashIsHeldBeforeTheNewPlanCanGrant() {
         var order=replacementPaymentFixture(2900L,"cus_old");var snap=stripe.readInvoice("in_new");snap.charge().setAmountRefunded(2900L);snap.charge().setRefunded(true);var quota=injectQuota();
+        paidReplacementRefundReceipt();
         assertTrue(service.tryProcessEvent(replacementPaidEvent()));assertEquals("refunded",order.getStatus());verify(quota,never()).resetFromPaidInvoiceAt(anyString(),anyString(),anyString(),any(),any(),anyString(),any());
     }
     @Test void disputeArrivingBeforeTheChildRecordNeverGrantsQuotaEvenTransiently() {
         var root=existingRoot();root.setContractSnapshot("{\"price_id\":\"price_old\",\"quantity\":1}");ownedFixture(root,snapshot());var quota=injectQuota();
         var paid=paidSnapshot();paid.invoice().setId("in_child");paid.charge().setInvoice("in_child");when(stripe.readInvoice("in_child")).thenReturn(paid);when(stripe.readCharge("ch_old")).thenReturn(paid.charge());
-        var dispute=new Dispute();dispute.setId("dp_child");dispute.setStatus("needs_response");when(stripe.readDispute("dp_child")).thenReturn(dispute);
+        verifiedDisputeFixture(root,paid,"dp_child","needs_response");
         when(recoveries.selectBySubscription("sub_old",0L,100)).thenReturn(List.of(root));when(recoveries.selectBySubscription("sub_old",1L,100)).thenReturn(List.of());
         var stored=new java.util.concurrent.atomic.AtomicReference<SubscriptionPaymentRecoveryEntity>();when(recoveries.selectByInvoice("in_child")).thenAnswer(i->stored.get());when(recoveries.selectForUpdate(2L)).thenAnswer(i->stored.get());when(recoveries.selectById(2L)).thenAnswer(i->stored.get());
         when(recoveries.insert(any(SubscriptionPaymentRecoveryEntity.class))).thenAnswer(i->{var child=(SubscriptionPaymentRecoveryEntity)i.getArgument(0);child.setId(2L);stored.set(child);return 1;});
-        var event=ApiResource.GSON.fromJson("{\"id\":\"evt_dispute_child\",\"type\":\"charge.dispute.created\",\"data\":{\"object\":{\"id\":\"dp_child\",\"invoice\":\"in_child\",\"charge\":\"ch_old\"}}}",Event.class);
+        var event=ApiResource.GSON.fromJson("{\"id\":\"evt_dispute_child\",\"type\":\"charge.dispute.created\",\"data\":{\"object\":{\"id\":\"dp_child\",\"invoice\":\"in_child\",\"charge\":\"ch_old\",\"amount\":2900,\"currency\":\"usd\",\"payment_intent\":\"pi_old\",\"status\":\"needs_response\"}}}",Event.class);
         assertTrue(service.tryProcessEvent(event));assertEquals("HELD",root.getGrantState());verify(quota,never()).resetFromPaidInvoiceAt(anyString(),anyString(),anyString(),any(),any(),anyString(),any());
     }
     @Test void disputedCashBeforeAnyPaymentWebhookNeverCreatesAnEntitlementGrant() {
@@ -1998,19 +2547,264 @@ class SubscriptionPaymentRecoveryServiceTest {
     }
     @Test void aLateRefundedReplacementKeepsItsFinancialStatusAfterOwnershipChanged() {
         var order=replacementPaymentFixture(2900L,"cus_old");recoveries.selectById(1L).setAccountClosedAt(com.studyagent.common.datetime.DateTimeFormats.now());stripe.readInvoice("in_new").charge().setAmountRefunded(2900L);var quota=injectQuota();
+        paidReplacementRefundReceipt();
         assertTrue(service.tryProcessEvent(replacementPaidEvent()));assertEquals("refunded",order.getStatus());verifyNoInteractions(quota);
     }
     @Test void replacementSubscriptionMetadataMustMatchTheReservedOrder() {
         replacementPaymentFixture(2900L,"cus_old");stripe.readInvoice("in_new").subscription().setMetadata(Map.of("order_no","other_order"));var quota=injectQuota();
         assertThrows(IllegalStateException.class,()->service.tryProcessEvent(replacementPaidEvent()));verifyNoInteractions(quota);
     }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"open","missing","expiredWithoutEvidence","wrongId","processing"})
+    void staleReplacementReadCannotReopenOrReleaseFunds(String scenario) {
+        replacementPaymentFixture(2900L, "cus_old");
+        var rep = replacements.selectByOrder("order_new");
+        var page = stripe.readCheckout("cs_new");
+        if ("wrongId".equals(scenario) || "expiredWithoutEvidence".equals(scenario)) {
+            rep.setActiveSubscriptionKey("sub_old");
+            page.setStatus("expired");
+            page.setPaymentStatus("wrongId".equals(scenario) ? "unpaid" : null);
+            if ("wrongId".equals(scenario)) page.setId("cs_unrelated");
+            assertThrows(IllegalStateException.class, () -> service.tryProcessEvent(replacementPaidEvent()));
+            assertEquals("sub_old", rep.getActiveSubscriptionKey());
+            return;
+        }
+        assertTrue(service.tryProcessEvent(replacementPaidEvent()));
+        if ("missing".equals(scenario)) when(stripe.readCheckout("cs_new")).thenReturn(null);
+        else {
+            page.setPaymentStatus("unpaid");
+            page.setStatus("processing".equals(scenario) ? "complete" : "open");
+            page.setSubscription(null);
+        }
+        service.tryProcessEvent(replacementPaidEvent());
+        assertEquals("PAID", rep.getState());
+        assertEquals("sub_new", rep.getNewSubscriptionId());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
+    void doubleReceiptKeepsNewContractAndBothPaymentsForReview(boolean oldFirst) {
+        enable();
+        var next = replacementPaymentFixture(2900L, "cus_old");
+        var rep = replacements.selectByOrder("order_new");
+        var root = recoveries.selectById(1L);
+        root.setDisplayTier("pro");
+        root.setContractSnapshot("{\"price_id\":\"price_old\",\"quantity\":1,\"recovery_admission\":{\"sourceKey\":\"formal\",\"contractHash\":\"original\"}}");
+        var old = paidSnapshot();
+        when(stripe.readInvoice("in_old")).thenReturn(old);
+        when(stripe.listInvoices("sub_old")).thenReturn(List.of(old.invoice()));
+        when(replacements.selectByRecovery(1L)).thenReturn(List.of(rep));
+        when(replacements.selectActive("sub_old")).thenAnswer(call -> "OPEN".equals(rep.getState()) ? rep : null);
+        // Register the same mapper metadata as production before inspecting the query filters.
+        com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper.initTableInfo(RechargeOrderEntity.class);
+        var history = new ArrayList<RechargeOrderEntity>();
+        var fresh = stripe.readInvoice("in_new");
+        fresh.invoice().setPaymentIntent("pi_new");
+        fresh.paymentIntent().setId("pi_new");
+        fresh.charge().setPaymentIntent("pi_new");
+        fresh.charge().setId("ch_new");
+        fresh.paymentIntent().setLatestCharge("ch_new");
+        when(orders.selectOne(any())).thenAnswer(call -> {
+            var wrapper = (com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<?>)call.getArgument(0);
+            if (wrapper.getSqlSegment().contains("order_no")) return next;
+            return history.isEmpty() ? null : history.get(0);
+        });
+        when(orders.insert(any(RechargeOrderEntity.class))).thenAnswer(call -> {history.add(call.getArgument(0));return 1;});
+        var quota = injectQuota();
+        if (oldFirst) assertTrue(service.tryProcessEvent(event()));
+        assertTrue(service.tryProcessEvent(replacementPaidEvent()));
+        assertTrue(service.tryProcessEvent(event()));
+        assertTrue(service.tryProcessEvent(replacementPaidEvent()));
+        assertEquals(1, history.size());
+        assertEquals("in_old", history.get(0).getStripeInvoiceId());
+        assertEquals("in_new", next.getStripeInvoiceId());
+        assertEquals("pi_old", history.get(0).getStripePaymentIntentId());
+        assertEquals("pi_new", next.getStripePaymentIntentId());
+        assertEquals("sub_new", users.selectByUserForUpdate("user").getStripeSubscriptionId());
+        assertEquals("PAID", rep.getState());
+        assertEquals("CLOSING", root.getStatus());
+        assertEquals("OPEN", root.getReviewState());
+        assertEquals("OLD_PAYMENT_AFTER_REPLACEMENT", root.getReviewReason());
+        var requests = org.mockito.ArgumentCaptor.forClass(SubscriptionRecoveryActionEntity.class);
+        verify(actions,atLeastOnce()).insert(requests.capture());
+        assertTrue(requests.getAllValues().stream().anyMatch(a -> "CANCEL_SUBSCRIPTION".equals(a.getActionType())
+                && "sub_old".equals(a.getTargetId())));
+        verify(quota,times(1)).resetFromPaidInvoiceAt(eq("user"),eq("sub_new"),anyString(),any(),any(),eq("in_new"),any());
+        verify(quota,times(oldFirst?1:0)).resetFromPaidInvoiceAt(eq("user"),eq("sub_old"),anyString(),any(),any(),eq("in_old"),any());
+        verify(stripe,never()).execute(any());
+    }
+
+    @Test
+    void replacementRequiresExplicitRenewalBeforeSwitchAndLeavesOldEvidenceIntact() {
+        var order = replacementPaymentFixture(2900L, "cus_old");
+        var user = users.selectByUserForUpdate("user");
+        user.setCancelAtPeriodEnd(true);
+        user.setStripeScheduleId("sched_old");
+        user.setPendingPlanCode("basic_yearly");
+        user.setPendingEffectiveAt(java.time.LocalDateTime.now());
+        user.setPendingUpgradeOrderNo("upgrade_old");
+        user.setPendingUpgradeExpiresAt(java.time.LocalDateTime.now());
+        user.setLastStripeEventId("evt_old");
+        user.setLastStripeEventCreatedAt(1900000000L);
+        var root = recoveries.selectById(1L);
+        root.setContractSnapshot("{\"cancel_at_period_end\":true}");
+        var quota = injectQuota();
+        var remote = stripe.readInvoice("in_new").subscription();
+        remote.setCancelAtPeriodEnd(null);
+        assertThrows(IllegalStateException.class, () -> service.tryProcessEvent(replacementPaidEvent()));
+        assertEquals("sub_old", user.getStripeSubscriptionId());
+        assertEquals("sched_old", user.getStripeScheduleId());
+        assertEquals("OPEN", replacements.selectByOrder("order_new").getState());
+        assertNotEquals("completed", order.getStatus());
+        verifyNoInteractions(quota);
+        remote.setCancelAtPeriodEnd(false);
+        assertTrue(service.tryProcessEvent(replacementPaidEvent()));
+        assertEquals("sub_new", user.getStripeSubscriptionId());
+        assertFalse(user.getCancelAtPeriodEnd());
+        assertNull(user.getStripeScheduleId());
+        assertNull(user.getPendingPlanCode());
+        assertNull(user.getPendingEffectiveAt());
+        assertNull(user.getPendingUpgradeOrderNo());
+        assertNull(user.getPendingUpgradeExpiresAt());
+        assertNull(user.getLastStripeEventId());
+        assertNull(user.getLastStripeEventCreatedAt());
+        var sql = org.mockito.ArgumentCaptor.forClass(com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper.class);
+        verify(users).update(same(user), sql.capture());
+        for (String column : List.of("stripe_schedule_id", "pending_plan_code", "pending_effective_at",
+                "pending_upgrade_order_no", "pending_upgrade_expires_at", "last_stripe_event_id", "last_stripe_event_created_at"))
+            assertTrue(sql.getValue().getSqlSet().contains(column), column);
+        assertEquals("{\"cancel_at_period_end\":true}", root.getContractSnapshot());
+        user.setCancelAtPeriodEnd(true);
+        assertTrue(service.tryProcessEvent(replacementPaidEvent()));
+        assertTrue(user.getCancelAtPeriodEnd());
+        verify(quota).resetFromPaidInvoiceAt(eq("user"), eq("sub_new"), any(), any(), any(), eq("in_new"), any());
+        verify(stripe, never()).execute(any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void missingReplacementRenewalDuringScheduledReadRequiresReviewWithoutOverwritingOtherHolds(boolean existing) {
+        replacementPaymentFixture(2900L, "cus_old");
+        var root = recoveries.selectById(1L);
+        if (existing) {
+            root.setReviewState("IN_PROGRESS");
+            root.setReviewReason("EXISTING_REVIEW");
+        }
+        stripe.readInvoice("in_new").subscription().setCancelAtPeriodEnd(null);
+        var quota = injectQuota();
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "reconcileReplacement",
+                replacements.selectByOrder("order_new"), null);
+        assertEquals(existing ? "IN_PROGRESS" : "OPEN", root.getReviewState());
+        assertEquals(existing ? "EXISTING_REVIEW" : "REPLACEMENT_RENEWAL_PREFERENCE_UNKNOWN", root.getReviewReason());
+        assertEquals("sub_old", users.selectByUserForUpdate("user").getStripeSubscriptionId());
+        verifyNoInteractions(quota);
+        verify(stripe, never()).execute(any());
+    }
+
+    private Event newContractEvent(String kind, String status, boolean cancel) {
+        return ApiResource.GSON.fromJson("""
+                {"id":"evt_new_contract","type":"customer.subscription.%s","created":1794362450,
+                 "data":{"object":{"id":"sub_new","object":"subscription","customer":"cus_old",
+                 "status":"%s","cancel_at_period_end":%s,"metadata":{"clerk_user_id":"user","order_no":"order_new",
+                 "purchase_type":"subscription_replacement","old_subscription_id":"sub_old","recovery_id":"1"}}}}
+                """.formatted(kind, status, cancel), Event.class);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"incomplete", "incomplete_expired", "active"})
+    void unpaidReplacementSubscriptionEventsDoNotCreateARetryLoop(String status) {
+        replacementPaymentFixture(2900L, "cus_old");
+        var quota = injectQuota();
+        stripe.readCheckout("cs_new").setPaymentStatus("unpaid");
+        for (var kind : List.of("created", "updated")) {
+            assertTrue(service.tryProcessEvent(newContractEvent(kind, status, false)));
+        }
+        assertEquals("sub_old", users.selectByUserForUpdate("user").getStripeSubscriptionId());
+        verifyNoInteractions(quota);
+        verify(stripe, never()).execute(any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"deleted,canceled", "updated,paused", "updated,past_due"})
+    void paidReplacementCannotLoseTerminationBeforeSwitch(String event, String state) {
+        replacementPaymentFixture(2900L, "cus_old");
+        assertThrows(IllegalStateException.class,
+                () -> service.tryProcessEvent(newContractEvent(event, state, true)));
+        assertEquals("sub_old", users.selectByUserForUpdate("user").getStripeSubscriptionId());
+        verify(stripe, never()).execute(any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void subscriptionUpdateBetweenReadingReplacementAndCommitIsRecheckedFromTheInbox(boolean finalCancellation) {
+        replacementPaymentFixture(2900L, "cus_old");
+        var quota = injectQuota();
+        var current = users.selectByUserForUpdate("user");
+        current.setLastStripeEventCreatedAt(1900000000L);
+        current.setLastStripeEventId("evt_old_contract");
+        current.setCancelAtPeriodEnd(!finalCancellation);
+        var stale = stripe.readInvoice("in_new");
+        stale.subscription().setCancelAtPeriodEnd(!finalCancellation);
+        var latest = ApiResource.GSON.fromJson(stale.subscription().toJson(), Subscription.class);
+        latest.setCancelAtPeriodEnd(finalCancellation);
+        var notification = newContractEvent("updated", "active", finalCancellation);
+        var row = new StripeWebhookEventEntity();
+        row.setEventId(notification.getId()); row.setEventType(notification.getType());
+        row.setObjectId("sub_new"); row.setStatus("received"); row.setAttemptCount(0);
+        row.setPayloadJson(ApiResource.GSON.toJson(notification));
+        var inbox = mock(StripeWebhookEventMapper.class);
+        when(inbox.selectById(row.getEventId())).thenReturn(row);
+        var states = new ArrayList<Object>();
+        when(inbox.update(isNull(),any())).thenAnswer(call -> {
+            com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<?> changes = call.getArgument(1);
+            states.addAll(changes.getParamNameValuePairs().values());
+            return 1;
+        });
+        var handler = new StripeBillingWebhookService(inbox, users, plans, null, orders, null, null, null, null,
+                tx, null, mock(ZonePricingSelectionService.class)) {
+            @Override Subscription retrieveStripeSubscription(String id) {
+                assertEquals("sub_new", id);
+                return latest;
+            }
+        };
+        org.springframework.test.util.ReflectionTestUtils.setField(handler, "paymentRecoveryService", service);
+        com.studyagent.infra.testutil.MybatisPlusTableInfoTestHelper.initTableInfo(StripeWebhookEventEntity.class);
+        when(stripe.readInvoice("in_new")).thenAnswer(call -> {
+            // The earlier read is complete. A user changed the new contract before the member lock.
+            assertThrows(IllegalStateException.class, () -> handler.process(notification));
+            assertTrue(states.contains("failed"));
+            return stale;
+        });
+        assertTrue(service.tryProcessEvent(replacementPaidEvent()));
+        assertEquals(!finalCancellation, current.getCancelAtPeriodEnd());
+        when(users.selectByStripeSubscriptionId("sub_new")).thenReturn(current);
+        when(users.update(isNull(),any())).thenReturn(1);
+        row.setStatus("failed"); row.setAttemptCount(1); row.setNextRetryAt(java.time.LocalDateTime.now().minusSeconds(1));
+        when(inbox.selectList(any())).thenReturn(List.of(row));
+        assertEquals(1, handler.retryDueEvents(1));
+        assertTrue(states.contains("succeeded"));
+        assertEquals(finalCancellation, current.getCancelAtPeriodEnd());
+        assertTrue(service.tryProcessEvent(replacementPaidEvent()));
+        assertEquals(finalCancellation, current.getCancelAtPeriodEnd());
+        verify(quota).resetFromPaidInvoiceAt(eq("user"), eq("sub_new"), any(), any(), any(), eq("in_new"), any());
+        verify(stripe, never()).execute(any());
+    }
+
     private Event replacementPaidEvent(){return ApiResource.GSON.fromJson("{\"id\":\"evt_replace_paid\",\"type\":\"checkout.session.completed\",\"data\":{\"object\":{\"id\":\"cs_new\",\"object\":\"checkout.session\"}}}",Event.class);}
     private RechargeOrderEntity replacementPaymentFixture(long actual,String paymentCustomer){
         var root=existingRoot();ownedFixture(root,snapshot());injectQuota();
         var rep=new SubscriptionRecoveryReplacementEntity();rep.setRecoveryId(1L);rep.setClerkUserId("user");rep.setOrderNo("order_new");rep.setState("OPEN");rep.setOldSubscriptionId("sub_old");rep.setCheckoutSessionId("cs_new");rep.setTargetPlanCode("pro_monthly");rep.setQuoteSnapshot("{\"line_items\":[{\"price\":\"price_old\",\"quantity\":1}],\"currency\":\"usd\"}");
         when(replacements.selectBySession("cs_new")).thenReturn(rep);when(replacements.selectByOrder("order_new")).thenReturn(rep);
         var session=new com.stripe.model.checkout.Session();session.setId("cs_new");session.setCustomer("cus_old");session.setSubscription("sub_new");session.setInvoice("in_new");session.setStatus("complete");session.setPaymentStatus("paid");session.setAmountSubtotal(2900L);session.setAmountTotal(actual);session.setCurrency("usd");session.setMetadata(Map.of("order_no","order_new","purchase_type","subscription_replacement","recovery_id","1","clerk_user_id","user","old_subscription_id","sub_old"));when(stripe.readCheckout("cs_new")).thenReturn(session);
-        var paid=paidSnapshot();paid.invoice().setId("in_new");paid.invoice().setSubscription("sub_new");paid.invoice().setAmountPaid(actual);paid.invoice().setAmountDue(actual);paid.paymentIntent().setAmountReceived(actual);paid.paymentIntent().setCustomer(paymentCustomer);paid.charge().setAmount(actual);paid.charge().setAmountCaptured(actual);paid.charge().setInvoice("in_new");paid.subscription().setId("sub_new");paid.subscription().setMetadata(session.getMetadata());paid.subscription().setCurrentPeriodEnd(now.plusSeconds(30*86400).getEpochSecond());paid.lines().get(0).setSubscription("sub_new");when(stripe.readInvoice("in_new")).thenReturn(paid);
+        var paid=paidSnapshot();paid.invoice().setId("in_new");paid.invoice().setSubscription("sub_new");paid.invoice().setAmountPaid(actual);paid.invoice().setAmountDue(actual);paid.paymentIntent().setAmountReceived(actual);paid.paymentIntent().setCustomer(paymentCustomer);paid.charge().setAmount(actual);paid.charge().setAmountCaptured(actual);paid.charge().setInvoice("in_new");paid.subscription().setId("sub_new");paid.subscription().setMetadata(session.getMetadata());paid.subscription().setCurrentPeriodEnd(now.plusSeconds(30*86400).getEpochSecond());paid.lines().get(0).setSubscription("sub_new");
+        paid.subscription().setStatus("active");
+        paid.subscription().setCurrentPeriodStart(now.getEpochSecond());
+        paid.lines().get(0).getPeriod().setStart(paid.subscription().getCurrentPeriodStart());
+        paid.lines().get(0).getPeriod().setEnd(paid.subscription().getCurrentPeriodEnd());
+        paid.invoice().setBillingReason("subscription_create");
+        paid.charge().setAmountRefunded(0L);
+        paid.charge().setDisputed(false);
+        when(stripe.readInvoice("in_new")).thenReturn(paid);
         var order=new RechargeOrderEntity();order.setOrderNo("order_new");order.setClerkUserId("user");order.setOrderType("subscription_replacement");order.setTargetPlanCode("pro_monthly");order.setPriceCents(2900);order.setQuotedAmountCents(2900);order.setCurrency("usd");when(orders.selectOne(any())).thenReturn(order);
         var plan=new SubscriptionPlanEntity();plan.setPlanCode("pro_monthly");plan.setTier("pro");plan.setBillingInterval("month");when(plans.selectOne(any())).thenReturn(plan);return order;
     }
@@ -2122,7 +2916,19 @@ class SubscriptionPaymentRecoveryServiceTest {
         snap.subscription().setCancelAtPeriodEnd(true);
         ownedFixture(root, snap);
         assertEquals("PAYMENT_PROCESSING", assertThrows(BillingDomainException.class,
-                () -> service.setCancellationPreference("user", 1L, false)).getCode());
+                () -> service.resumeRenewal("user", 1L, "sub_old")).getCode());
+        verify(actions, never()).insert(any(SubscriptionRecoveryActionEntity.class));
+        verify(stripe, never()).execute(any());
+    }
+
+    @Test void recoveryCannotResumeWithoutTheDisplayedContract() {
+        var snap = snapshot();
+        var root = existingRoot();
+        ownedFixture(root, snap);
+        assertThrows(BillingDomainException.class, () -> service.setCancellationPreference("user", 1L, false));
+        assertThrows(BillingDomainException.class, () -> service.resumeRenewal("user", 1L, "sub_other"));
+        snap.subscription().setId("sub_other");
+        assertThrows(BillingDomainException.class, () -> service.resumeRenewal("user", 1L, "sub_old"));
         verify(actions, never()).insert(any(SubscriptionRecoveryActionEntity.class));
         verify(stripe, never()).execute(any());
     }
@@ -2137,7 +2943,7 @@ class SubscriptionPaymentRecoveryServiceTest {
         snap.subscription().setCancelAtPeriodEnd(true);
         ownedFixture(root, snap);
         assertEquals("PAYMENT_PROCESSING", assertThrows(BillingDomainException.class,
-                () -> service.setCancellationPreference("user", 1L, false)).getCode());
+                () -> service.resumeRenewal("user", 1L, "sub_old")).getCode());
         verify(actions, never()).insert(any(SubscriptionRecoveryActionEntity.class));
         verify(stripe, never()).execute(any());
     }
@@ -2146,7 +2952,7 @@ class SubscriptionPaymentRecoveryServiceTest {
         var snap=snapshot();var root=existingRoot();root.setContractSnapshot("{\"cancellation_intent\":{\"action_key\":\"old_cancel\",\"requested\":true}}");ownedFixture(root,snap);
         var previous=new SubscriptionRecoveryActionEntity();previous.setId(98L);previous.setActionKey("old_cancel");previous.setActionType("SET_CANCEL_PREFERENCE");previous.setStatus("DISPATCHING");when(actions.selectByKey("old_cancel")).thenReturn(previous);when(actions.selectByRecovery(1L)).thenReturn(List.of(previous));
         when(actions.insert(any(SubscriptionRecoveryActionEntity.class))).thenAnswer(i->{((SubscriptionRecoveryActionEntity)i.getArgument(0)).setId(99L);return 1;});
-        assertEquals("PAYMENT_PROCESSING",assertThrows(BillingDomainException.class,()->service.setCancellationPreference("user",1L,false)).getCode());
+        assertEquals("PAYMENT_PROCESSING",assertThrows(BillingDomainException.class,()->service.resumeRenewal("user",1L,"sub_old")).getCode());
         var capture=org.mockito.ArgumentCaptor.forClass(SubscriptionRecoveryActionEntity.class);verify(actions).insert(capture.capture());assertTrue(capture.getValue().getPayloadJson().contains("false"));
     }
     @Test
@@ -2170,8 +2976,18 @@ class SubscriptionPaymentRecoveryServiceTest {
         var action=readyAction("SET_CANCEL_PREFERENCE","sub_old");action.setActionKey("old_intent");action.setPayloadJson("{\"cancel_at_period_end\":true}");
         service.runDueAction(10L);assertEquals("SKIPPED",action.getStatus());verify(stripe,never()).execute(any());
     }
+    private static void attachRefund(Charge charge, String status, long amount) {
+        var receipt = new com.stripe.model.Refund();
+        receipt.setId("re_verified"); receipt.setStatus(status); receipt.setAmount(amount);
+        receipt.setCurrency(charge.getCurrency()); receipt.setPaymentIntent(charge.getPaymentIntent());
+        receipt.setCharge(charge.getId());
+        var list = new com.stripe.model.RefundCollection();
+        list.setHasMore(false); list.setData(List.of(receipt)); charge.setRefunds(list);
+    }
+
     @Test void fullyRefundedCashObservedBeforePaidEventNeverGrantsQuota() {
         enable();var snap=paidSnapshot();snap.charge().setAmountRefunded(2900L);snap.charge().setRefunded(true);
+        attachRefund(snap.charge(),"succeeded",2900L);
         var root=existingRoot();root.setGrantState("NONE");root.setContractSnapshot("{\"price_id\":\"price_old\",\"quantity\":1}");ownedFixture(root,snap);var quota=injectQuota();
         assertTrue(service.tryProcessEvent(event()));assertEquals("HELD",root.getGrantState());assertEquals("FULL",root.getRefundState());verifyNoInteractions(quota);
     }
@@ -3347,7 +4163,7 @@ class SubscriptionPaymentRecoveryServiceTest {
         f.snapshot().subscription().setLatestInvoice("in_next");
         var tasks = mock(RenewalCancellationTasks.class);
         org.springframework.test.util.ReflectionTestUtils.setField(service, "renewalTasks", tasks);
-        service.setCancellationPreference("user", 1L, false);
+        service.resumeRenewal("user", 1L, "sub_old");
         verify(tasks).supersede("user", "sub_old", "in_next");
         verify(stripe, never()).execute(any());
     }
@@ -3403,5 +4219,76 @@ class SubscriptionPaymentRecoveryServiceTest {
         verify(sender,never()).send(any(),any());
         verify(actions,never()).claim(anyLong(),anyInt(),anyString(),any(),any());
         verify(stripe,never()).execute(any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"true,false","false,true","false,false"})
+    void independentReplacementShouldReflectNewContract(boolean oldCancel,boolean newCancel) {
+        replacementPaymentFixture(2900L,"cus_old");
+        var u=users.selectByUserForUpdate("user");
+        u.setCancelAtPeriodEnd(oldCancel);
+        stripe.readInvoice("in_new").subscription().setCancelAtPeriodEnd(newCancel);
+        assertTrue(service.tryProcessEvent(replacementPaidEvent()));
+        assertEquals("sub_new",u.getStripeSubscriptionId());
+        assertEquals(newCancel,u.getCancelAtPeriodEnd(),"Replacement retained cancellation from old subscription");
+    }
+
+    @Test void staleReadCannotConfirmStopAfterConcurrentResume() {
+        var f=paidPreferenceFixture("month");
+        var user=users.selectByUser("user");
+        user.setCancelAtPeriodEnd(true);
+        var snap=f.snapshot();
+        snap.subscription().setCancelAtPeriodEnd(true);
+        snap.subscription().setCancelAt(snap.subscription().getCurrentPeriodEnd());
+        snap.subscription().setLatestInvoice("in_old");
+        var old=ApiResource.GSON.fromJson(ApiResource.GSON.toJson(snap.subscription()),Subscription.class);
+        var stale=new SubscriptionRecoveryStripeGateway.Snapshot(snap.invoice(),old,snap.schedule(),snap.lines(),snap.paymentIntent(),snap.charge(),snap.businessNow());
+        when(stripe.execute(any())).thenAnswer(call->{
+            SubscriptionRecoveryActionEntity action = call.getArgument(0);
+            boolean stop = Boolean.TRUE.equals(SubscriptionRecoveryStripeGateway.thaw(action.getPayloadJson()).get("cancel_at_period_end"));
+            snap.subscription().setCancelAtPeriodEnd(stop);
+            snap.subscription().setCancelAt(stop ? snap.subscription().getCurrentPeriodEnd() : null);
+            return new SubscriptionRecoveryStripeGateway.WriteResult("SUCCEEDED","req_resume",null,snap.subscription());
+        });
+        var delayed=new java.util.concurrent.atomic.AtomicBoolean(true);
+        when(stripe.readInvoice("in_old")).thenAnswer(call->{
+            if(delayed.getAndSet(false)){
+                service.resumeRenewal("user",1L,"sub_old");
+                assertFalse(user.getCancelAtPeriodEnd());
+                assertFalse(snap.subscription().getCancelAtPeriodEnd());
+                return stale;
+            }
+            return snap;
+        });
+        service.setCancellationPreference("user",1L,true);
+        assertTrue(user.getCancelAtPeriodEnd());
+        assertTrue(snap.subscription().getCancelAtPeriodEnd());
+        var only=f.ledger().stream().filter(a->"SET_CANCEL_PREFERENCE".equals(a.getActionType())).toList();
+        assertEquals(2,only.size()); assertEquals("SUCCEEDED",only.get(0).getStatus());
+        assertEquals(false,SubscriptionRecoveryStripeGateway.thaw(only.get(0).getPayloadJson()).get("cancel_at_period_end"));
+        assertEquals(true,SubscriptionRecoveryStripeGateway.thaw(only.get(1).getPayloadJson()).get("cancel_at_period_end"));
+        assertEquals("SUCCEEDED",only.get(1).getStatus());
+        verify(stripe,times(2)).execute(any());
+        var projection=new PaymentRecoveryAccessServiceImpl(users,recoveries,actions,replacements);
+        var summary=projection.resolve("user","sub_old").summary();
+        assertNotNull(summary); assertFalse(summary.cancellationPending());
+        service.reconcile(1L);
+        assertTrue(user.getCancelAtPeriodEnd());
+    }
+
+    @Test void paidStopMustRecheckIfAnotherScheduleOnlyCommittedRemotely() {
+        var fixture = paidPreferenceFixture("month");
+        var stale = fixture.snapshot();
+        stale.subscription().setCancelAtPeriodEnd(true);
+        stale.subscription().setCancelAt(stale.subscription().getCurrentPeriodEnd());
+        users.selectByUser("user").setCancelAtPeriodEnd(true);
+        var latest = paidSnapshot();
+        latest.subscription().setCancelAtPeriodEnd(false);
+        latest.subscription().setSchedule("sched_later");
+        when(stripe.readInvoice("in_old")).thenReturn(stale, latest);
+        var failure = assertThrows(BillingDomainException.class,
+                () -> service.setCancellationPreference("user", 1L, true));
+        assertEquals("PAYMENT_PROCESSING", failure.getCode());
+        verify(stripe, never()).execute(any());
     }
 }

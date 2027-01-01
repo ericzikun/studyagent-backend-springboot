@@ -86,6 +86,10 @@ public class SimulationPassService {
         return pass == null ? null : pass.getStartedAt();
     }
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.studyagent.infra.service.billing.CheckoutCreationGuard checkoutGuard;
+
+    @Transactional(rollbackFor = Exception.class)
     public String createCheckout(String clerkUserId) {
         SimulationPassProductEntity product = activeProduct();
         if (product == null || product.getStripePriceId() == null
@@ -96,7 +100,10 @@ public class SimulationPassService {
             throw new IllegalStateException("stripe.secret-key is not configured");
         }
         String base = frontendBaseUrl();
+        String attempt = java.util.UUID.randomUUID().toString();
         SessionCreateParams params = SessionCreateParams.builder()
+                .putMetadata("checkout_attempt_id", attempt)
+                .putMetadata("stripe_price_id", product.getStripePriceId())
                 .setMode(SessionCreateParams.Mode.PAYMENT)
                 .setSuccessUrl(base
                         + "/dashboard/simulation?purchase=success&session_id={CHECKOUT_SESSION_ID}")
@@ -116,8 +123,21 @@ public class SimulationPassService {
                         .build())
                 .build();
         try {
-            Session session = Session.create(params,
-                    RequestOptions.builder().setApiKey(stripeSecretKey).build());
+            String key = "simulation-pass:" + attempt;
+            Session session = checkoutGuard.create(clerkUserId, PURCHASE_TYPE, "", attempt, key,
+                    () -> Session.create(params, RequestOptions.builder().setApiKey(stripeSecretKey)
+                            .setIdempotencyKey(key).build()),
+                    (customer, previous, id) -> {
+                        if (id == null) return null;
+                        var page = Session.retrieve(id, RequestOptions.builder().setApiKey(stripeSecretKey).build());
+                        if (page == null || page.getMetadata() == null
+                                || !PURCHASE_TYPE.equals(page.getMetadata().get("purchase_type"))
+                                || !PASS_CODE.equals(page.getMetadata().get("pass_code"))) return null;
+                        if ("open".equals(page.getStatus()) && (!product.getStripePriceId().equals(page.getMetadata().get("stripe_price_id"))
+                                || !product.getCurrency().equalsIgnoreCase(page.getCurrency())
+                                || !Long.valueOf(product.getAmountCents()).equals(page.getAmountSubtotal()))) return null;
+                        return page;
+                    });
             if (session.getUrl() == null || session.getUrl().isBlank()) {
                 throw new IllegalStateException("stripe returned no checkout url");
             }
@@ -137,6 +157,7 @@ public class SimulationPassService {
         Long existing = passMapper.selectCount(new LambdaQueryWrapper<SimulationPassEntity>()
                 .eq(SimulationPassEntity::getStripeCheckoutSessionId, session.getId()));
         if (existing != null && existing > 0) {
+            finishPurchase(clerkUserId, session);
             log.info("[SimulationPass] checkout already fulfilled session={}", session.getId());
             return;
         }
@@ -159,10 +180,17 @@ public class SimulationPassService {
         pass.setCurrency(session.getCurrency());
         try {
             passMapper.insert(pass);
+            finishPurchase(clerkUserId, session);
             log.info("[SimulationPass] granted user={} session={} expiresAt={}",
                     clerkUserId, session.getId(), expiresAt);
         } catch (DuplicateKeyException e) {
             log.info("[SimulationPass] duplicate fulfillment ignored session={}", session.getId());
+        }
+    }
+
+    private void finishPurchase(String user, Session session) {
+        if (session.getMetadata() != null && session.getMetadata().containsKey("checkout_attempt_id")) {
+            checkoutGuard.finishSimulation(user, session);
         }
     }
 
@@ -176,6 +204,12 @@ public class SimulationPassService {
                 .gt(SimulationPassEntity::getExpiresAt, now)
                 .orderByDesc(SimulationPassEntity::getExpiresAt)
                 .last("LIMIT 1"));
+    }
+
+    /** Old Checkout payloads predate the price snapshot. Only accept the known product. */
+    public String configuredPriceId() {
+        var product = activeProduct();
+        return product == null ? null : product.getStripePriceId();
     }
 
     private SimulationPassProductEntity activeProduct() {

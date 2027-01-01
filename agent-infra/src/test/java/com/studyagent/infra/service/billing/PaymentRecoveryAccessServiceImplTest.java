@@ -46,6 +46,33 @@ class PaymentRecoveryAccessServiceImplTest {
         assertEquals(List.of(), access.summary().allowedActions());
         assertEquals("pro", access.summary().displayTier());
     }
+    @Test void unconfirmedCancellationSurvivesPaymentAndRequiresItsOwnContractReceipt() {
+        var r = fixture("OPEN_MANUAL");
+        var user = users.selectByUser("user");
+        user.setCancelAtPeriodEnd(true);
+        r.setProtectionState("PENDING");
+        assertTrue(service.resolve("user", "sub_old").summary().cancellationPending());
+        r.setContractSnapshot("""
+                {"cancellation_intent":{"action_key":"stop","requested":true}}
+                """);
+        r.setStatus("PAID");
+        var action = new SubscriptionRecoveryActionEntity();
+        action.setActionKey("stop");
+        action.setActionType("SET_CANCEL_PREFERENCE");
+        action.setRecoveryId(1L);
+        action.setTargetId("sub_old");
+        action.setPayloadJson("""
+                {"cancel_at_period_end":true}
+                """);
+        when(actions.selectByKey("stop")).thenReturn(action);
+        action.setStatus("UNKNOWN");
+        assertTrue(service.resolve("user", "sub_old").summary().cancellationPending());
+        action.setStatus("SUCCEEDED");
+        assertFalse(service.resolve("user", "sub_old").summary().cancellationPending());
+        action.setTargetId("sub_other");
+        assertTrue(service.resolve("user", "sub_old").summary().cancellationPending());
+    }
+
     @Test void paidPeriodSurvivesRemoteCanceledAndAnchorReview() {
         var r = fixture("PAID"); r.setGrantState("GRANTED"); r.setAnchorSyncState("REVIEW");
         r.setEntitlementStartAt(DateTimeFormats.fromInstant(now.minusSeconds(60)));
@@ -166,6 +193,132 @@ class PaymentRecoveryAccessServiceImplTest {
         var r=fixture("EXPIRED");r.setContractSnapshot("registered_test_clock_controlled_operation");r.setAccountClosedAt(DateTimeFormats.fromInstant(now));var user=users.selectByUser("user");user.setStripeSubscriptionId(null);user.setTier("free");
         var result=assertDoesNotThrow(()->service.resolve("user",null));assertNotNull(result.summary());assertFalse(result.locked());assertTrue(result.summary().allowedActions().isEmpty());
     }
+    private final Instant failure = Instant.parse("2027-01-30T13:32:24Z");
+    private final Instant februaryEnd = Instant.parse("2027-02-28T13:32:24Z");
+
+    private SubscriptionPaymentRecoveryEntity shortMonth(Instant end) {
+        var root = fixture("OPEN_MANUAL");
+        root.setFirstFailedAt(DateTimeFormats.fromInstant(failure));
+        root.setDeadlineAt(DateTimeFormats.fromInstant(failure.plus(Duration.ofDays(30))));
+        root.setStripeInvoiceStatus("open");
+        root.setStripeCustomerId("cus");
+        root.setContractSnapshot("""
+                {"period_end":%d,"cancellation_intent":{"action_key":"stop","requested":true}}
+                """.formatted(end.getEpochSecond()));
+        var user = users.selectByUser("user");
+        user.setStatus("past_due");
+        user.setStripeCustomerId("cus");
+        user.setCancelAtPeriodEnd(true);
+        user.setCurrentPeriodTimeZone("UTC");
+        user.setCurrentPeriodEnd(LocalDateTime.ofInstant(end, ZoneOffset.UTC));
+        var action = new SubscriptionRecoveryActionEntity();
+        action.setActionKey("stop");
+        action.setRecoveryId(1L);
+        action.setTargetId("sub_old");
+        action.setActionType("SET_CANCEL_PREFERENCE");
+        action.setStatus("SUCCEEDED");
+        action.setPayloadJson("{\"cancel_at_period_end\":true}");
+        when(actions.selectByKey("stop")).thenReturn(action);
+        return root;
+    }
+
+    private com.studyagent.service.domain.billing.PaymentRecoverySummary at(Instant time) {
+        var access = new PaymentRecoveryAccessServiceImpl(users, recoveries, actions, replacements,
+                Clock.fixed(time, ZoneOffset.UTC));
+        return access.resolve("user","sub_old").summary();
+    }
+
+    @Test void cancellationCapsOnlyTheDisplayedPaymentDeadline() {
+        var root = shortMonth(februaryEnd);
+        var summary = at(failure);
+        assertEquals(LocalDateTime.parse("2027-02-28T21:32:24"),summary.paymentDeadlineAt());
+        assertEquals(LocalDateTime.parse("2027-03-01T21:32:24"),summary.deadlineAt());
+        assertEquals(root.getDeadlineAt(),summary.deadlineAt());
+        assertEquals(List.of("pay_open_invoice","buy_replacement"),summary.allowedActions());
+        assertEquals(summary.paymentDeadlineAt(),at(februaryEnd.minusSeconds(1)).paymentDeadlineAt());
+        assertNull(at(februaryEnd).paymentDeadlineAt());
+        assertNull(at(februaryEnd.plusSeconds(1)).paymentDeadlineAt());
+        verify(recoveries, never()).updateById(any(SubscriptionPaymentRecoveryEntity.class));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints={28,29,30,31,365})
+    void confirmedPeriodEndNeverExtendsTheOriginalWindow(int days) {
+        var end = failure.plus(Duration.ofDays(days));
+        shortMonth(end);
+        var user = users.selectByUser("user");
+        user.setCurrentPeriodTimeZone("Asia/Shanghai");
+        user.setCurrentPeriodEnd(DateTimeFormats.fromInstant(end));
+        assertEquals(DateTimeFormats.fromInstant(failure.plus(Duration.ofDays(Math.min(30,days)))),
+                at(failure).paymentDeadlineAt());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"pending","conflict","clock","different_customer",
+            "missing_zone","wrong_period","legacy","invalid","schedule","paid","closing","renewing","replaced"})
+    void uncertainOrClosedDatesDoNotPromiseTheFullWindow(String kind) {
+        var root = shortMonth(februaryEnd);
+        var user = users.selectByUser("user");
+        switch(kind) {
+            case "pending" -> actions.selectByKey("stop").setStatus("DISPATCHING");
+            case "conflict" -> root.setContractSnapshot(root.getContractSnapshot().replace("\"requested\":true",
+                    "\"requested\":true,\"read_conflict\":true"));
+            case "clock" -> root.setContractSnapshot(root.getContractSnapshot().replace("\"period_end\"",
+                    "\"registered_test_clock_controlled_operation\":true,\"period_end\""));
+            case "different_customer" -> user.setStripeCustomerId("other");
+            case "missing_zone" -> user.setCurrentPeriodTimeZone(null);
+            case "wrong_period" -> user.setCurrentPeriodEnd(user.getCurrentPeriodEnd().plusDays(1));
+            case "legacy" -> root.setContractSnapshot(null);
+            case "invalid" -> root.setContractSnapshot("{\"period_end\":\"not-a-date\"}");
+            case "schedule" -> user.setStripeScheduleId("schedule");
+            case "paid" -> root.setStatus("PAID");
+            case "closing" -> root.setStatus("CLOSING");
+            case "replaced" -> root.setStatus("SWITCHED");
+            case "renewing" -> {
+                user.setCancelAtPeriodEnd(false);
+                root.setContractSnapshot("{}");
+                assertEquals(root.getDeadlineAt(), at(failure).paymentDeadlineAt());
+                return;
+            }
+        }
+        assertNull(at(failure).paymentDeadlineAt());
+    }
+
+    @Test void verifiedReceiptCanPrecedeTheMembershipPeriodUpdate() {
+        var root = shortMonth(februaryEnd);
+        var user = users.selectByUser("user");
+        user.setCurrentPeriodEnd(LocalDateTime.ofInstant(failure, ZoneOffset.UTC));
+        var action = actions.selectByKey("stop");
+        action.setResultJson("{\"payment_cancel_at\":\"1803821544\"}");
+        assertEquals(DateTimeFormats.fromInstant(februaryEnd), at(failure).paymentDeadlineAt());
+        assertEquals(LocalDateTime.ofInstant(failure, ZoneOffset.UTC), user.getCurrentPeriodEnd());
+        action.setResultJson("{\"payment_cancel_at\":\"unconfirmed\"}");
+        assertNull(at(failure).paymentDeadlineAt());
+        action.setResultJson("{\"payment_cancel_at\":\"1803821545\"}");
+        assertNull(at(failure).paymentDeadlineAt());
+        action.setResultJson("[]");
+        assertFalse(at(failure).cancellationPending());
+        assertNull(at(failure).paymentDeadlineAt());
+        root.setContractSnapshot("{\"cancellation_intent\":[]}");
+        assertNull(at(failure).paymentDeadlineAt());
+        assertTrue(at(failure).cancellationPending());
+    }
+
+    @Test void originalWindowAndActionPolicyAreIndependentOfTheDisplayedDate() {
+        shortMonth(februaryEnd);
+        var retry = new SubscriptionRecoveryActionEntity();
+        retry.setActionType("RETRY_PAY");retry.setStatus("DISPATCHING");
+        when(actions.selectByRecovery(1L)).thenReturn(List.of(retry));
+        assertEquals(List.of(),at(failure).allowedActions());
+        var page = new SubscriptionRecoveryReplacementEntity();
+        page.setOrderNo("other");page.setState("OPEN");
+        when(replacements.selectActive("sub_old")).thenReturn(page);
+        var summary = at(failure);
+        assertEquals("other",summary.replacement().orderNo());
+        assertEquals(List.of(),summary.allowedActions());
+        assertEquals(DateTimeFormats.fromInstant(februaryEnd),summary.paymentDeadlineAt());
+    }
+
     private SubscriptionPaymentRecoveryEntity fixture(String state) {
         var u = new UserSubscriptionEntity();u.setClerkUserId("user"); u.setStripeSubscriptionId("sub_old");u.setPaymentRecoveryId(1L);u.setStatus("canceled");
         when(users.selectByUser("user")).thenReturn(u);

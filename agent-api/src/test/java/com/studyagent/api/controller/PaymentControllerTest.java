@@ -18,15 +18,36 @@ class PaymentControllerTest {
     private PaymentDomainService paymentDomainService;
     private BillingDomainService billingDomainService;
     private PaymentController controller;
+    private AnalyticsService analytics;
 
     @BeforeEach
     void setUp() {
         paymentDomainService = mock(PaymentDomainService.class);
         billingDomainService = mock(BillingDomainService.class);
-        controller = new PaymentController(
-                paymentDomainService,
-                billingDomainService,
-                mock(AnalyticsService.class));
+        analytics = mock(AnalyticsService.class);
+        controller = new PaymentController(paymentDomainService, billingDomainService, analytics);
+    }
+
+    @Test
+    void checkoutLockFailuresNeverExposeSqlInResponsesOrAnalytics() {
+        var failure = new org.springframework.dao.CannotAcquireLockException("SQL INSERT INTO billing_checkout_attempts");
+        when(billingDomainService.createSubscriptionCheckout("user_a", null, "pro", null, null, null)).thenThrow(failure);
+        when(billingDomainService.createAddonCheckout("user_a", null, "extra", null, null, null)).thenThrow(failure);
+        when(billingDomainService.createStudyPassCheckout("user_a", null, "pass", null, null, null)).thenThrow(failure);
+        var plan = new PaymentController.SubscriptionCheckoutRequest();
+        plan.setPlanCode("pro");
+        var addon = new PaymentController.AddonCheckoutRequest();
+        addon.setAddonCode("extra");
+        var pass = new PaymentController.StudyPassCheckoutRequest();
+        pass.setPassCode("pass");
+        for (var response : java.util.List.of(controller.createSubscriptionCheckout(plan, "user_a", null),
+                controller.createAddonCheckout(addon, "user_a", null), controller.createStudyPassCheckout(pass, "user_a", null))) {
+            assertThat(response.getMeta().getStatusCode()).isEqualTo(500);
+            assertThat(response.getMeta().getStatusMsg()).isEqualTo(ApiCode.PAYMENT_SESSION_CREATE_FAILED.getMessage());
+        }
+        org.mockito.Mockito.verify(analytics, org.mockito.Mockito.times(6)).capture(
+                org.mockito.ArgumentMatchers.eq("user_a"), org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.argThat(props -> !props.toString().contains("billing_checkout_attempts")));
     }
 
     @Test
@@ -58,9 +79,10 @@ class PaymentControllerTest {
     void replacementStatusReturnsTrustedRecoveryContextAfterBrowserStorageExpires() {
         when(paymentDomainService.getSessionStatus("cs_91")).thenReturn(SessionStatusResult.builder()
                 .sessionId("cs_91").clerkUserId("user_a").purchaseType("subscription_replacement")
-                .recoveryId("91").orderNo("order_91").targetPlanCode("pro_monthly").build());
+                .recoveryId("91").orderNo("order_91").targetPlanCode("pro_monthly").createdAt(100L).paidAt(393L).build());
         assertThat(controller.getSessionStatus("cs_91", "user_a").getData()).containsEntry("recoveryId", "91")
-                .containsEntry("orderNo", "order_91").containsEntry("targetPlanCode", "pro_monthly");
+                .containsEntry("orderNo", "order_91").containsEntry("targetPlanCode", "pro_monthly")
+                .containsEntry("createdAt",100L).containsEntry("paidAt",393L);
     }
 
     @Test

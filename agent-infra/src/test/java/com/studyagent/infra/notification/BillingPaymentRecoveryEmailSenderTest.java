@@ -54,7 +54,7 @@ class BillingPaymentRecoveryEmailSenderTest {
         assertTrue(text.startsWith("Your subscription payment couldn’t be completed\n\n"));
         assertTrue(text.contains("Amount due: " + displayedAmount));
         assertTrue(html.contains(displayedAmount));
-        assertTrue(text.contains("Complete payment by: January 31, 2099, 11:59 PM (UTC+8)"));
+        assertTrue(text.contains("Original payment deadline: January 31, 2099, 11:59 PM (UTC+8)"));
         assertTrue(html.contains("January 31, 2099, 11:59 PM (UTC+8)"));
         assertTrue(text.contains("Review payment\n"+RECOVERY_TARGET));
         assertTrue(html.contains("href=\""+RECOVERY_TARGET+"\""));
@@ -64,7 +64,7 @@ class BillingPaymentRecoveryEmailSenderTest {
                 "You can update your payment method, complete any verification requested by your bank, or pay the original invoice.",
                 "While payment is pending, paid features and credits—including add-on credits—are paused. Your existing work remains available to view.",
                 "Once payment is completed, your subscription will restart with a full billing period and full plan credits from the payment date.",
-                "If payment isn’t completed by the deadline, this subscription will close.",
+                "If you turn off auto-renewal, the subscription may end sooner. Check the payment page for the current deadline.",
                 "The Verla team")){
             assertTrue(text.contains(copy),copy);assertTrue(html.contains(copy),copy);
         }

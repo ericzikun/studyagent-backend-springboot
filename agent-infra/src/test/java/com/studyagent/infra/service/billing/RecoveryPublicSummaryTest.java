@@ -28,9 +28,11 @@ class RecoveryPublicSummaryTest {
         verifyNoInteractions(stripe,actions,replacements);
     }
     @Test void closedLinkRemainsReadOnlyEvenWhenAnotherSubscriptionIsCurrent() {
-        var root=root();root.setStatus("EXPIRED");root.setAmountPaidMinor(0L);root.setAmountRemainingMinor(2299L);
+        var root=root();root.setStatus("EXPIRED");root.setStripeInvoiceStatus("void");root.setAmountPaidMinor(0L);root.setAmountRemainingMinor(2299L);
         when(access.resolve("owner",null)).thenReturn(PaymentRecoveryAccess.none());
         var summary=service.summaryByPublicReference("owner",REF);
+        assertEquals("void",summary.invoiceStatus());
+        assertEquals(2299L,summary.amountRemainingMinor());
         assertEquals("EXPIRED",summary.state());assertFalse(summary.locked());assertEquals(List.of(),summary.allowedActions());
         verifyNoInteractions(stripe,actions,replacements);
     }

@@ -85,9 +85,9 @@ public class PaymentController {
                     "subscription",
                     userInfo == null || !userInfo.emailVerified ? null : userInfo.email,
                     "UNKNOWN",
-                    e.getMessage()
+                    ApiCode.PAYMENT_SESSION_CREATE_FAILED.getMessage()
             );
-            return Result.error(ApiCode.INTERNAL_ERROR, e.getMessage());
+            return Result.error(ApiCode.PAYMENT_SESSION_CREATE_FAILED);
         }
     }
 
@@ -137,9 +137,9 @@ public class PaymentController {
                     "addon",
                     userInfo == null || !userInfo.emailVerified ? null : userInfo.email,
                     "UNKNOWN",
-                    e.getMessage()
+                    ApiCode.PAYMENT_SESSION_CREATE_FAILED.getMessage()
             );
-            return Result.error(ApiCode.INTERNAL_ERROR, e.getMessage());
+            return Result.error(ApiCode.PAYMENT_SESSION_CREATE_FAILED);
         }
     }
 
@@ -193,9 +193,9 @@ public class PaymentController {
                     "study_pass",
                     userInfo == null || !userInfo.emailVerified ? null : userInfo.email,
                     "UNKNOWN",
-                    e.getMessage()
+                    ApiCode.PAYMENT_SESSION_CREATE_FAILED.getMessage()
             );
-            return Result.error(ApiCode.INTERNAL_ERROR, e.getMessage());
+            return Result.error(ApiCode.PAYMENT_SESSION_CREATE_FAILED);
         }
     }
 
@@ -314,6 +314,7 @@ public class PaymentController {
             data.put("amountTotal", result.getAmountTotal());
             data.put("currency", result.getCurrency());
             data.put("createdAt", result.getCreatedAt());
+            data.put("paidAt", result.getPaidAt());
             return Result.success(data);
         } catch (PaymentDomainException e) {
             if ("STRIPE_ERROR".equals(e.getCode())) {
@@ -365,7 +366,7 @@ public class PaymentController {
             case "ADDON_REQUIRES_PAID_MEMBER" -> Result.error(ApiCode.ADDON_REQUIRES_PAID_MEMBER);
             case "SUBSCRIPTION_ALREADY_EXISTS" -> Result.error(ApiCode.SUBSCRIPTION_ALREADY_EXISTS);
             case "SUBSCRIPTION_CHANGE_PENDING" -> Result.error(ApiCode.SUBSCRIPTION_CHANGE_PENDING);
-            case "PAYMENT_PROCESSING", "RECOVERY_STALE", "RECOVERY_ACTION_PENDING" -> Result.error(ApiCode.PAYMENT_PROCESSING);
+            case "STUDY_PASS_PAYMENT_PENDING", "PAYMENT_PROCESSING", "RECOVERY_STALE", "RECOVERY_ACTION_PENDING" -> Result.error(ApiCode.PAYMENT_PROCESSING);
             case "BILLING_RECORD_NOT_FOUND" -> Result.error(ApiCode.BILLING_RECORD_NOT_FOUND);
             case "BILLING_INVOICE_NOT_AVAILABLE" -> Result.error(ApiCode.BILLING_INVOICE_NOT_AVAILABLE);
             case "PAYMENT_RESOLUTION_REQUIRED" -> Result.error(ApiCode.PAYMENT_RESOLUTION_REQUIRED);

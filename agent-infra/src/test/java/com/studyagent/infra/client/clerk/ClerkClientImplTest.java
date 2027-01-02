@@ -46,6 +46,7 @@ class ClerkClientImplTest {
         assertThat(userInfo.email).isEqualTo("verified@example.com");
         assertThat(userInfo.emailVerified).isTrue();
         assertThat(userInfo.displayName).isEqualTo("Verified User");
+        assertThat(userInfo).hasFieldOrPropertyWithValue("authorizedParty", AUTHORIZED_PARTY);
     }
 
     @Test

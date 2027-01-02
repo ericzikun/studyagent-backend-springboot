@@ -1,5 +1,6 @@
 package com.studyagent.start.config;
 
+import com.studyagent.service.application.billing.review.BillingReviewAccessService;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
@@ -60,6 +61,13 @@ public class CorsConfig {
         // 预检请求的有效期
         config.setMaxAge(3600L);
         
+        // The private proxy terminates HTTPS. Keep its origin out of the public API configuration.
+        var review = new CorsConfiguration();
+        var site = BillingReviewAccessService.Environment.configured(env.getProperty("billing.review.environment"));
+        if (site != null) review.setAllowedOrigins(List.of("https://" + site.host));
+        review.setAllowedMethods(List.of("GET", "POST"));
+        review.setAllowedHeaders(List.of("Authorization", "Content-Type"));
+        source.registerCorsConfiguration("/v1/admin/billing-review/**", review);
         source.registerCorsConfiguration("/**", config);
         return new CorsFilter(source);
     }

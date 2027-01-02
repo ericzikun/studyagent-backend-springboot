@@ -3,6 +3,8 @@ package com.studyagent.api.interceptor;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studyagent.common.log.util.TraceIdUtil;
 import com.studyagent.service.domain.user.ClerkClient;
+import com.studyagent.api.controller.admin.BillingReviewController;
+import org.springframework.web.method.HandlerMethod;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -62,6 +64,9 @@ public class AuthInterceptor implements AsyncHandlerInterceptor {
 
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
+        boolean review = handler instanceof HandlerMethod method
+                && BillingReviewController.class.isAssignableFrom(method.getBeanType());
+        if (review) response.setHeader("Cache-Control", "no-store");
         if (request.getAttribute(AUTHENTICATED_STREAM) instanceof String stream) {
             // Never route a failed stream through an HTML/JSON error renderer.
             if (request.getDispatcherType() == DispatcherType.ERROR) return false;
@@ -107,7 +112,7 @@ public class AuthInterceptor implements AsyncHandlerInterceptor {
         }
 
         // 本地开发兜底：dev-bypass 仅在 application-{local,dev}.yml 显式打开时生效。
-        if ((authHeader == null || !authHeader.startsWith("Bearer ")) && devBypassEnabled) {
+        if (!review && (authHeader == null || !authHeader.startsWith("Bearer ")) && devBypassEnabled) {
             String devUser = request.getHeader("X-Dev-User");
             if (devUser == null || devUser.isBlank()) {
                 devUser = request.getParameter("dev_user");
@@ -145,7 +150,8 @@ public class AuthInterceptor implements AsyncHandlerInterceptor {
         
         try {
             // Header 和 SSE query token 必须通过同一个签名验证边界。
-            ClerkClient.UserInfo userInfo = clerkClient.verifyToken(token);
+            ClerkClient.UserInfo userInfo = review ? clerkClient.verifyBillingReviewToken(token)
+                    : clerkClient.verifyToken(token);
             
             if (userInfo == null) {
                 sendErrorResponse(response, HttpServletResponse.SC_UNAUTHORIZED, 

@@ -14,6 +14,11 @@ public interface ClerkClient {
      * @throws IllegalStateException 验签配置或基础设施不可用时抛出
      */
     UserInfo verifyToken(String token);
+
+    /** Review hosts have a separate, environment-specific allowed party. */
+    default UserInfo verifyBillingReviewToken(String token) {
+        throw new IllegalStateException("Billing review authentication unavailable");
+    }
     
     /**
      * 获取或创建用户
@@ -37,6 +42,8 @@ public interface ClerkClient {
      * Clerk用户信息
      */
     class UserInfo {
+        /** Verifying SDK's signed azp. Never infer the party from an HTTP header. */
+        public String authorizedParty;
         public String clerkUserId;
         public String email;
         public String displayName;

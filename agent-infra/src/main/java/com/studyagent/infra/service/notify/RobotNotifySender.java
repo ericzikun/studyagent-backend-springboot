@@ -42,6 +42,7 @@ public class RobotNotifySender implements NotifySender {
 
     @Override
     public NotifySendResult send(NotifyMessage message) {
+        boolean review = "B31".equals(message.getSourceService());
         RobotWebhookConfigLoader.RobotEndpoint endpoint = configLoader.getEndpoint(message.getTarget());
         Map<String, Object> payload = buildFeishuPayload(message, endpoint.getSecret());
 
@@ -55,6 +56,11 @@ public class RobotNotifySender implements NotifySender {
                     .block(Duration.ofSeconds(10));
 
             if (!isFeishuSuccess(responseBody)) {
+                // B31 records indeterminate outcomes for manual follow-up, never automatic replay.
+                if (review) {
+                    return NotifySendResult.builder().success(false)
+                            .retryable(!explicitRejection(responseBody)).build();
+                }
                 log.warn("feishu send rejected: target={}, response={}", message.getTarget(), responseBody);
                 return NotifySendResult.builder()
                         .success(false)
@@ -69,6 +75,7 @@ public class RobotNotifySender implements NotifySender {
                     .retryable(false)
                     .build();
         } catch (Exception ex) {
+            if (review) return NotifySendResult.builder().success(false).retryable(true).build();
             log.error("feishu send error: target={}, message={}", message.getTarget(), ex.getMessage(), ex);
             return NotifySendResult.builder()
                     .success(false)
@@ -211,6 +218,16 @@ public class RobotNotifySender implements NotifySender {
             case "service" -> "服务模块";
             default -> StringUtils.defaultString(rawKey);
         };
+    }
+
+    private boolean explicitRejection(String body) {
+        try {
+            JsonObject receipt = JsonParser.parseString(body).getAsJsonObject();
+            var code = receipt.has("code") ? receipt.get("code") : receipt.get("StatusCode");
+            return code != null && code.getAsInt() != 0;
+        } catch (RuntimeException unreadable) {
+            return false;
+        }
     }
 
     private boolean isFeishuSuccess(String responseBody) {

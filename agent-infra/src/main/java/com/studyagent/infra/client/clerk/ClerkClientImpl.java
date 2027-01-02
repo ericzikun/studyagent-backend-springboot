@@ -49,6 +49,9 @@ public class ClerkClientImpl implements ClerkClient {
     @Value("${clerk.authorized-parties:}")
     private String clerkAuthorizedParties;
 
+    @Value("${billing.review.environment:}")
+    private String reviewEnvironment;
+
     @Value("${clerk.api-url:https://api.clerk.dev/v1}")
     private String clerkApiUrl;
 
@@ -66,13 +69,25 @@ public class ClerkClientImpl implements ClerkClient {
     @Override
     @ExternalLog(service = "Clerk", api = "验证Token", logRequest = false, logResponse = false)
     public UserInfo verifyToken(String token) {
+        return verifyForParties(token, parseAuthorizedParties());
+    }
+
+    @Override
+    @ExternalLog(service = "Clerk", api = "核实审核站登录", logRequest = false, logResponse = false)
+    public UserInfo verifyBillingReviewToken(String token) {
+        var env = com.studyagent.service.application.billing.review.BillingReviewAccessService.Environment
+                .configured(reviewEnvironment);
+        if (env == null) throw new IllegalStateException("Billing review disabled");
+        return verifyForParties(token, List.of("https://" + env.host));
+    }
+
+    private UserInfo verifyForParties(String token, List<String> authorizedParties) {
         String normalizedToken = normalizeBearerToken(token);
         if (!hasText(normalizedToken)) {
             throw new IllegalArgumentException("Invalid Clerk token: TOKEN_MISSING");
         }
 
         VerifyTokenOptions.Builder optionsBuilder = buildVerificationOptions();
-        List<String> authorizedParties = parseAuthorizedParties();
         if (!authorizedParties.isEmpty()) {
             optionsBuilder.authorizedParties(authorizedParties);
         }
@@ -132,6 +147,7 @@ public class ClerkClientImpl implements ClerkClient {
     private UserInfo userInfoFromVerifiedClaims(Claims claims) {
         UserInfo userInfo = new UserInfo();
         userInfo.clerkUserId = claims.getSubject();
+        userInfo.authorizedParty = claims.get("azp", String.class);
         userInfo.email = claims.get("email", String.class);
         userInfo.emailVerified = Boolean.TRUE.equals(claims.get("email_verified", Boolean.class));
         userInfo.displayName = Optional.ofNullable(claims.get("name", String.class))

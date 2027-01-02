@@ -27,6 +27,21 @@ class RobotNotifySenderTest {
     Path tempDir;
 
     @Test
+    void reviewTreatsMissingProviderAcknowledgementAsUncertain() {
+        var loader=org.mockito.Mockito.mock(RobotWebhookConfigLoader.class);
+        org.mockito.Mockito.when(loader.getEndpoint("review")).thenReturn(
+                new RobotWebhookConfigLoader.RobotEndpoint("https://fixture.invalid/notify",null,null,null));
+        for(String body:List.of("", "{}", "not a receipt", "{\"code\":1}", "{\"code\":0}")) {
+            var sender=new RobotNotifySender(WebClient.builder().exchangeFunction(request->Mono.just(
+                    ClientResponse.create(HttpStatus.OK).body(body).build())).build(),loader);
+            var outcome=sender.send(NotifyMessage.builder().sourceService("B31").target("review")
+                    .title("local").content("fixture").contentType("text").build());
+            assertThat(outcome.isSuccess()).isEqualTo(body.equals("{\"code\":0}"));
+            assertThat(outcome.isRetryable()).isEqualTo(!body.contains("code"));
+        }
+    }
+
+    @Test
     void shouldSendFeishuMessageUsingTargetSpecificWebhook() throws IOException {
         Path configFile = tempDir.resolve("robot-webhook-config.json");
         Files.writeString(configFile, """
